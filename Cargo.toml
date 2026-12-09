@@ -1,0 +1,36 @@
+[package]
+name = "photo-collect"
+version = "0.1.0"
+edition = "2021"
+description = "Convert, deduplicate, and triage a photo library with a local decision model"
+
+[features]
+# HEIC/HEIF decoding (iPhone photos) is on by default because the library
+# needs it. The decoder crate itself is MIT/Apache/Zlib, but HEVC *patents*
+# are unsettled — build with --no-default-features if you distribute the
+# binary.
+default = ["heic"]
+heic = ["dep:zune-heic"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+enough = "0.4"
+# Published as "kamadak-exif" on crates.io (the canonical `exif` name is taken
+# by an unrelated placeholder); the import stays `exif`.
+kamadak-exif = "0.6"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+ureq = { version = "2", features = ["json"] }
+xdg = "2"
+zenraw = "0.2"
+zune-heic = { version = "0.5", optional = true }
+
+[profile.release]
+lto = true
+strip = true

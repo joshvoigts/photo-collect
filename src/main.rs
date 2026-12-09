@@ -1,0 +1,197 @@
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+
+mod config;
+mod decide;
+mod decode;
+mod manifest;
+mod naming;
+mod phash;
+mod pipeline;
+mod walk;
+
+use manifest::Manifest;
+
+#[derive(Parser)]
+#[command(
+    name = "photo-collect",
+    version,
+    about = "Convert, deduplicate, and triage a photo library with a local decision model"
+)]
+struct Cli {
+    /// Config file (default: $XDG_CONFIG_HOME/photo-collect/config.toml)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Write a starter config file
+    Init,
+    /// Scan the source tree and process new or changed photos
+    Ingest {
+        /// Source directory (originals; scanned recursively, never modified)
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// Flat folder for keepers
+        #[arg(long = "final")]
+        final_dir: Option<PathBuf>,
+        /// Folder for photos the model excluded or was unsure about
+        #[arg(long)]
+        review: Option<PathBuf>,
+        /// llama-server base URL running d1-2B
+        #[arg(long)]
+        server: Option<String>,
+        /// Worker threads (default: one per CPU)
+        #[arg(long)]
+        workers: Option<usize>,
+        /// Re-process files that errored on a previous run
+        #[arg(long)]
+        retry_errors: bool,
+        /// Report what would be processed without touching anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Convert and dedupe without calling the decision model
+        #[arg(long)]
+        no_decide: bool,
+    },
+    /// Show manifest statistics
+    Stats,
+    /// List photos awaiting human review
+    Review {
+        /// Maximum number of rows (default 50)
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Init => {
+            let path = config::config_path(cli.config.as_deref())?;
+            if path.exists() {
+                bail!("config already exists: {}", path.display());
+            }
+            std::fs::write(&path, config::DEFAULT_CONFIG)
+                .with_context(|| format!("writing {}", path.display()))?;
+            println!("wrote {}", path.display());
+            println!("edit it, then run: photo-collect ingest --dry-run");
+        }
+        Cmd::Ingest {
+            source,
+            final_dir,
+            review,
+            server,
+            workers,
+            retry_errors,
+            dry_run,
+            no_decide,
+        } => {
+            let mut cfg = config::load(&config::config_path(cli.config.as_deref())?)?;
+            if source.is_some() {
+                cfg.paths.source = source;
+            }
+            if final_dir.is_some() {
+                cfg.paths.final_dir = final_dir;
+            }
+            if review.is_some() {
+                cfg.paths.review = review;
+            }
+            if server.is_some() {
+                cfg.model.url = server;
+            }
+            if workers.is_some() {
+                cfg.workers.count = workers;
+            }
+            let state = config::state_path()?;
+            let s = pipeline::run(
+                &cfg,
+                pipeline::Options {
+                    retry_errors,
+                    dry_run,
+                    no_decide,
+                },
+                &state,
+            )?;
+            if !dry_run {
+                println!(
+                    "scanned {} · queued {} · placed {} (keep {} · review {} · exclude {}) · \
+                     dup_exact {} · dup_near {} · errors {} · gone {}",
+                    s.scanned,
+                    s.todo,
+                    s.placed,
+                    s.keep,
+                    s.review,
+                    s.exclude,
+                    s.dup_exact,
+                    s.dup_near,
+                    s.errors,
+                    s.gone,
+                );
+            }
+        }
+        Cmd::Stats => {
+            let m = Manifest::open(&config::state_path()?)?;
+            let s = m.stats()?;
+            let fmt = |pairs: &[(String, i64)]| {
+                pairs
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("  ")
+            };
+            println!("status:   {}", fmt(&s.by_status));
+            if !s.by_decision.is_empty() {
+                println!("decision: {}", fmt(&s.by_decision));
+            }
+            println!("near-duplicate flagged: {}", s.near_flagged);
+            println!(
+                "placed: {:.1} MiB of JPEGs, from {:.1} MiB of originals",
+                s.placed_out_bytes as f64 / (1024.0 * 1024.0),
+                s.placed_source_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+        Cmd::Review { limit } => {
+            let m = Manifest::open(&config::state_path()?)?;
+            let rows = m.review_list(limit.unwrap_or(50))?;
+            if rows.is_empty() {
+                println!("nothing in review");
+                return Ok(());
+            }
+            for r in &rows {
+                let name = r
+                    .out_path
+                    .as_deref()
+                    .map(|p| {
+                        Path::new(p)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.to_string())
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "{:<28} {:<8} keep={:<5} sensitive={:<5} blur={:<5} <- {}",
+                    name,
+                    r.decision.as_deref().unwrap_or("?"),
+                    opt1(r.p_keep),
+                    opt1(r.p_sensitive),
+                    opt1(r.p_blur),
+                    r.src_path,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn opt1(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{x:.2}"),
+        None => "-".into(),
+    }
+}

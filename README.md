@@ -1,0 +1,76 @@
+# photo-collect
+
+One binary that turns a sprawling photo library into a curated flat folder. It walks a source tree, converts every new photo to a 2048px JPEG (oriented, EXIF stripped), deduplicates by content and perceptual hash, asks a local decision model ([d1-2B](https://huggingface.co/LiquidAI/d1-2B) via llama-server's `/v1/systemone`) three yes/no questions, and files keepers into a flat folder while everything else goes to a review folder. Originals are only ever read, never copied or modified, so the destination only holds the converted JPEGs.
+
+Runs on macOS and Linux. No runtime system dependencies — SQLite is compiled in. Building needs a C compiler for that bundled SQLite.
+
+## Build
+
+```sh
+cargo build --release                        # JPEG, PNG, TIFF, RAW, HEIC
+cargo build --release --no-default-features  # without HEIC support
+```
+
+HEIC/HEIF decoding is on by default (the library needs it), using `zune-heic` — a pure-Rust decoder whose output is bit-identical to libheif. HEVC *patents* are unsettled, so build with `--no-default-features` if you hand the binary to anyone else; without the feature, HEIC files are recorded as `unsupported` in the manifest and skipped. Rebuild with the feature and the next `ingest` picks those files up on its own. Note: `zune-heic` decodes 8-bit HEIC only (10-bit images are rejected and recorded as errors), and the software decoder is forced so output is deterministic across machines.
+
+## Configure
+
+```sh
+photo-collect init          # writes $XDG_CONFIG_HOME/photo-collect/config.toml
+$EDITOR $_                  # fill in [paths] and [model].url
+```
+
+```toml
+[paths]
+source = "/mnt/share/path/to/photos"   # originals, scanned recursively
+final  = "/mnt/usb/photos/final"       # keepers, one flat folder
+review = "/mnt/usb/photos/review"      # model-excluded or uncertain photos
+
+[model]
+url = "http://192.0.2.50:8080"       # llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0 -b 8192 -ub 8192
+```
+
+Every path can be overridden per-run with `--source`, `--final`, `--review`, `--server`.
+
+## Run
+
+```sh
+photo-collect ingest --dry-run    # what would be processed?
+photo-collect ingest              # convert, dedupe, decide, place
+photo-collect stats               # manifest counts
+photo-collect review              # photos awaiting a human, with probabilities
+```
+
+The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys every source file by `(path, size, mtime)`, so re-running `ingest` only processes what is new or changed. Killing the run and starting it again resumes where it left off, and `.part` files from a killed run are cleared on the next one.
+
+`--no-decide` converts and dedupes without touching the model. Since nothing was decided, the JPEGs land in the **review** folder, never in `final/` — a later `ingest` with `[model].url` set recognises them as still undecided and finishes them. That means a decision pass re-encodes those files, so it is cheaper to have the server running from the start.
+
+A file that fails is recorded and skipped (retry those with `--retry-errors`). Failing never costs you work already done: a photo that was placed on an earlier run keeps its JPEG and its manifest row even if a later attempt on it fails, and it gives back its slot in the dedup index so its burst-mates are not filed as duplicates of a photo that was never placed.
+
+## How photos are named
+
+`20240714-143022_a1b2c3d4.jpg` — EXIF capture date (file mtime as fallback), plus the first 32 bits of the perceptual hash. Names sort chronologically, and the hash suffix is a visible dedup handle. Two near-identical photos taken in the same second can want the same name, so a taken name becomes `-2`, `-3`, and so on rather than overwriting. Full provenance (original path, format, hashes, probabilities, decision) lives in the manifest.
+
+## Dedup
+
+- **Exact duplicates** (identical sha256) are always skipped and recorded.
+- **Near-duplicates** (perceptual hash within `near_threshold`, default Hamming 6 of 64) cover bursts, re-encodes, and the same shot stored as JPEG and RAW. Default policy `near = "skip"` keeps the first photo and records the rest; `near = "keep"` processes everything and flags near-duplicates in the manifest. Nothing is ever deleted — duplicates are queryable rows.
+
+Duplicates are skipped before the model call, so bursts cost zero inference.
+
+## The decision model
+
+One request per unique photo, three `noul` questions (keep / sensitive / blur), each answered with a calibrated P(true) in a single forward pass. Any probability inside `[review_lo, review_hi]` (default 0.35-0.65) sends the photo to the review folder for a human; otherwise the 0.5 threshold decides. All three probabilities are stored per photo, so tuning thresholds later is a manifest query, not a re-run. Calibrate on a few hundred labeled photos before trusting the defaults — the model ships calibrated in general, not for your library.
+
+Connection trouble, 429 and 5xx are retried up to three times per photo; a 4xx is our payload's fault and is not retried. Read and connect timeouts are set, so a stalled server costs a recorded error instead of parking a worker forever.
+
+Two server-side details are worth confirming with one `curl` before a long run, because if either is wrong it fails *every* photo rather than a few: `/v1/systemone` reads label probabilities, so llama-server may need `--logprobs-mode raw_logprobs`, and we send `"state": null` with the image as the whole state — some checkpoints reject a null state.
+
+## Known rough edges (v1)
+
+- RAW orientation is read from EXIF and applied here; if a RAW ever comes out double-rotated, zenraw is already applying it — remove the `apply_orientation` call in `decode.rs`.
+- HEIC rotation (clap/irot/imir) is applied by `zune-heic`; the EXIF date is read separately. Verify on a sample that iPhone photos come out upright exactly once. 10-bit HEIC is not supported (recorded as errors).
+- Review-folder promotion is manual: move the file, the manifest keeps recording the model's original decision. `photo-collect review` lists everything waiting there, including photos converted by `--no-decide`.
+- Timestamps mix two bases: EXIF capture times are local, the file-mtime fallback is UTC. In one folder, photos with and without EXIF sit offset from each other by the timezone. Fixing it properly means shipping timezone data, which is not worth it for v1.
+- Filenames that are not valid UTF-8 are skipped and reported, not ingested: rows are keyed by path text, and a lossy conversion would let two different files claim the same row.
+- Which photo of a burst "wins" (and gets kept while the rest are recorded as duplicates) is whichever one a worker reached first, not the sharpest or the earliest shot.

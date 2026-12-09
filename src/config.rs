@@ -1,0 +1,286 @@
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use xdg::BaseDirectories;
+
+const APP: &str = "photo-collect";
+const CONFIG_FILE: &str = "config.toml";
+const STATE_FILE: &str = "db.sqlite3";
+
+/// Written by `photo-collect init` to $XDG_CONFIG_HOME/photo-collect/config.toml
+pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
+# Every path can also be given as a CLI flag, which overrides this file.
+
+[paths]
+# source = "/mnt/share/path/to/photos"   # originals; scanned recursively, never modified
+# final  = "/mnt/usb/photos/final"       # keepers, one flat folder
+# review = "/mnt/usb/photos/review"      # everything the model was unsure about or excluded
+
+[model]
+# url = "http://192.0.2.50:8080"       # llama-server running d1-2B
+# review_lo = 0.35                       # probability band meaning "ask a human"
+# review_hi = 0.65
+# keep_threshold = 0.5
+
+[dedup]
+# near = "skip"                          # "skip": keep the first of a burst, record the rest
+#                                         # "keep": process everything, flag near-duplicates
+# near_threshold = 6                     # Hamming distance (of 64) that counts as a near-duplicate
+
+[output]
+# long_side = 2048                       # resize so the long side is at most this many pixels
+# quality = 92                           # JPEG quality (90-92 is visually lossless)
+
+# [workers]
+# count = 8                              # omitted or 0 = one per CPU
+"#;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    pub paths: Paths,
+    pub model: Model,
+    pub dedup: Dedup,
+    pub output: Output,
+    pub workers: Workers,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Paths {
+    pub source: Option<PathBuf>,
+    #[serde(rename = "final")]
+    pub final_dir: Option<PathBuf>,
+    pub review: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Model {
+    pub url: Option<String>,
+    pub review_lo: f64,
+    pub review_hi: f64,
+    pub keep_threshold: f64,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            url: None,
+            review_lo: 0.35,
+            review_hi: 0.65,
+            keep_threshold: 0.5,
+        }
+    }
+}
+
+/// What to do with perceptual near-duplicates (bursts, re-encodes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NearPolicy {
+    /// Keep the first photo seen, record the rest in the manifest, write nothing.
+    #[default]
+    Skip,
+    /// Process and place every photo; near-duplicates are flagged in the manifest.
+    Keep,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Dedup {
+    pub near: NearPolicy,
+    pub near_threshold: u32,
+}
+
+impl Default for Dedup {
+    fn default() -> Self {
+        Self {
+            near: NearPolicy::Skip,
+            near_threshold: 6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Output {
+    pub long_side: u32,
+    pub quality: u8,
+}
+
+impl Default for Output {
+    fn default() -> Self {
+        Self {
+            long_side: 2048,
+            quality: 92,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Workers {
+    pub count: Option<usize>,
+}
+
+impl Config {
+    /// Reject nonsense once, here, rather than turning a typo into thousands of
+    /// identical per-file errors: `long_side = 0` yields a zero-sized resize and
+    /// `quality = 0` fails the JPEG encoder, on every single photo.
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=8192).contains(&self.output.long_side) {
+            bail!(
+                "[output] long_side must be between 1 and 8192, got {}",
+                self.output.long_side
+            );
+        }
+        if !(1..=100).contains(&self.output.quality) {
+            bail!(
+                "[output] quality must be between 1 and 100, got {}",
+                self.output.quality
+            );
+        }
+        if self.dedup.near_threshold > 64 {
+            bail!(
+                "[dedup] near_threshold is a Hamming distance out of 64 bits, got {}",
+                self.dedup.near_threshold
+            );
+        }
+        let m = &self.model;
+        // An inverted band silently never fires, so nothing would ever be reviewed.
+        if !(0.0..=1.0).contains(&m.review_lo)
+            || !(0.0..=1.0).contains(&m.review_hi)
+            || m.review_lo > m.review_hi
+        {
+            bail!(
+                "[model] review_lo/review_hi need 0 <= review_lo <= review_hi <= 1, got {} and {}",
+                m.review_lo,
+                m.review_hi
+            );
+        }
+        if !(0.0..=1.0).contains(&m.keep_threshold) {
+            bail!(
+                "[model] keep_threshold must be between 0 and 1, got {}",
+                m.keep_threshold
+            );
+        }
+        if let Some(url) = &m.url {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                bail!("[model] url must start with http:// or https://, got {url}");
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn xdg_dirs() -> Result<BaseDirectories> {
+    BaseDirectories::with_prefix(APP).context("could not determine XDG directories (is HOME set?)")
+}
+
+/// $XDG_CONFIG_HOME/photo-collect/config.toml (or the --config override).
+/// Parent directories are created.
+pub fn config_path(override_path: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = override_path {
+        return Ok(p.to_path_buf());
+    }
+    Ok(xdg_dirs()?.place_config_file(CONFIG_FILE)?)
+}
+
+/// $XDG_STATE_HOME/photo-collect/db.sqlite3 — the manifest.
+/// App-prefixed so a generic "db.sqlite3" cannot collide with other apps.
+pub fn state_path() -> Result<PathBuf> {
+    Ok(xdg_dirs()?.place_state_file(STATE_FILE)?)
+}
+
+/// Load the config; a missing file yields defaults.
+pub fn load(path: &Path) -> Result<Config> {
+    if !path.exists() {
+        return Ok(Config::default());
+    }
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_sane() {
+        let c = Config::default();
+        assert_eq!(c.model.review_lo, 0.35);
+        assert_eq!(c.model.review_hi, 0.65);
+        assert_eq!(c.model.keep_threshold, 0.5);
+        assert_eq!(c.dedup.near, NearPolicy::Skip);
+        assert_eq!(c.dedup.near_threshold, 6);
+        assert_eq!(c.output.long_side, 2048);
+        assert_eq!(c.output.quality, 92);
+    }
+
+    #[test]
+    fn parses_a_full_config() {
+        let c: Config = toml::from_str(
+            r#"
+            [paths]
+            source = "/a"
+            final = "/b/final"
+            review = "/b/review"
+            [model]
+            url = "http://host:8080"
+            [dedup]
+            near = "keep"
+            near_threshold = 10
+            [output]
+            long_side = 1024
+            quality = 85
+            [workers]
+            count = 4
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.paths.source.unwrap(), PathBuf::from("/a"));
+        assert_eq!(c.paths.final_dir.unwrap(), PathBuf::from("/b/final"));
+        assert_eq!(c.paths.review.unwrap(), PathBuf::from("/b/review"));
+        assert_eq!(c.model.url.unwrap(), "http://host:8080");
+        assert_eq!(c.dedup.near, NearPolicy::Keep);
+        assert_eq!(c.dedup.near_threshold, 10);
+        assert_eq!(c.output.long_side, 1024);
+        assert_eq!(c.output.quality, 85);
+        assert_eq!(c.workers.count, Some(4));
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        assert!(toml::from_str::<Config>("[paths]\nsourse = \"/a\"").is_err());
+    }
+
+    #[test]
+    fn default_config_parses() {
+        let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert!(c.paths.source.is_none());
+    }
+
+    #[test]
+    fn defaults_validate() {
+        Config::default().validate().unwrap();
+    }
+
+    #[test]
+    fn nonsense_config_is_rejected_up_front() {
+        let cases = [
+            "[output]\nlong_side = 0",
+            "[output]\nquality = 0",
+            "[output]\nquality = 101",
+            "[dedup]\nnear_threshold = 65",
+            "[model]\nreview_lo = 0.9\nreview_hi = 0.1", // band could never fire
+            "[model]\nkeep_threshold = 2.0",
+            "[model]\nurl = \"192.0.2.50:8080\"",
+        ];
+        for case in cases {
+            let c: Config = toml::from_str(case).unwrap();
+            let err = c.validate().unwrap_err().to_string();
+            assert!(!err.is_empty(), "expected {case:?} to be rejected");
+        }
+    }
+}
