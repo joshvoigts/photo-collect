@@ -153,7 +153,7 @@ fn main() -> Result<()> {
             if !dry_run {
                 println!(
                     "scanned {} · queued {} · placed {} (keep {} · review {} · exclude {}) · \
-                     dup_exact {} · dup_near {} · small {} · errors {} ({} jpegs kept) · gone {}",
+                     dup_exact {} · dup_near {} · small {} · errors {} ({} jpegs kept) · gone {}{}",
                     s.scanned,
                     s.todo,
                     s.placed,
@@ -166,6 +166,7 @@ fn main() -> Result<()> {
                     s.errors,
                     s.error_jpegs,
                     s.gone,
+                    pipeline::skipped_note(s.skipped_roots),
                 );
             }
         }

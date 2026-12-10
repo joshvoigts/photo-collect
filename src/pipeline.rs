@@ -32,6 +32,9 @@ pub struct Summary {
     pub scanned: usize,
     pub todo: usize,
     pub gone: usize,
+    /// Source roots this run did not fully scan: missing ones, and ones the
+    /// walk found no photos under. Their rows are left alone.
+    pub skipped_roots: usize,
     pub placed: usize,
     pub dup_exact: usize,
     pub dup_near: usize,
@@ -43,6 +46,16 @@ pub struct Summary {
     pub errors: usize,
     /// Failures that left a JPEG behind in the errors folder.
     pub error_jpegs: usize,
+}
+
+/// The tail a run's summary line gets when it could not scan every root. Empty
+/// when it could, so a normal run does not grow a zero.
+pub fn skipped_note(skipped_roots: usize) -> String {
+    if skipped_roots == 0 {
+        String::new()
+    } else {
+        format!(" · sources skipped {skipped_roots}")
+    }
 }
 
 #[derive(Default)]
@@ -436,7 +449,18 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
             "warning: {} directories could not be read (incomplete scan; deletions will not be recorded)",
             walked.unreadable.len()
         );
-        for d in walked.unreadable.iter().take(5) {
+        // A root we could not read is the one that matters: that is a whole
+        // drive, not a corner of one, and it must not hide behind five
+        // unreadable subfolders.
+        for root in roots.iter().filter(|r| walked.unreadable.contains(r)) {
+            eprintln!("  unreadable source: {}", root.display());
+        }
+        for d in walked
+            .unreadable
+            .iter()
+            .filter(|d| !roots.contains(d))
+            .take(5)
+        {
             eprintln!("  unreadable: {}", d.display());
         }
     }
@@ -447,6 +471,25 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
         );
         for p in walked.non_utf8.iter().take(5) {
             eprintln!("  skipped: {}", p.display());
+        }
+    }
+
+    // A root that produced no photos is not evidence of a mass deletion: an
+    // unmounted mountpoint still exists and still reads as empty, and retiring
+    // every row under it would wipe a drive's manifest in one run. Only a root
+    // we actually saw photos under may retire rows.
+    let populated: Vec<&Path> = roots
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|root| walked.files.iter().any(|f| f.path.starts_with(root)))
+        .collect();
+    for root in roots.iter().map(PathBuf::as_path) {
+        if !populated.contains(&root) {
+            eprintln!(
+                "warning: no photos found under {} (an unmounted mountpoint looks like this); \
+                 its rows are left alone, not recorded as gone",
+                root.display()
+            );
         }
     }
 
@@ -473,26 +516,29 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
     let mut summary = Summary {
         scanned: seen.len(),
         todo: todo.len(),
+        skipped_roots: missing.len() + roots.len() - populated.len(),
         ..Default::default()
     };
 
     if opts.dry_run {
         println!(
-            "scanned {} photos, {} to process",
-            summary.scanned, summary.todo
+            "scanned {} photos, {} to process{}",
+            summary.scanned,
+            summary.todo,
+            skipped_note(summary.skipped_roots)
         );
         return Ok(summary);
     }
     if todo.is_empty() {
-        println!("nothing to do");
+        println!("nothing to do{}", skipped_note(summary.skipped_roots));
         return Ok(summary);
     }
 
     // Only trust deletions when the scan was complete, and only for the roots
-    // this run actually walked: a share that is gone is not a folder you
-    // emptied.
+    // this run actually walked and found photos under: a share that is gone, or
+    // a mountpoint with nothing mounted on it, is not a folder you emptied.
     if walked.unreadable.is_empty() {
-        for root in &roots {
+        for root in &populated {
             summary.gone += manifest.mark_gone(&root.to_string_lossy(), &seen)?;
         }
     }
@@ -1520,6 +1566,30 @@ mod tests {
             "the drive that is there is still processed"
         );
         assert_eq!(summary.gone, 0, "an unmounted share is not a deletion");
+        assert_eq!(summary.skipped_roots, 1);
+    }
+
+    /// The nastier version of a missing drive: the mountpoint still exists and
+    /// still reads cleanly, so the scan is "complete" and the only evidence is
+    /// that the root is empty. That must not retire its rows either.
+    #[test]
+    fn an_empty_root_does_not_retire_its_rows() {
+        let fx = Fixture::new("empty-root");
+        let (s2, _keep) = extra_root("empty-root-extra");
+        make_jpeg(&s2.join("a.jpg"), 0);
+
+        let mut cfg = fx.config();
+        cfg.paths.sources = vec![fx.s.clone(), s2.clone()];
+        assert_eq!(run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap().placed, 1);
+
+        // Unmounted: the folder is still there, with nothing in it.
+        std::fs::remove_file(s2.join("a.jpg")).unwrap();
+        make_jpeg(&fx.s.join("b.jpg"), 1); // something new on the root that is there
+
+        let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+        assert_eq!(summary.placed, 1);
+        assert_eq!(summary.gone, 0, "an empty root is not a deletion");
+        assert_eq!(summary.skipped_roots, 1);
     }
 
     /// A photo that fails must give back its slot in the dedup index. If it
