@@ -39,6 +39,8 @@ pub struct Summary {
     pub review: usize,
     pub exclude: usize,
     pub errors: usize,
+    /// Failures that left a JPEG behind in the errors folder.
+    pub error_jpegs: usize,
 }
 
 #[derive(Default)]
@@ -50,6 +52,21 @@ struct Counters {
     review: AtomicUsize,
     exclude: AtomicUsize,
     errors: AtomicUsize,
+    error_jpegs: AtomicUsize,
+}
+
+/// A failed attempt. `kept` is set when the photo was already converted: its
+/// JPEG goes to the errors folder so a human can look at what the server choked
+/// on, and the manifest row points at it so the next good attempt clears it.
+struct AttemptFailed {
+    error: anyhow::Error,
+    kept: Option<PathBuf>,
+}
+
+impl From<anyhow::Error> for AttemptFailed {
+    fn from(error: anyhow::Error) -> Self {
+        Self { error, kept: None }
+    }
 }
 
 struct Ctx<'a> {
@@ -60,6 +77,8 @@ struct Ctx<'a> {
     counters: &'a Counters,
     final_dir: &'a Path,
     review_dir: &'a Path,
+    /// Absent when `[paths].errors` is unset; failures then leave no file.
+    errors_dir: Option<&'a Path>,
     /// Output names handed out this run, so two workers cannot both settle on
     /// the same name and overwrite each other.
     claimed: &'a Mutex<HashSet<String>>,
@@ -167,6 +186,16 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
     // valid output, so clear them out before writing anything new.
     sweep_parts(&final_dir);
     sweep_parts(&review_dir);
+    // Optional: without an errors folder a failure leaves only a manifest row.
+    let errors_dir = match cfg.paths.errors.clone() {
+        Some(dir) => {
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+            sweep_parts(&dir);
+            Some(dir)
+        }
+        None => None,
+    };
 
     let index = Arc::new(Mutex::new(manifest.load_hashes()?));
     let manifest = Arc::new(manifest);
@@ -210,6 +239,7 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
         let agent = agent.clone();
         let final_dir = final_dir.clone();
         let review_dir = review_dir.clone();
+        let errors_dir = errors_dir.clone();
         handles.push(std::thread::spawn(move || {
             let ctx = Ctx {
                 cfg: &cfg,
@@ -219,6 +249,7 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
                 counters: &counters,
                 final_dir: &final_dir,
                 review_dir: &review_dir,
+                errors_dir: errors_dir.as_deref(),
                 claimed: &claimed,
                 no_decide: opts.no_decide,
             };
@@ -254,6 +285,7 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
     summary.review = counters.review.load(Ordering::Relaxed);
     summary.exclude = counters.exclude.load(Ordering::Relaxed);
     summary.errors = counters.errors.load(Ordering::Relaxed);
+    summary.error_jpegs = counters.error_jpegs.load(Ordering::Relaxed);
     Ok(summary)
 }
 
@@ -273,11 +305,23 @@ fn needs_processing(row: Option<&Record>, f: &Found, opts: Options) -> bool {
             STATUS_UNSUPPORTED => heic_supported(),
             // Placed but never decided came from a --no-decide pass: a run that
             // does have a model should finish the job instead of skipping it.
-            STATUS_PLACED => r.decision.is_none() && !opts.no_decide,
+            // Either way, a row whose JPEG is no longer on disk is worth doing
+            // again: outputs get moved or deleted by hand, and the manifest has
+            // no other way to notice, since "placed" is otherwise terminal.
+            STATUS_PLACED => (r.decision.is_none() && !opts.no_decide) || output_missing(r),
             // Exact and near duplicates stay as they are.
             _ => false,
         },
     }
+}
+
+/// The manifest says this photo was placed, but the file is not there. Statting
+/// each placed row on every run is the price of trusting the disk over the
+/// database, and it is a cheap price.
+fn output_missing(r: &Record) -> bool {
+    r.out_path
+        .as_deref()
+        .is_some_and(|p| !Path::new(p).exists())
 }
 
 /// Remove `.part` files a killed run left in an output folder.
@@ -295,7 +339,7 @@ fn sweep_parts(dir: &Path) {
 
 fn process_file(f: &Found, ctx: &Ctx<'_>) {
     let key = f.path.to_string_lossy().into_owned();
-    if let Err(e) = try_process(f, ctx, &key) {
+    if let Err(fail) = try_process(f, ctx, &key) {
         ctx.counters.errors.fetch_add(1, Ordering::Relaxed);
         // Give back the place this photo reserved in the dedup index. Leaving
         // it there means every later copy is recorded as a duplicate of a file
@@ -306,20 +350,27 @@ fn process_file(f: &Found, ctx: &Ctx<'_>) {
             idx.sha.retain(|_, path| *path != key);
             idx.near.retain(|(_, path)| *path != key);
         }
+        if fail.kept.is_some() {
+            ctx.counters.error_jpegs.fetch_add(1, Ordering::Relaxed);
+        }
         let rec = Record {
             src_path: key.clone(),
             size: f.size,
             mtime_ns: f.mtime_ns,
             status: STATUS_ERROR.into(),
-            error: Some(format!("{e:#}")),
+            error: Some(format!("{:#}", fail.error)),
+            // Set only for the copy in the errors folder; `mark_error` leaves
+            // an existing output path alone otherwise, because that file is
+            // still on disk.
+            out_path: fail.kept.map(|p| p.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        // This updates status and error only: the hashes and output path from
-        // an earlier success still describe a file that exists on disk.
+        // This updates status and error: the hashes and output path from an
+        // earlier success still describe a file that exists on disk.
         if let Err(me) = ctx.manifest.mark_error(&rec) {
             eprintln!("manifest write failed for {}: {me:#}", f.path.display());
         }
-        eprintln!("error processing {}: {e:#}", f.path.display());
+        eprintln!("error processing {}: {:#}", f.path.display(), fail.error);
     }
 }
 
@@ -339,8 +390,15 @@ fn hex(bytes: &[u8]) -> String {
 /// after this attempt succeeds; deleting it up front would mean a transient
 /// failure (a share that blinked, a server that is down) costs us a photo we
 /// already had.
-fn try_process(f: &Found, ctx: &Ctx<'_>, key: &str) -> Result<Option<PathBuf>> {
-    let previous = ctx.manifest.get(key)?.and_then(|r| r.out_path);
+fn try_process(f: &Found, ctx: &Ctx<'_>, key: &str) -> Result<Option<PathBuf>, AttemptFailed> {
+    // Take the row's output path only if the file is still there. A path whose
+    // file is gone is why this photo is being processed again at all, and
+    // treating it as a live output would leave the new JPEG unreachable.
+    let previous = ctx
+        .manifest
+        .get(key)?
+        .and_then(|r| r.out_path)
+        .filter(|p| Path::new(p).exists());
     let placed = process_one(f, ctx, key, previous.as_deref())?;
     if let Some(old) = &previous {
         if placed.as_deref() != Some(Path::new(old)) {
@@ -350,15 +408,15 @@ fn try_process(f: &Found, ctx: &Ctx<'_>, key: &str) -> Result<Option<PathBuf>> {
     Ok(placed)
 }
 
-/// `previous` is what an earlier run placed at this path, if anything; it is
-/// ours to reuse as an output name. Returns the path written, or `None` when
+/// `previous` is a live output an earlier run placed for this photo, if any; it
+/// is ours to reuse as an output name. Returns the path written, or `None` when
 /// the file produced no output (duplicate or unsupported format).
 fn process_one(
     f: &Found,
     ctx: &Ctx<'_>,
     key: &str,
     previous: Option<&str>,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<PathBuf>, AttemptFailed> {
     let format = decode::format_for_ext(&f.path).context("unrecognized photo format")?;
 
     // HEIC without the feature compiled in: record and move on, before reading
@@ -379,10 +437,14 @@ fn process_one(
     let sha = hex(&Sha256::digest(&bytes));
 
     // Exact-duplicate check. The hash is reserved under the lock so two
-    // workers can never both claim the same bytes.
+    // workers can never both claim the same bytes. The index has an entry for
+    // this photo too — being seen before is why it is being reprocessed — so a
+    // photo must not be reported as a duplicate of itself.
     let exact_of = {
         let mut idx = ctx.index.lock().unwrap_or_else(|e| e.into_inner());
-        idx.sha.insert(sha.clone(), key.to_string())
+        idx.sha
+            .insert(sha.clone(), key.to_string())
+            .filter(|other| other != key)
     };
     if let Some(other) = exact_of {
         let rec = Record {
@@ -410,8 +472,12 @@ fn process_one(
         let best = idx
             .near
             .iter()
+            .filter(|(_, other)| other != key)
             .map(|(p, s)| (phash::hamming(h, *p), s.clone()))
             .min_by_key(|(d, _)| *d);
+        // Replace this photo's own entry rather than adding another one: a
+        // reprocess would otherwise grow the index by one hash per run.
+        idx.near.retain(|(_, other)| other != key);
         idx.near.push((h, key.to_string()));
         best.filter(|(d, _)| (*d as u64) <= ctx.cfg.dedup.near_threshold as u64)
     };
@@ -465,7 +531,20 @@ fn process_one(
             .url
             .as_deref()
             .context("no model server configured")?;
-        let p = decide::ask(ctx.agent, url, &ctx.cfg.model.name, &jpeg)?;
+        let p = match decide::ask(ctx.agent, url, &ctx.cfg.model.name, &jpeg) {
+            Ok(p) => p,
+            Err(error) => {
+                // The conversion worked and only the decision failed, so keep
+                // what we have: a human can open the JPEG the server choked on
+                // instead of looking at an error string. A photo that already
+                // has an output has something to look at, so no second copy.
+                let kept = match (ctx.errors_dir, previous) {
+                    (Some(dir), None) => write_output(dir, None, &stem, &jpeg, ctx.claimed).ok(),
+                    _ => None,
+                };
+                return Err(AttemptFailed { error, kept });
+            }
+        };
         let d = decide::classify(
             p,
             ctx.cfg.model.review_lo,
@@ -482,10 +561,7 @@ fn process_one(
         // reprocesses it (see `needs_processing`).
         _ => ctx.review_dir,
     };
-    let out_path = claim_output_name(dir, &stem, previous, ctx.claimed);
-    let tmp = out_path.with_extension("jpg.part");
-    std::fs::write(&tmp, &jpeg).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &out_path).with_context(|| format!("placing {}", out_path.display()))?;
+    let out_path = write_output(dir, previous, &stem, &jpeg, ctx.claimed)?;
     let out_bytes = jpeg.len() as i64;
 
     let rec = Record {
@@ -530,6 +606,23 @@ fn encode_jpeg(img: RgbImage, quality: u8) -> Result<Vec<u8>> {
     let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
     enc.encode_image(&img).context("JPEG encoding")?;
     Ok(buf)
+}
+
+/// Write `jpeg` into `dir` under a name nothing else owns and return its path.
+/// The bytes land in a `.part` file first, so a killed run cannot leave a
+/// half-written JPEG that looks like finished output.
+fn write_output(
+    dir: &Path,
+    previous: Option<&str>,
+    stem: &str,
+    jpeg: &[u8],
+    claimed: &Mutex<HashSet<String>>,
+) -> Result<PathBuf> {
+    let out_path = claim_output_name(dir, stem, previous, claimed);
+    let tmp = out_path.with_extension("jpg.part");
+    std::fs::write(&tmp, jpeg).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &out_path).with_context(|| format!("placing {}", out_path.display()))?;
+    Ok(out_path)
 }
 
 /// Pick an output path that nothing else is using.
@@ -679,6 +772,25 @@ mod tests {
         assert!(!needs_processing(Some(&placed), &found(1, 1), DECIDING));
     }
 
+    /// A placed row whose output is still on disk is done; one whose output has
+    /// gone missing is not, whatever the manifest remembers.
+    #[test]
+    fn a_placed_row_whose_output_is_gone_is_live_again() {
+        let mut placed = row(STATUS_PLACED, 1, 1);
+        placed.decision = Some("keep".into());
+        placed.out_path = Some("/definitely/not/there/20101031-090053_230e1387.jpg".into());
+        assert!(needs_processing(Some(&placed), &found(1, 1), DECIDING));
+        // Even a --no-decide run restores a file that went missing.
+        assert!(needs_processing(
+            Some(&placed),
+            &found(1, 1),
+            SKIPPING_DECISIONS
+        ));
+        // With the file present the same row is left alone.
+        placed.out_path = None;
+        assert!(!needs_processing(Some(&placed), &found(1, 1), DECIDING));
+    }
+
     /// Files recorded as unsupported by a build without HEIC should be retried
     /// once the feature is compiled in, and left alone while it is not.
     #[test]
@@ -741,6 +853,7 @@ mod tests {
                 source: Some(s.clone()),
                 final_dir: Some(f.clone()),
                 review: Some(r.clone()),
+                errors: None,
             },
             ..Default::default()
         };
@@ -838,9 +951,10 @@ mod tests {
         s: PathBuf,
         f: PathBuf,
         r: PathBuf,
+        e: PathBuf,
         db: PathBuf,
         // Held so the folders survive the test body.
-        _dirs: (TempDir, TempDir, TempDir, TempDir),
+        _dirs: (TempDir, TempDir, TempDir, TempDir, TempDir),
     }
 
     impl Fixture {
@@ -848,11 +962,13 @@ mod tests {
             let src = TempDir::new(&format!("{tag}-src"));
             let fin = TempDir::new(&format!("{tag}-fin"));
             let rev = TempDir::new(&format!("{tag}-rev"));
+            let err = TempDir::new(&format!("{tag}-err"));
             let state = TempDir::new(&format!("{tag}-state"));
             let s = src.0.join("s");
             let f = fin.0.join("f");
             let r = rev.0.join("r");
-            for d in [&s, &f, &r] {
+            let e = err.0.join("e");
+            for d in [&s, &f, &r, &e] {
                 std::fs::create_dir_all(d).unwrap();
             }
             Self {
@@ -860,8 +976,9 @@ mod tests {
                 s: std::fs::canonicalize(&s).unwrap(),
                 f,
                 r,
+                e: std::fs::canonicalize(&e).unwrap(),
                 db: state.0.join("db.sqlite3"),
-                _dirs: (src, fin, rev, state),
+                _dirs: (src, fin, rev, err, state),
             }
         }
 
@@ -871,6 +988,7 @@ mod tests {
                     source: Some(self.s.clone()),
                     final_dir: Some(self.f.clone()),
                     review: Some(self.r.clone()),
+                    errors: Some(self.e.clone()),
                 },
                 // One worker: the order files are handled in stops depending on
                 // thread timing.
@@ -905,6 +1023,10 @@ mod tests {
         assert_eq!(summary.placed, 0);
         assert!(std::fs::read_dir(&fx.f).unwrap().next().is_none());
         assert!(std::fs::read_dir(&fx.r).unwrap().next().is_none());
+        assert!(
+            std::fs::read_dir(&fx.e).unwrap().next().is_none(),
+            "files that cannot be decoded were never converted, so there is nothing to keep"
+        );
     }
 
     /// A rerun that fails must not take away the JPEG the previous run placed.
@@ -941,6 +1063,95 @@ mod tests {
             .unwrap();
         assert_eq!(row.status, STATUS_ERROR);
         assert_eq!(row.out_path.as_deref(), Some(out.as_str()));
+        assert!(
+            std::fs::read_dir(&fx.e).unwrap().next().is_none(),
+            "the photo already has an output to look at; do not keep a second copy"
+        );
+    }
+
+    /// A photo that converts but cannot be decided keeps its JPEG in the errors
+    /// folder: a human can open the photo the server choked on instead of
+    /// reading an error string. The row points at that copy, so the next
+    /// attempt that gets further clears it away.
+    #[test]
+    fn a_failed_decision_keeps_the_jpeg_in_the_errors_folder() {
+        let fx = Fixture::new("keepjpeg");
+        make_jpeg(&fx.s.join("a.jpg"), 0);
+        let mut cfg = fx.config();
+        cfg.model.url = Some("http://127.0.0.1:1".into()); // nothing listens there
+
+        let failed = run(&cfg, DECIDING, &fx.db).unwrap();
+        assert_eq!(failed.errors, 1);
+        assert_eq!(failed.error_jpegs, 1);
+
+        let kept: Vec<PathBuf> = std::fs::read_dir(&fx.e)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(kept.len(), 1, "the converted JPEG is kept, not lost");
+        image::load_from_memory(&std::fs::read(&kept[0]).unwrap())
+            .expect("the kept file is a readable JPEG");
+
+        let m = Manifest::open(&fx.db).unwrap();
+        let key = fx.s.join("a.jpg").to_string_lossy().into_owned();
+        let row = m.get(&key).unwrap().expect("row for a.jpg");
+        assert_eq!(row.status, STATUS_ERROR);
+        assert_eq!(
+            row.out_path.as_deref(),
+            kept[0].to_str(),
+            "the row owns the kept copy, otherwise nobody can clean it up"
+        );
+        assert!(std::fs::read_dir(&fx.r).unwrap().next().is_none());
+
+        // Retrying without the model gets the photo placed for real, and the
+        // copy it was holding goes away.
+        let retried = run(
+            &cfg,
+            Options {
+                retry_errors: true,
+                dry_run: false,
+                no_decide: true,
+            },
+            &fx.db,
+        )
+        .unwrap();
+        assert_eq!(retried.placed, 1);
+        assert_eq!(std::fs::read_dir(&fx.r).unwrap().count(), 1);
+        assert!(
+            std::fs::read_dir(&fx.e).unwrap().next().is_none(),
+            "the kept copy should be removed once the photo is placed"
+        );
+    }
+
+    /// A placed photo whose JPEG was deleted or moved by hand is invisible to
+    /// the manifest: "placed" is terminal, so without statting the output the
+    /// file is gone for good and every run cheerfully reports nothing to do.
+    #[test]
+    fn a_vanished_output_is_placed_again() {
+        let fx = Fixture::new("vanish");
+        make_jpeg(&fx.s.join("a.jpg"), 0);
+        assert_eq!(
+            run(&fx.config(), SKIPPING_DECISIONS, &fx.db)
+                .unwrap()
+                .placed,
+            1
+        );
+
+        let m = Manifest::open(&fx.db).unwrap();
+        let key = fx.s.join("a.jpg").to_string_lossy().into_owned();
+        let out = m.get(&key).unwrap().unwrap().out_path.unwrap();
+        std::fs::remove_file(&out).unwrap();
+
+        let again = run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+        assert_eq!(
+            again.todo, 1,
+            "the row is live again now that the file is gone"
+        );
+        assert_eq!(again.placed, 1);
+        assert!(
+            Path::new(&out).exists(),
+            "the name it owns is reused: {out}"
+        );
     }
 
     #[test]

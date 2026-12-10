@@ -1,6 +1,6 @@
 # photo-collect
 
-One binary that turns a sprawling photo library into a curated flat folder. It walks a source tree, converts every new photo to a 2048px JPEG (oriented, EXIF stripped), deduplicates by content and perceptual hash, asks a local decision model ([d1-2B](https://huggingface.co/LiquidAI/d1-2B) via llama-server's `/v1/systemone`) three yes/no questions, and files keepers into a flat folder while everything else goes to a review folder. Originals are only ever read, never copied or modified, so the destination only holds the converted JPEGs.
+One binary that turns a sprawling photo library into a curated flat folder. It walks a source tree, converts every new photo to a 2048px JPEG (oriented, EXIF stripped), deduplicates by content and perceptual hash, asks a local decision model ([d1-2B](https://huggingface.co/LiquidAI/d1-2B) via llama-server's `/v1/systemone`) three yes/no questions, and files keepers into a flat folder while everything else goes to a review folder — and anything that fails goes to an errors folder. Originals are only ever read, never copied or modified, so the destination only holds the converted JPEGs.
 
 Runs on macOS and Linux. No runtime system dependencies — SQLite is compiled in. Building needs a C compiler for that bundled SQLite.
 
@@ -25,13 +25,14 @@ $EDITOR $_                  # fill in [paths] and [model].url
 source = "/mnt/share/path/to/photos"   # originals, scanned recursively
 final  = "/mnt/usb/photos/final"       # keepers, one flat folder
 review = "/mnt/usb/photos/review"      # model-excluded or uncertain photos
+errors = "/mnt/usb/photos/errors"      # converted copies of photos that failed (optional)
 
 [model]
 url = "http://192.0.2.50:8080"       # llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0 -b 8192 -ub 8192
 name = "d1-2B"                         # sent as the request's "model"; llama-server rejects a request without one
 ```
 
-Every path can be overridden per-run with `--source`, `--final`, `--review`, `--server`, `--model`.
+Every path can be overridden per-run with `--source`, `--final`, `--review`, `--errors`, `--server`, `--model`. The base URL is enough for `[model].url`; a pasted trailing `/v1` is accepted rather than doubled into `/v1/v1/systemone`, which 404s every photo.
 
 ## Run
 
@@ -46,7 +47,11 @@ The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys every 
 
 `--no-decide` converts and dedupes without touching the model. Since nothing was decided, the JPEGs land in the **review** folder, never in `final/` — a later `ingest` with `[model].url` set recognises them as still undecided and finishes them. That means a decision pass re-encodes those files, so it is cheaper to have the server running from the start.
 
-A file that fails is recorded and skipped (retry those with `--retry-errors`). Failing never costs you work already done: a photo that was placed on an earlier run keeps its JPEG and its manifest row even if a later attempt on it fails, and it gives back its slot in the dedup index so its burst-mates are not filed as duplicates of a photo that was never placed.
+A file that fails is recorded and skipped (retry those with `--retry-errors`). If it failed after it was already converted — a model error, not a decode error — its JPEG is written to the **errors** folder instead of vanishing, so you can see which photos the run dropped; that copy is removed by the next attempt that places the photo for real. Configuring `[paths].errors` is optional: without it a failure leaves only a manifest row.
+
+Failing never costs you work already done: a photo that was placed on an earlier run keeps its JPEG and its manifest row even if a later attempt on it fails, and it gives back its slot in the dedup index so its burst-mates are not filed as duplicates of a photo that was never placed.
+
+The disk outranks the manifest. A row that says `placed` is only skipped while its JPEG is actually there, so files you move or delete by hand are re-created on the next run instead of being quietly missing forever.
 
 ## How photos are named
 

@@ -134,6 +134,18 @@ fn post(agent: &ureq::Agent, endpoint: &str, body: &Value) -> Result<Value, Fail
     resp.body_mut().read_json::<Value>().map_err(transport)
 }
 
+/// `[model].url` is the server's base URL, but pasting llama-server's
+/// OpenAI-compatible `/v1` prefix along with it is an easy mistake and a costly
+/// one: every photo in the run comes back 404, because the path we build is
+/// `{base}/v1/systemone`. Accepting both spellings costs three lines.
+fn systemone_endpoint(url: &str) -> String {
+    let mut base = url.trim_end_matches('/');
+    while let Some(stripped) = base.strip_suffix("/v1") {
+        base = stripped;
+    }
+    format!("{base}/v1/systemone")
+}
+
 /// Ask the decision model about one JPEG. One forward pass, zero output
 /// tokens, three probabilities back.
 pub fn ask(agent: &ureq::Agent, url: &str, model: &str, jpeg: &[u8]) -> Result<Probabilities> {
@@ -147,7 +159,7 @@ pub fn ask(agent: &ureq::Agent, url: &str, model: &str, jpeg: &[u8]) -> Result<P
         "images": [format!("data:image/jpeg;base64,{b64}")],
         "questions": questions(),
     });
-    let endpoint = format!("{}/v1/systemone", url.trim_end_matches('/'));
+    let endpoint = systemone_endpoint(url);
     let mut attempt = 1u32;
     let resp: Value = loop {
         match post(agent, &endpoint, &body) {
@@ -231,6 +243,27 @@ mod tests {
         assert_eq!(Decision::Keep.as_str(), "keep");
         assert_eq!(Decision::Review.as_str(), "review");
         assert_eq!(Decision::Exclude.as_str(), "exclude");
+    }
+
+    #[test]
+    fn server_url_may_carry_the_v1_prefix() {
+        for url in [
+            "http://192.0.2.50:8080",
+            "http://192.0.2.50:8080/",
+            "http://192.0.2.50:8080/v1",
+            "http://192.0.2.50:8080/v1/",
+        ] {
+            assert_eq!(
+                systemone_endpoint(url),
+                "http://192.0.2.50:8080/v1/systemone",
+                "{url} should reach the same endpoint"
+            );
+        }
+        // A path prefix that is part of the deployment is kept.
+        assert_eq!(
+            systemone_endpoint("http://host:8080/llama"),
+            "http://host:8080/llama/v1/systemone"
+        );
     }
 
     #[test]

@@ -43,6 +43,9 @@ enum Cmd {
         /// Folder for photos the model excluded or was unsure about
         #[arg(long)]
         review: Option<PathBuf>,
+        /// Folder for converted copies of photos that failed; optional
+        #[arg(long)]
+        errors: Option<PathBuf>,
         /// llama-server base URL running d1-2B
         #[arg(long)]
         server: Option<String>,
@@ -89,6 +92,7 @@ fn main() -> Result<()> {
             source,
             final_dir,
             review,
+            errors,
             server,
             model,
             workers,
@@ -105,6 +109,9 @@ fn main() -> Result<()> {
             }
             if review.is_some() {
                 cfg.paths.review = review;
+            }
+            if errors.is_some() {
+                cfg.paths.errors = errors;
             }
             if server.is_some() {
                 cfg.model.url = server;
@@ -128,7 +135,7 @@ fn main() -> Result<()> {
             if !dry_run {
                 println!(
                     "scanned {} · queued {} · placed {} (keep {} · review {} · exclude {}) · \
-                     dup_exact {} · dup_near {} · errors {} · gone {}",
+                     dup_exact {} · dup_near {} · errors {} ({} jpegs kept) · gone {}",
                     s.scanned,
                     s.todo,
                     s.placed,
@@ -138,6 +145,7 @@ fn main() -> Result<()> {
                     s.dup_exact,
                     s.dup_near,
                     s.errors,
+                    s.error_jpegs,
                     s.gone,
                 );
             }

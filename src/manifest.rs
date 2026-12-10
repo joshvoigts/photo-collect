@@ -158,19 +158,24 @@ impl Manifest {
     }
 
     /// Record a failure for `src_path` while keeping whatever an earlier
-    /// successful run learned (hashes, probabilities, the output it placed).
-    /// A replace would lose the output path and orphan the file on disk.
+    /// successful run learned (hashes, probabilities). A replace would lose the
+    /// output path and orphan the file on disk — but when the caller passes a
+    /// new `out_path` (the JPEG kept in the errors folder) it takes over,
+    /// because that is the copy this photo now owns: the old path is dead, or
+    /// there would have been nothing to keep.
     pub fn mark_error(&self, r: &Record) -> Result<()> {
         let conn = self.conn();
         let updated = conn.execute(
-            "UPDATE photos SET status = ?1, size = ?2, mtime_ns = ?3, error = ?4, ingested_at = ?5 \
-             WHERE src_path = ?6",
+            "UPDATE photos SET status = ?1, size = ?2, mtime_ns = ?3, error = ?4, ingested_at = ?5, \
+             out_path = COALESCE(?6, out_path) \
+             WHERE src_path = ?7",
             params![
                 STATUS_ERROR,
                 &r.size,
                 &r.mtime_ns,
                 &r.error,
                 naming::now_secs(),
+                &r.out_path,
                 &r.src_path,
             ],
         )?;
@@ -459,6 +464,17 @@ mod tests {
         assert_eq!(r.out_bytes, 4242);
         assert_eq!(r.sha256.as_deref(), Some("deadbeef"));
         assert_eq!(r.phash.as_deref(), Some("a1b2c3d4e5f60708"));
+
+        // A kept JPEG in the errors folder takes over. The old output is gone
+        // (that is why this photo was being reprocessed), so the row has to
+        // point at the copy or the next attempt cannot clean it up.
+        let mut failed = rec("/a.jpg", STATUS_ERROR);
+        failed.out_path = Some("/out/errors/20240714-143022_a1b2c3d4.jpg".into());
+        m.mark_error(&failed).unwrap();
+        assert_eq!(
+            m.get("/a.jpg").unwrap().unwrap().out_path.as_deref(),
+            Some("/out/errors/20240714-143022_a1b2c3d4.jpg")
+        );
 
         // A brand-new path with no row gets the failure inserted instead.
         m.mark_error(&rec("/brand-new.jpg", STATUS_ERROR)).unwrap();
