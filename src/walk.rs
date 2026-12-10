@@ -9,6 +9,7 @@ pub struct Found {
     pub mtime_ns: i64,
 }
 
+#[derive(Default)]
 pub struct WalkResult {
     pub files: Vec<Found>,
     /// Directories we could not read, and entries we could not stat. Any entry
@@ -19,6 +20,21 @@ pub struct WalkResult {
     /// path, and lossy-convert would let two different files collapse onto one
     /// key and overwrite each other's row, so these are skipped and reported.
     pub non_utf8: Vec<PathBuf>,
+}
+
+/// Recursively collect photo files under every root, as one scan. The roots
+/// must not overlap (the caller drops nested ones), and the result is sorted by
+/// path so a multi-root run is as deterministic as a single-root one.
+pub fn walk_roots(roots: &[PathBuf]) -> WalkResult {
+    let mut out = WalkResult::default();
+    for root in roots {
+        let found = walk(root);
+        out.files.extend(found.files);
+        out.unreadable.extend(found.unreadable);
+        out.non_utf8.extend(found.non_utf8);
+    }
+    out.files.sort_by(|a, b| a.path.cmp(&b.path));
+    out
 }
 
 /// Recursively collect photo files under `root`. Hidden files and directories

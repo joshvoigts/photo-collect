@@ -1,6 +1,6 @@
 # photo-collect
 
-One binary that turns a sprawling photo library into a curated flat folder. It walks a source tree, converts every new photo to a 2048px JPEG (oriented, EXIF stripped), deduplicates by content and perceptual hash, asks a local decision model ([d1-2B](https://huggingface.co/LiquidAI/d1-2B) via llama-server's `/v1/systemone`) three yes/no questions, and files keepers into a flat folder, exclusions into an exclude folder, everything it could not call into a review folder, and anything that fails into an errors folder. Originals are only ever read, never copied or modified, so the destination only holds the converted JPEGs.
+One binary that turns a sprawling photo library into a curated flat folder. It walks one or more source trees, converts every new photo to a 2048px JPEG (oriented, EXIF stripped), deduplicates by content and perceptual hash, asks a local decision model ([d1-2B](https://huggingface.co/LiquidAI/d1-2B) via llama-server's `/v1/systemone`) three yes/no questions, and files keepers into a flat folder, exclusions into an exclude folder, everything it could not call into a review folder, and anything that fails into an errors folder. Originals are only ever read, never copied or modified, so the destination only holds the converted JPEGs.
 
 Runs on macOS and Linux. No runtime system dependencies — SQLite is compiled in. Building needs a C compiler for that bundled SQLite.
 
@@ -22,7 +22,7 @@ $EDITOR $_                  # fill in [paths] and [model].url
 
 ```toml
 [paths]
-source = "/mnt/share/path/to/photos"   # originals, scanned recursively
+sources = ["/mnt/share/path/to/photos"] # originals, scanned recursively
 final   = "/mnt/usb/photos/final"      # keepers, one flat folder
 review  = "/mnt/usb/photos/review"     # awaiting a human: unsure or undecided
 exclude = "/mnt/usb/photos/exclude"    # out of the library: the model's no, or yours
@@ -34,6 +34,8 @@ name = "d1-2B"                         # sent as the request's "model"; llama-se
 ```
 
 Every path can be overridden per-run with `--source`, `--final`, `--review`, `--exclude`, `--errors`, `--server`, `--model`. The base URL is enough for `[model].url`; a pasted trailing `/v1` is accepted rather than doubled into `/v1/v1/systemone`, which 404s every photo.
+
+`sources` takes as many roots as you have drives, shares, or import folders, and they are one library: dedup is global, so the same photo sitting on two of them is a duplicate like any other copy. Repeat `--source` to override the list from the CLI. A root nested inside another is walked once — name `/photos` and `/photos/2024` and 2024's files are not scanned twice. A root that is not there (an unmounted share, a sleeping USB drive) is skipped with a warning and its rows are left alone, so the drives that *are* mounted still get ingested and nothing is recorded as deleted.
 
 ## Run
 

@@ -337,26 +337,55 @@ pub fn check(cfg: &Config, state_path: &Path) -> Result<Audit> {
     audit(&dirs, &manifest)
 }
 
+/// The source roots, canonicalized, with any root nested inside another dropped:
+/// walking both would hash every file in the inner one twice and then file the
+/// second pass as a duplicate of itself.
+///
+/// Roots that do not exist come back separately rather than aborting the run.
+/// An unmounted share must not look like a mass deletion, but it must not stop
+/// the drives that are mounted either — the caller skips their gone-marking.
+fn roots(cfg: &Config) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    if cfg.paths.sources.is_empty() {
+        bail!("no source directory: set [paths].sources or pass --source");
+    }
+    let mut existing: Vec<PathBuf> = Vec::new();
+    let mut missing: Vec<PathBuf> = Vec::new();
+    for configured in &cfg.paths.sources {
+        if !configured.exists() {
+            missing.push(configured.clone());
+            continue;
+        }
+        // The manifest keys rows by these paths and `mark_gone` matches on the
+        // source prefix, so `--source photos` and `--source ./photos` have to
+        // mean the same files.
+        let root = canonical(configured);
+        if !existing.contains(&root) {
+            existing.push(root);
+        }
+    }
+    let mut roots = existing.clone();
+    roots.retain(|r| !existing.iter().any(|o| o != r && r.starts_with(o)));
+    Ok((roots, missing))
+}
+
 pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
     cfg.validate()?;
-    let source = cfg
-        .paths
-        .source
-        .as_ref()
-        .context("no source directory: set [paths].source or pass --source")?
-        .clone();
-    let dirs = Dirs::resolve(cfg)?;
-
-    if !source.exists() {
-        bail!(
-            "source does not exist: {} (an unmounted SMB share looks like this; refusing to guess)",
-            source.display()
+    let (roots, missing) = roots(cfg)?;
+    for path in &missing {
+        eprintln!(
+            "warning: source does not exist, skipped: {} (an unmounted SMB share looks like \
+             this; its photos are left alone, not recorded as gone)",
+            path.display()
         );
     }
-    // The manifest keys rows by these paths and `mark_gone` matches on the
-    // source prefix, so `--source photos` and `--source ./photos` have to mean
-    // the same files.
-    let source = std::fs::canonicalize(&source).unwrap_or(source);
+    if roots.is_empty() {
+        bail!(
+            "no source directory exists: set [paths].sources or pass --source (an unmounted \
+             SMB share looks like this; refusing to guess)"
+        );
+    }
+    let dirs = Dirs::resolve(cfg)?;
+
     if !opts.no_decide && cfg.model.url.is_none() {
         bail!("no model server: set [model].url or pass --server, or use --no-decide");
     }
@@ -401,7 +430,7 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
         }
     }
 
-    let walked = walk::walk(&source);
+    let walked = walk::walk_roots(&roots);
     if !walked.unreadable.is_empty() {
         eprintln!(
             "warning: {} directories could not be read (incomplete scan; deletions will not be recorded)",
@@ -459,9 +488,13 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
         return Ok(summary);
     }
 
-    // Only trust deletions when the scan was complete.
+    // Only trust deletions when the scan was complete, and only for the roots
+    // this run actually walked: a share that is gone is not a folder you
+    // emptied.
     if walked.unreadable.is_empty() {
-        summary.gone = manifest.mark_gone(&source.to_string_lossy(), &seen)?;
+        for root in &roots {
+            summary.gone += manifest.mark_gone(&root.to_string_lossy(), &seen)?;
+        }
     }
 
     let dirs = dirs.prepare()?;
@@ -1257,7 +1290,7 @@ mod tests {
 
         let mut cfg = Config {
             paths: Paths {
-                source: Some(s.clone()),
+                sources: vec![s.clone()],
                 final_dir: Some(f.clone()),
                 review: Some(r.clone()),
                 exclude: Some(x.clone()),
@@ -1398,7 +1431,7 @@ mod tests {
         fn config(&self) -> Config {
             let mut cfg = Config {
                 paths: Paths {
-                    source: Some(self.s.clone()),
+                    sources: vec![self.s.clone()],
                     final_dir: Some(self.f.clone()),
                     review: Some(self.r.clone()),
                     exclude: Some(self.x.clone()),
@@ -1414,6 +1447,79 @@ mod tests {
             cfg.output.min_long_side = 0;
             cfg
         }
+    }
+
+    /// A second source root, canonicalized the way `run` does it so rows can be
+    /// looked up by the path they were keyed with.
+    fn extra_root(tag: &str) -> (PathBuf, TempDir) {
+        let dir = TempDir::new(tag);
+        let s = dir.0.join("s");
+        std::fs::create_dir_all(&s).unwrap();
+        (std::fs::canonicalize(&s).unwrap(), dir)
+    }
+
+    /// Several roots are one library: the dedup index is shared, so a photo
+    /// that lives on two drives is a duplicate, not two keepers.
+    #[test]
+    fn several_roots_are_walked_as_one_library() {
+        let fx = Fixture::new("multi-root");
+        let (s2, _keep) = extra_root("multi-root-extra");
+        make_jpeg(&fx.s.join("a.jpg"), 0);
+        make_jpeg(&s2.join("a-copy.jpg"), 0); // the same shot, on the other drive
+        make_jpeg(&s2.join("b.jpg"), 1);
+
+        let mut cfg = fx.config();
+        cfg.paths.sources = vec![fx.s.clone(), s2.clone()];
+
+        let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+        assert_eq!(summary.scanned, 3);
+        assert_eq!(
+            summary.dup_exact, 1,
+            "the copy on the other drive is the same photo"
+        );
+        assert_eq!(summary.placed, 2);
+    }
+
+    /// Naming a root and a folder inside it must not walk the inner one twice:
+    /// the second pass would file every photo as a duplicate of itself.
+    #[test]
+    fn a_root_nested_in_another_is_walked_once() {
+        let fx = Fixture::new("nested-root");
+        let sub = fx.s.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        make_jpeg(&fx.s.join("a.jpg"), 0);
+        make_jpeg(&sub.join("b.jpg"), 1);
+
+        let mut cfg = fx.config();
+        cfg.paths.sources = vec![fx.s.clone(), sub, fx.s.clone()];
+
+        let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+        assert_eq!(summary.scanned, 2, "each photo is discovered once");
+        assert_eq!(summary.dup_exact, 0);
+        assert_eq!(summary.placed, 2);
+    }
+
+    /// One unmounted drive must not look like a mass deletion, and must not
+    /// stop the drives that are there from being ingested.
+    #[test]
+    fn a_missing_root_is_skipped_and_its_rows_left_alone() {
+        let fx = Fixture::new("missing-root");
+        let (s2, keep) = extra_root("missing-root-extra");
+        make_jpeg(&s2.join("a.jpg"), 0);
+
+        let mut cfg = fx.config();
+        cfg.paths.sources = vec![fx.s.clone(), s2.clone()];
+        assert_eq!(run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap().placed, 1);
+
+        // The second drive goes away mid-life; the first keeps working.
+        drop(keep);
+        make_jpeg(&fx.s.join("b.jpg"), 1);
+        let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+        assert_eq!(
+            summary.placed, 1,
+            "the drive that is there is still processed"
+        );
+        assert_eq!(summary.gone, 0, "an unmounted share is not a deletion");
     }
 
     /// A photo that fails must give back its slot in the dedup index. If it

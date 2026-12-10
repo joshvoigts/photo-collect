@@ -37,7 +37,7 @@ An `--no-decide` run is not a failure but is handled the same way as one: it has
 
 - Files are processed one at a time per worker; nothing is ever bulk-copied. Memory is bounded by `workers x one decoded image` (a 24MP RAW is roughly 70-150MB in flight).
 - The manifest is the rsync-like state: each row keys the source by `(path, size, mtime_ns)`. A rescan walks the tree and processes only files that are new or whose size/mtime changed. No rsync, no block checksums, because we re-decode and re-encode anyway.
-- Files that disappeared from the source are marked `gone` in the manifest; outputs are never deleted automatically. Deletion tracking is skipped entirely if any directory was unreadable during the scan (an unmounted SMB share must never look like mass deletion), and a missing source path is a hard error.
+- Files that disappeared from the source are marked `gone` in the manifest; outputs are never deleted automatically. Deletion tracking is skipped entirely if any directory was unreadable during the scan (an unmounted SMB share must never look like mass deletion). Several source roots are one library — one dedup index, one `(path, size, mtime_ns)` key space, gone-marking per root — and a root that is missing is skipped with a warning rather than aborting the run or marking its rows gone, so a sleeping drive does not stop the others. A root nested inside another is dropped, so overlapping roots do not walk the same files twice.
 
 ## Dedup
 
@@ -107,7 +107,7 @@ CREATE TABLE photos (
 
 `xdg` crate. Config: `$XDG_CONFIG_HOME/photo-collect/config.toml` (written by `photo-collect init`, all keys commented with the operator's actual paths). State: `$XDG_STATE_HOME/photo-collect/db.sqlite3`. CLI flags (`--source`, `--final`, `--review`, `--server`, `--model`, `--workers`) override the file. Unknown config keys are rejected so typos surface immediately.
 
-Keys: `[paths] source/final/review/exclude/errors`, `[model] url/name/review_lo/review_hi/keep_threshold`, `[dedup] near/near_threshold`, `[output] long_side/quality`, `[workers] count`.
+Keys: `[paths] sources/final/review/exclude/errors`, `[model] url/name/review_lo/review_hi/keep_threshold`, `[dedup] near/near_threshold`, `[output] long_side/quality`, `[workers] count`. `sources` is a list, and still accepts the old single `source = "..."` string so an existing config keeps working.
 
 ## Crates (all pure Rust, single binary, no system dependencies)
 

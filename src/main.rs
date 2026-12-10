@@ -35,9 +35,10 @@ enum Cmd {
     Init,
     /// Scan the source tree and process new or changed photos
     Ingest {
-        /// Source directory (originals; scanned recursively, never modified)
+        /// Source directory (originals; scanned recursively, never modified).
+        /// Repeat the flag for several roots
         #[arg(long)]
-        source: Option<PathBuf>,
+        source: Vec<PathBuf>,
         /// Flat folder for keepers
         #[arg(long = "final")]
         final_dir: Option<PathBuf>,
@@ -115,8 +116,8 @@ fn main() -> Result<()> {
             no_decide,
         } => {
             let mut cfg = config::load(&config::config_path(cli.config.as_deref())?)?;
-            if source.is_some() {
-                cfg.paths.source = source;
+            if !source.is_empty() {
+                cfg.paths.sources = source;
             }
             if final_dir.is_some() {
                 cfg.paths.final_dir = final_dir;

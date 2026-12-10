@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::path::{Path, PathBuf};
+use std::result::Result as StdResult;
 use xdg::BaseDirectories;
 
 const APP: &str = "photo-collect";
@@ -12,7 +13,9 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 # Every path can also be given as a CLI flag, which overrides this file.
 
 [paths]
-# source = "/mnt/share/path/to/photos"   # originals; scanned recursively, never modified
+# sources = ["/mnt/share/path/to/photos"]  # originals; scanned recursively, never modified.
+#                                          # Several roots are one library: a photo
+#                                          # found under two of them dedupes like any copy.
 # final  = "/mnt/usb/photos/final"       # keepers, one flat folder
 # review = "/mnt/usb/photos/review"      # awaiting a human: unsure, or undecided
 # exclude = "/mnt/usb/photos/exclude"    # out of the library: the model's no, or yours
@@ -52,7 +55,14 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Paths {
-    pub source: Option<PathBuf>,
+    /// The roots to pull photos from, scanned recursively and never modified.
+    /// Several are one library: the dedup index is shared, so the same photo
+    /// under two roots is a duplicate like any other copy.
+    ///
+    /// Accepts a bare string, which is how this key was spelled when there
+    /// could only be one root.
+    #[serde(alias = "source", deserialize_with = "one_or_many")]
+    pub sources: Vec<PathBuf>,
     #[serde(rename = "final")]
     pub final_dir: Option<PathBuf>,
     pub review: Option<PathBuf>,
@@ -147,6 +157,22 @@ impl Default for Output {
 #[serde(deny_unknown_fields, default)]
 pub struct Workers {
     pub count: Option<usize>,
+}
+
+/// A key that takes either one value or a list of them, so the old
+/// `source = "..."` and the new `sources = [...]` are one field rather than two
+/// that could disagree about which roots exist.
+fn one_or_many<'de, D: Deserializer<'de>>(d: D) -> StdResult<Vec<PathBuf>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(PathBuf),
+        Many(Vec<PathBuf>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(one) => vec![one],
+        OneOrMany::Many(many) => many,
+    })
 }
 
 impl Config {
@@ -266,7 +292,7 @@ mod tests {
         let c: Config = toml::from_str(
             r#"
             [paths]
-            source = "/a"
+            sources = ["/a", "/a2"]
             final = "/b/final"
             review = "/b/review"
             exclude = "/b/exclude"
@@ -285,7 +311,10 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(c.paths.source.unwrap(), PathBuf::from("/a"));
+        assert_eq!(
+            c.paths.sources,
+            vec![PathBuf::from("/a"), PathBuf::from("/a2")]
+        );
         assert_eq!(c.paths.final_dir.unwrap(), PathBuf::from("/b/final"));
         assert_eq!(c.paths.review.unwrap(), PathBuf::from("/b/review"));
         assert_eq!(c.paths.exclude.unwrap(), PathBuf::from("/b/exclude"));
@@ -312,10 +341,18 @@ mod tests {
         assert_eq!(c.paths.exclude.unwrap(), PathBuf::from("/b/reject"));
     }
 
+    /// `source` was the key's name while only one root could be given; an
+    /// existing config should keep working rather than demand an edit.
+    #[test]
+    fn the_old_single_source_key_still_names_a_root() {
+        let c: Config = toml::from_str("[paths]\nsource = \"/a\"").unwrap();
+        assert_eq!(c.paths.sources, vec![PathBuf::from("/a")]);
+    }
+
     #[test]
     fn default_config_parses() {
         let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
-        assert!(c.paths.source.is_none());
+        assert!(c.paths.sources.is_empty());
     }
 
     #[test]
