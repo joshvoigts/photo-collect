@@ -14,9 +14,6 @@ pub const STATUS_UNSUPPORTED: &str = "unsupported";
 pub const STATUS_ERROR: &str = "error";
 pub const STATUS_GONE: &str = "gone";
 
-pub const DECISION_REVIEW: &str = "review";
-pub const DECISION_EXCLUDE: &str = "exclude";
-
 /// One manifest row. Used for both inserts and reads.
 #[derive(Debug, Clone, Default)]
 pub struct Record {
@@ -271,26 +268,24 @@ impl Manifest {
         })
     }
 
-    /// Photos awaiting a human: everything the model excluded or was unsure
-    /// about, plus anything placed without a decision (an earlier `--no-decide`
-    /// pass left it in the review folder).
-    pub fn review_list(&self, limit: usize) -> Result<Vec<Record>> {
+    /// Photos awaiting a human: whatever is actually sitting in the review
+    /// folder. Keyed off the output path rather than the decision, because the
+    /// decision is not the whole story — a `--no-decide` photo has no decision
+    /// yet, and one that was left there and then failed still has its JPEG on
+    /// disk — while the folder is exactly what a human will see when they open
+    /// it. `review_dir` must be spelled the way `run` spells it (canonical).
+    pub fn review_list(&self, review_dir: &Path, limit: usize) -> Result<Vec<Record>> {
+        let prefix = format!("{}/", review_dir.to_string_lossy().trim_end_matches('/'));
         let conn = self.conn();
+        // A prefix test, not LIKE: `%` and `_` in a path are not wildcards here.
+        // Rows without an output path fall out on their own (NULL compares false).
         let mut stmt = conn.prepare(&format!(
             "SELECT {SELECT_COLS} FROM photos \
-             WHERE decision IN (?1, ?2) OR (decision IS NULL AND status = ?3) \
-             ORDER BY COALESCE(taken_at, ''), src_path LIMIT ?4"
+             WHERE substr(out_path, 1, length(?1)) = ?1 \
+             ORDER BY COALESCE(taken_at, ''), src_path LIMIT ?2"
         ))?;
         let rows = stmt
-            .query_map(
-                params![
-                    DECISION_REVIEW,
-                    DECISION_EXCLUDE,
-                    STATUS_PLACED,
-                    limit as i64
-                ],
-                row_to_record,
-            )?
+            .query_map(params![prefix, limit as i64], row_to_record)?
             .filter_map(|r| r.ok())
             .collect();
         Ok(rows)
@@ -331,6 +326,7 @@ fn group_counts(conn: &Connection, sql: &str) -> Result<Vec<(String, i64)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decide::Decision;
 
     fn mem() -> Manifest {
         Manifest::open(Path::new(":memory:")).unwrap()
@@ -401,16 +397,20 @@ mod tests {
         let mut keep = rec("/a.jpg", STATUS_PLACED);
         keep.decision = Some("keep".into());
         keep.out_bytes = 20;
+        keep.out_path = Some("/out/final/20240714-143022_aaaaaaaa.jpg".into());
         let mut review = rec("/b.jpg", STATUS_PLACED);
-        review.decision = Some(DECISION_REVIEW.into());
+        review.decision = Some(Decision::Review.as_str().into());
         review.out_bytes = 30;
         review.p_keep = Some(0.52);
         review.p_sensitive = Some(0.1);
         review.p_blur = Some(0.44);
+        review.out_path = Some("/out/review/20240714-143023_bbbbbbbb.jpg".into());
         // Placed by a --no-decide pass: nothing decided it, so a human has to.
         m.upsert(&keep).unwrap();
         m.upsert(&review).unwrap();
-        m.upsert(&rec("/d.jpg", STATUS_PLACED)).unwrap();
+        let mut undecided = rec("/d.jpg", STATUS_PLACED);
+        undecided.out_path = Some("/out/review/20240714-143024_cccccccc.jpg".into());
+        m.upsert(&undecided).unwrap();
         // An exact duplicate records near_of but no distance; only the
         // near-duplicate should count as flagged.
         let mut exact = rec("/c.jpg", STATUS_DUP_EXACT);
@@ -433,10 +433,45 @@ mod tests {
         assert_eq!(s.placed_source_bytes, 300);
         assert_eq!(s.placed_out_bytes, 50);
         assert_eq!(s.near_flagged, 1);
-        let list = m.review_list(10).unwrap();
+        let list = m.review_list(Path::new("/out/review"), 10).unwrap();
         let paths: Vec<&str> = list.iter().map(|r| r.src_path.as_str()).collect();
         assert_eq!(paths, vec!["/b.jpg", "/d.jpg"]);
         assert_eq!(list[0].p_keep, Some(0.52));
+    }
+
+    /// The review listing is the folder, not a query on the decision. That is
+    /// the only way it cannot disagree with `ls`: a `--no-decide` photo that
+    /// later errored has no decision at all but its JPEG is still sitting
+    /// there, and a keeper that was moved away is not awaiting anyone.
+    #[test]
+    fn review_list_follows_the_folder() {
+        let m = mem();
+        let mut excluded = rec("/a.jpg", STATUS_PLACED);
+        excluded.decision = Some(Decision::Exclude.as_str().into());
+        excluded.out_path = Some("/out/review/20240714-143022_aaaaaaaa.jpg".into());
+        // A no-decide pass placed it, then a run with a broken model errored on
+        // it. Neither the decision nor `placed` describes this row any more.
+        let mut failed = rec("/b.jpg", STATUS_ERROR);
+        failed.error = Some("http status: 400".into());
+        failed.out_path = Some("/out/review/20240714-143023_bbbbbbbb.jpg".into());
+        // Same prefix, different folder.
+        let mut elsewhere = rec("/c.jpg", STATUS_PLACED);
+        elsewhere.decision = Some(Decision::Review.as_str().into());
+        elsewhere.out_path = Some("/out/reviewer/20240714-143024_cccccccc.jpg".into());
+        // A kept error copy lives in the errors folder, not here.
+        let mut kept = rec("/d.jpg", STATUS_ERROR);
+        kept.out_path = Some("/out/errors/20240714-143025_dddddddd.jpg".into());
+        // Duplicates have no output at all.
+        let dup = rec("/e.jpg", STATUS_DUP_EXACT);
+        for r in [&excluded, &failed, &elsewhere, &kept, &dup] {
+            m.upsert(r).unwrap();
+        }
+
+        let list = m.review_list(Path::new("/out/review/"), 10).unwrap();
+        let paths: Vec<&str> = list.iter().map(|r| r.src_path.as_str()).collect();
+        assert_eq!(paths, vec!["/a.jpg", "/b.jpg"]);
+        // The limit still applies on top of the prefix.
+        assert_eq!(m.review_list(Path::new("/out/review"), 1).unwrap().len(), 1);
     }
 
     #[test]

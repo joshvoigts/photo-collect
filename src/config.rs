@@ -14,7 +14,7 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 [paths]
 # source = "/mnt/share/path/to/photos"   # originals; scanned recursively, never modified
 # final  = "/mnt/usb/photos/final"       # keepers, one flat folder
-# review = "/mnt/usb/photos/review"      # everything the model was unsure about or excluded
+# review = "/mnt/usb/photos/review"      # awaiting a human: excluded, uncertain, or undecided
 # errors = "/mnt/usb/photos/errors"      # converted copies of photos that failed; optional
 
 [model]

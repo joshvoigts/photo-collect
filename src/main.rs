@@ -69,6 +69,9 @@ enum Cmd {
     Stats,
     /// List photos awaiting human review
     Review {
+        /// Review folder whose contents to list (default: [paths].review)
+        #[arg(long)]
+        review: Option<PathBuf>,
         /// Maximum number of rows (default 50)
         #[arg(long)]
         limit: Option<usize>,
@@ -171,11 +174,22 @@ fn main() -> Result<()> {
                 s.placed_source_bytes as f64 / (1024.0 * 1024.0),
             );
         }
-        Cmd::Review { limit } => {
+        Cmd::Review { review, limit } => {
+            let mut cfg = config::load(&config::config_path(cli.config.as_deref())?)?;
+            if review.is_some() {
+                cfg.paths.review = review;
+            }
+            let review_dir = cfg
+                .paths
+                .review
+                .context("no review directory: set [paths].review or pass --review")?;
+            // `run` canonicalizes before it writes `out_path`, so match its
+            // spelling or the prefix test would find nothing.
+            let review_dir = std::fs::canonicalize(&review_dir).unwrap_or(review_dir);
             let m = Manifest::open(&config::state_path()?)?;
-            let rows = m.review_list(limit.unwrap_or(50))?;
+            let rows = m.review_list(&review_dir, limit.unwrap_or(50))?;
             if rows.is_empty() {
-                println!("nothing in review");
+                println!("nothing in review ({})", review_dir.display());
                 return Ok(());
             }
             for r in &rows {

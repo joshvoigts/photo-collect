@@ -24,7 +24,7 @@ $EDITOR $_                  # fill in [paths] and [model].url
 [paths]
 source = "/mnt/share/path/to/photos"   # originals, scanned recursively
 final  = "/mnt/usb/photos/final"       # keepers, one flat folder
-review = "/mnt/usb/photos/review"      # model-excluded or uncertain photos
+review = "/mnt/usb/photos/review"      # awaiting a human: excluded, uncertain, undecided
 errors = "/mnt/usb/photos/errors"      # converted copies of photos that failed (optional)
 
 [model]
@@ -40,7 +40,7 @@ Every path can be overridden per-run with `--source`, `--final`, `--review`, `--
 photo-collect ingest --dry-run    # what would be processed?
 photo-collect ingest              # convert, dedupe, decide, place
 photo-collect stats               # manifest counts
-photo-collect review              # photos awaiting a human, with probabilities
+photo-collect review              # what is in the review folder, with probabilities
 ```
 
 The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys every source file by `(path, size, mtime)`, so re-running `ingest` only processes what is new or changed. Killing the run and starting it again resumes where it left off, and `.part` files from a killed run are cleared on the next one.
@@ -51,7 +51,7 @@ A file that fails is recorded and skipped (retry those with `--retry-errors`). I
 
 Failing never costs you work already done: a photo that was placed on an earlier run keeps its JPEG and its manifest row even if a later attempt on it fails, and it gives back its slot in the dedup index so its burst-mates are not filed as duplicates of a photo that was never placed.
 
-The disk outranks the manifest. A row that says `placed` is only skipped while its JPEG is actually there, so files you move or delete by hand are re-created on the next run instead of being quietly missing forever.
+The disk outranks the manifest. A row that says `placed` is only skipped while its JPEG is actually there, so files you move or delete by hand are re-created on the next run instead of being quietly missing forever. `photo-collect review` reads the same way: it lists what is sitting in the review folder (by output path), not what the decisions say, so it cannot disagree with `ls`.
 
 ## How photos are named
 
