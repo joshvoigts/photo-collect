@@ -111,7 +111,7 @@ Keys: `[paths] source/final/review`, `[model] url/review_lo/review_hi/keep_thres
 | --- | --- | --- |
 | CLI | `clap` (derive) | subcommands: init, ingest, stats, review |
 | JPEG/PNG/TIFF | `image` 0.25 | decodes JPEG via `zune-jpeg` internally (same zune family as `zune-heic`); covers JPEG/PNG/TIFF, which the standalone zune decoders don't; JPEG encode q92; EXIF is not written to output, so stripping is the default |
-| RAW: CR2, NEF, DNG, ARW, ... | `zenraw` | full pipeline: demosaic, WB, camera->sRGB matrix, gamma; RGB16 sRGB out, downsampled to u8. `rawler` backend (CR3/X-Trans) not needed for this library |
+| RAW: CR2, NEF, DNG, ARW, ... | `rawler` (feature `raw`, **off** by default) | full pipeline: demosaic, WB, camera->sRGB matrix, sRGB gamma; `RawDevelop` → 16-bit sRGB, narrowed to u8. Pure Rust, LGPL-2.1, active (dnglab lineage). Off by default because it is a heavy dependency and copyleft — enable with `--features raw` |
 | HEIC/HEIF | `zune-heic` (feature `heic`, on by default) | MIT/Apache/Zlib, bit-identical to libheif, no C deps; applies clap/irot/imir rotation; 8-bit only (10-bit rejected). Software decoder forced (not macOS VideoToolbox) for cross-platform determinism. HEVC patents are why `--no-default-features` exists |
 | Resize | `image::imageops::resize` | Lanczos3; `fast_image_resize` dropped for v1 simplicity (decode dominates), swap in later if needed |
 | EXIF orientation/date | `kamadak-exif` | JPEG APP1, TIFF-based RAW, and HEIF; HEIC rotation comes from the decoder's transform pass, so only its date is read |
@@ -134,11 +134,12 @@ Keys: `[paths] source/final/review`, `[model] url/review_lo/review_hi/keep_thres
 4. Layout: `final/` flat keepers + `review/` + SQLite manifest under XDG state.
 5. No CR3/X-Trans support needed.
 6. HEIC behind a cargo feature — on by default since the library needs it; `--no-default-features` for builds that get distributed.
+7. RAW behind a cargo feature — **off** by default (`--features raw`) using `rawler` (pure Rust, LGPL-2.1, active, the dnglab lineage). Off by default because it is a heavy dependency and copyleft; the default build stays pure Rust, static, and license-clean.
 
 ## Open items / to verify against real files
 
 - Model server, before any long run: confirm with one `curl` that `/v1/systemone` accepts `"state": null` with the image as the only state (the spec rejects a null state for models that require instructions), and whether serving needs `--logprobs-mode raw_logprobs`. Either problem fails every photo rather than a few, so it is worth checking against the live server, not the docs.
-- RAW orientation: we apply EXIF orientation ourselves; verify zenraw doesn't also apply it (double-rotation would show up immediately on a sample).
+- RAW orientation: we apply EXIF orientation ourselves; verify rawler doesn't also apply it (double-rotation would show up immediately on a sample).
 - `exif` crate reading orientation/date from JPEG APP1 in practice.
 - HEIC rotation is applied solely by `zune-heic`'s transform pass (clap/irot/imir); the EXIF date is read separately. Verify on a sample that iPhone photos come out upright exactly once. 10-bit HEIC is rejected (recorded as errors) — revisit if the library holds 10-bit content.
 - Calibration sample run: ~400 labeled photos to set thresholds and the review band before the full 75k pass.

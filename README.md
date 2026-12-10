@@ -68,7 +68,7 @@ Two server-side details are worth confirming with one `curl` before a long run, 
 
 ## Known rough edges (v1)
 
-- RAW orientation is read from EXIF and applied here; if a RAW ever comes out double-rotated, zenraw is already applying it — remove the `apply_orientation` call in `decode.rs`.
+- RAW orientation is read from EXIF and applied here; if a RAW ever comes out double-rotated, rawler is already applying it — remove the `apply_orientation` call in `decode.rs`. RAW support is off by default (`--features raw`); without it, RAW files are discovered but recorded as errors.
 - HEIC rotation (clap/irot/imir) is applied by `zune-heic`; the EXIF date is read separately. Verify on a sample that iPhone photos come out upright exactly once. 10-bit HEIC is not supported (recorded as errors).
 - Review-folder promotion is manual: move the file, the manifest keeps recording the model's original decision. `photo-collect review` lists everything waiting there, including photos converted by `--no-decide`.
 - Timestamps mix two bases: EXIF capture times are local, the file-mtime fallback is UTC. In one folder, photos with and without EXIF sit offset from each other by the timezone. Fixing it properly means shipping timezone data, which is not worth it for v1.

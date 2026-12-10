@@ -5,7 +5,6 @@ use image::{
 };
 use std::io::Cursor;
 use std::path::Path;
-use zenraw::RawDecodeConfig;
 #[cfg(feature = "heic")]
 use zune_heic::zune_core::colorspace::ColorSpace;
 
@@ -215,31 +214,37 @@ fn decode_heic(_bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
     bail!("HEIC support not compiled in; rebuild with --features heic")
 }
 
+#[cfg(feature = "raw")]
 fn decode_raw(bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
-    let out = zenraw::decode(bytes, &RawDecodeConfig::default(), &enough::Unstoppable)
+    use rawler::{decoders::RawDecodeParams, imgop::develop::RawDevelop, rawsource::RawSource};
+
+    let source = RawSource::new_from_slice(bytes);
+    let decoder = rawler::get_decoder(&source)
+        .map_err(|e| anyhow!("raw: no decoder for this file: {e:?}"))?;
+    let params = RawDecodeParams::default();
+    let rawimage = decoder
+        .raw_image(&source, &params, false)
         .map_err(|e| anyhow!("raw decode failed: {e:?}"))?;
-    // Develop mode (the default) yields RGB16 sRGB: three little-endian u16
-    // samples per pixel, gamma already applied.
-    let buf = &out.pixels;
-    let (w, h) = (buf.width() as usize, buf.height() as usize);
-    let stride = buf.stride();
-    let raw = buf.copy_to_contiguous_bytes();
-    let mut rgb = Vec::with_capacity(w * h * 3);
-    for y in 0..h {
-        let row = &raw[y * stride..y * stride + w * 6];
-        for pair in row.chunks_exact(2) {
-            let v = u16::from_le_bytes([pair[0], pair[1]]);
-            rgb.push((v >> 8) as u8);
-        }
-    }
-    let mut img = RgbImage::from_raw(w as u32, h as u32, rgb)
-        .context("raw decode returned unexpected pixel count")?;
-    // RAW files are TIFF-based, so we read orientation and date from EXIF
-    // here. NOTE: if a RAW ever comes out double-rotated, zenraw is already
-    // applying orientation and the call below should be removed.
+    // Default develop pipeline: demosaic + white balance + camera->sRGB matrix
+    // + sRGB gamma, yielding 16-bit sRGB. `to_dynamic_image` narrows to that.
+    let intermediate = RawDevelop::default()
+        .develop_intermediate(&rawimage)
+        .map_err(|e| anyhow!("raw develop failed: {e:?}"))?;
+    let dyn_img = intermediate
+        .to_dynamic_image()
+        .context("raw develop produced no image")?;
+    let mut img = dyn_img.to_rgb8();
+    // RAW files are TIFF-based, so we read orientation and date from EXIF here.
+    // NOTE: if a RAW ever comes out double-rotated, rawler is already applying
+    // orientation and the call below should be removed.
     let (orientation, date) = read_exif(bytes).unwrap_or((1, None));
     apply_orientation(&mut img, orientation);
     Ok((img, date))
+}
+
+#[cfg(not(feature = "raw"))]
+fn decode_raw(_bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
+    bail!("RAW support not compiled in; rebuild with --features raw")
 }
 
 /// Apply an EXIF orientation value (1-8) so pixels come out upright.
