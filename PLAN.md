@@ -68,7 +68,7 @@ One request per unique photo, three `noul` questions with `criteria` pinning dow
 | --- | --- | --- |
 | `keep` | intentionally taken photograph of people, nature, wildlife, or art? | keeper |
 | `sensitive` | nudity, embarrassing candid, or readable PII (plate, document, screen, address)? | exclude |
-| `blur` | blurry/distorted from an accidental mistake, not artistic intent? | exclude |
+| `blur` | ruined by accidental blur, to the point that what it shows is not recognizable? | exclude |
 
 Response is `P(true)` per question, zero generated tokens, one forward pass. Decision rule, all thresholds CLI/configurable:
 

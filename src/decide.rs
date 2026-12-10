@@ -49,10 +49,10 @@ fn questions() -> Value {
         },
         "blur": {
             "type": "noul",
-            "instructions": "Is the photo blurry or distorted because of an accidental mistake, not an artistic choice?",
+            "instructions": "Is this photo ruined by accidental blur, to the point that what it shows is no longer recognizable?",
             "criteria": {
-                "true": "a mistake: out of focus, camera shake, lens smudge",
-                "false": "sharp, or the blur or distortion looks intentional or artistic"
+                "true": "a wasted shot: motion blur, badly missed focus, or a smeared lens that leaves the subject or scene unrecognizable",
+                "false": "the subject and the scene are recognizable, however soft, grainy, or otherwise imperfect the photo is"
             }
         }
     })
