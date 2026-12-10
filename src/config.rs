@@ -15,6 +15,7 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 # source = "/mnt/share/path/to/photos"   # originals; scanned recursively, never modified
 # final  = "/mnt/usb/photos/final"       # keepers, one flat folder
 # review = "/mnt/usb/photos/review"      # awaiting a human: excluded, uncertain, or undecided
+# reject = "/mnt/usb/photos/reject"      # move a photo here to say no, for good
 # errors = "/mnt/usb/photos/errors"      # converted copies of photos that failed; optional
 
 [model]
@@ -54,6 +55,9 @@ pub struct Paths {
     #[serde(rename = "final")]
     pub final_dir: Option<PathBuf>,
     pub review: Option<PathBuf>,
+    /// Where a human moves a photo to say no. Optional: without it, moving
+    /// files between folders has no meaning and only `check` reports.
+    pub reject: Option<PathBuf>,
     /// JPEGs of photos that failed, kept so a human can see what broke. Unlike
     /// the other paths this one is optional: without it a failure leaves only a
     /// manifest row.
@@ -244,6 +248,7 @@ mod tests {
             source = "/a"
             final = "/b/final"
             review = "/b/review"
+            reject = "/b/reject"
             errors = "/b/errors"
             [model]
             url = "http://host:8080"
@@ -262,6 +267,7 @@ mod tests {
         assert_eq!(c.paths.source.unwrap(), PathBuf::from("/a"));
         assert_eq!(c.paths.final_dir.unwrap(), PathBuf::from("/b/final"));
         assert_eq!(c.paths.review.unwrap(), PathBuf::from("/b/review"));
+        assert_eq!(c.paths.reject.unwrap(), PathBuf::from("/b/reject"));
         assert_eq!(c.paths.errors.unwrap(), PathBuf::from("/b/errors"));
         assert_eq!(c.model.url.unwrap(), "http://host:8080");
         assert_eq!(c.model.name, "q8-alias");

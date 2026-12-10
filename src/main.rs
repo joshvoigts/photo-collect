@@ -43,6 +43,9 @@ enum Cmd {
         /// Folder for photos the model excluded or was unsure about
         #[arg(long)]
         review: Option<PathBuf>,
+        /// Folder a human moves photos into to reject them
+        #[arg(long)]
+        reject: Option<PathBuf>,
         /// Folder for converted copies of photos that failed; optional
         #[arg(long)]
         errors: Option<PathBuf>,
@@ -67,6 +70,8 @@ enum Cmd {
     },
     /// Show manifest statistics
     Stats,
+    /// Audit the manifest against the files on disk
+    Check,
     /// List photos awaiting human review
     Review {
         /// Review folder whose contents to list (default: [paths].review)
@@ -95,6 +100,7 @@ fn main() -> Result<()> {
             source,
             final_dir,
             review,
+            reject,
             errors,
             server,
             model,
@@ -112,6 +118,9 @@ fn main() -> Result<()> {
             }
             if review.is_some() {
                 cfg.paths.review = review;
+            }
+            if reject.is_some() {
+                cfg.paths.reject = reject;
             }
             if errors.is_some() {
                 cfg.paths.errors = errors;
@@ -152,6 +161,32 @@ fn main() -> Result<()> {
                     s.gone,
                 );
             }
+        }
+        Cmd::Check => {
+            let cfg = config::load(&config::config_path(cli.config.as_deref())?)?;
+            let report = pipeline::check(&cfg, &config::state_path()?)?;
+            for mv in &report.moves {
+                println!("{:<8} {}", mv.kind.verb(), mv.out_path);
+            }
+            for src in &report.missing {
+                println!("{:<8} {}", "missing", src);
+            }
+            for path in &report.orphans {
+                println!("{:<8} {}", "orphan", path.display());
+            }
+            if report.is_empty() {
+                println!("manifest and folders agree");
+                return Ok(());
+            }
+            println!(
+                "\n{} moves to apply · {} files to re-create · {} orphans",
+                report.moves.len(),
+                report.missing.len(),
+                report.orphans.len(),
+            );
+            println!("run `photo-collect ingest` to apply the moves and re-create the files");
+            // Non-zero so a cron job or a script can tell without parsing.
+            std::process::exit(1);
         }
         Cmd::Stats => {
             let m = Manifest::open(&config::state_path()?)?;

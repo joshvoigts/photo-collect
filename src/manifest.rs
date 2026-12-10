@@ -13,6 +13,9 @@ pub const STATUS_DUP_NEAR: &str = "dup_near";
 pub const STATUS_UNSUPPORTED: &str = "unsupported";
 pub const STATUS_ERROR: &str = "error";
 pub const STATUS_GONE: &str = "gone";
+/// A human said no. Terminal: nothing re-places it, and it survives both the
+/// loss of its JPEG and the loss of the original.
+pub const STATUS_REJECTED: &str = "rejected";
 
 /// One manifest row. Used for both inserts and reads.
 #[derive(Debug, Clone, Default)]
@@ -137,6 +140,39 @@ impl Manifest {
         Ok(rows.next().transpose()?)
     }
 
+    /// Record where a photo's file is now, and what that means. A human who
+    /// moves a JPEG between the output folders has said something the model
+    /// could not, so this overwrites `decision` — the probabilities stay put,
+    /// which is what makes the disagreement visible later.
+    pub fn set_state(
+        &self,
+        src_path: &str,
+        status: &str,
+        decision: Option<&str>,
+        out_path: &str,
+    ) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE photos SET status = ?1, decision = ?2, out_path = ?3 WHERE src_path = ?4",
+            params![status, decision, out_path, src_path],
+        )?;
+        Ok(())
+    }
+
+    /// Every row that claims an output file, with the path it claims. Used to
+    /// check the manifest against the folders.
+    pub fn outputs(&self) -> Result<Vec<Record>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SELECT_COLS} FROM photos WHERE out_path IS NOT NULL"
+        ))?;
+        let rows = stmt
+            .query_map([], row_to_record)?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    }
+
     /// Insert or replace the row for `r.src_path`.
     pub fn upsert(&self, r: &Record) -> Result<()> {
         let conn = self.conn();
@@ -213,15 +249,18 @@ impl Manifest {
     }
 
     /// Mark rows under `root` whose source file vanished as `gone`. Outputs
-    /// are never deleted; this only records reality in the manifest.
+    /// are never deleted; this only records reality in the manifest. Rejected
+    /// rows are skipped: that decision is about the contents, so it outlives
+    /// the original.
     pub fn mark_gone(&self, root: &str, seen: &[String]) -> Result<usize> {
         let root = root.trim_end_matches('/');
         let prefix = format!("{root}/");
         let seen: HashSet<&str> = seen.iter().map(|s| s.as_str()).collect();
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT src_path FROM photos WHERE status != ?1")?;
+        let mut stmt =
+            conn.prepare("SELECT src_path FROM photos WHERE status != ?1 AND status != ?2")?;
         let paths: Vec<String> = stmt
-            .query_map(params![STATUS_GONE], |r| r.get(0))?
+            .query_map(params![STATUS_GONE, STATUS_REJECTED], |r| r.get(0))?
             .filter_map(|r| r.ok())
             .collect();
         let mut n = 0;

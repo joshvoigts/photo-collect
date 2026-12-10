@@ -1,6 +1,6 @@
 # photo-collect
 
-One binary that turns a sprawling photo library into a curated flat folder. It walks a source tree, converts every new photo to a 2048px JPEG (oriented, EXIF stripped), deduplicates by content and perceptual hash, asks a local decision model ([d1-2B](https://huggingface.co/LiquidAI/d1-2B) via llama-server's `/v1/systemone`) three yes/no questions, and files keepers into a flat folder while everything else goes to a review folder — and anything that fails goes to an errors folder. Originals are only ever read, never copied or modified, so the destination only holds the converted JPEGs.
+One binary that turns a sprawling photo library into a curated flat folder. It walks a source tree, converts every new photo to a 2048px JPEG (oriented, EXIF stripped), deduplicates by content and perceptual hash, asks a local decision model ([d1-2B](https://huggingface.co/LiquidAI/d1-2B) via llama-server's `/v1/systemone`) three yes/no questions, and files keepers into a flat folder while everything else goes to a review folder — anything that fails goes to an errors folder, and anything you reject goes to a reject folder. Originals are only ever read, never copied or modified, so the destination only holds the converted JPEGs.
 
 Runs on macOS and Linux. No runtime system dependencies — SQLite is compiled in. Building needs a C compiler for that bundled SQLite.
 
@@ -25,14 +25,15 @@ $EDITOR $_                  # fill in [paths] and [model].url
 source = "/mnt/share/path/to/photos"   # originals, scanned recursively
 final  = "/mnt/usb/photos/final"       # keepers, one flat folder
 review = "/mnt/usb/photos/review"      # awaiting a human: excluded, uncertain, undecided
-errors = "/mnt/usb/photos/errors"      # converted copies of photos that failed (optional)
+reject = "/mnt/usb/photos/reject"      # move a photo here to say no, for good
+errors = "/mnt/usb/photos/errors"       # converted copies of photos that failed (optional)
 
 [model]
 url = "http://192.0.2.50:8080"       # llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0 -b 8192 -ub 8192
 name = "d1-2B"                         # sent as the request's "model"; llama-server rejects a request without one
 ```
 
-Every path can be overridden per-run with `--source`, `--final`, `--review`, `--errors`, `--server`, `--model`. The base URL is enough for `[model].url`; a pasted trailing `/v1` is accepted rather than doubled into `/v1/v1/systemone`, which 404s every photo.
+Every path can be overridden per-run with `--source`, `--final`, `--review`, `--reject`, `--errors`, `--server`, `--model`. The base URL is enough for `[model].url`; a pasted trailing `/v1` is accepted rather than doubled into `/v1/v1/systemone`, which 404s every photo.
 
 ## Run
 
@@ -40,6 +41,7 @@ Every path can be overridden per-run with `--source`, `--final`, `--review`, `--
 photo-collect ingest --dry-run    # what would be processed?
 photo-collect ingest              # convert, dedupe, decide, place
 photo-collect stats               # manifest counts
+photo-collect check               # audit the manifest against the files on disk
 photo-collect review              # what is in the review folder, with probabilities
 ```
 
@@ -52,6 +54,28 @@ A file that fails is recorded and skipped (retry those with `--retry-errors`). I
 Failing never costs you work already done: a photo that was placed on an earlier run keeps its JPEG and its manifest row even if a later attempt on it fails, and it gives back its slot in the dedup index so its burst-mates are not filed as duplicates of a photo that was never placed.
 
 The disk outranks the manifest. A row that says `placed` is only skipped while its JPEG is actually there, so files you move or delete by hand are re-created on the next run instead of being quietly missing forever. `photo-collect review` reads the same way: it lists what is sitting in the review folder (by output path), not what the decisions say, so it cannot disagree with `ls`.
+
+## Triage: the folders are the interface
+
+You never need SQL to correct the tool. Move a JPEG and the folder it ends up in is the answer:
+
+| file ends up in | meaning | manifest |
+|---|---|---|
+| `final/` | accepted | `status=placed`, `decision=keep` |
+| `review/` | back to the queue | `status=placed`; a keeper here flips to `review` |
+| `reject/` | no, for good | `status=rejected` |
+| `errors/` | the run could not decide | `status=error` |
+
+`errors/` is the one folder the tool writes and you read — put a file there and nothing is decided. The other three are yours.
+
+Moves are read at the start of the next `ingest`, before it works out what to process, and the model's probabilities are left untouched — `decision` and `p_keep` disagreeing is how you see where you overruled it. The gestures are reversible: `final → review` sends a keeper back to the queue, and `reject → review` undoes a rejection.
+
+Two rules that follow from this:
+
+- **Deleting means "lost", not "rejected".** A deleted output is re-created on the next run. To say no, move the file to `reject/`.
+- **A rejection outlives its file.** It is a decision about the contents, so `reject/` can be emptied to reclaim space and the rows stay `rejected`; deleting the original does not undo it either.
+
+`photo-collect check` compares the two without changing anything: folder moves it would apply, rows whose JPEG is in no folder (ingest re-creates those), and files in the output folders with no row behind them. It exits non-zero if it found any of them, so it works from a script or a cron job. `ingest` applies the same reconciliation itself and prints `folders: accept 4 · reject 11 · reopen 0` when it did.
 
 ## How photos are named
 

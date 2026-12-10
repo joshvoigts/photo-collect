@@ -4,7 +4,7 @@ use crate::decode;
 use crate::decode::Format;
 use crate::manifest::{
     HashIndex, Manifest, Record, STATUS_DUP_EXACT, STATUS_DUP_NEAR, STATUS_ERROR, STATUS_GONE,
-    STATUS_PLACED, STATUS_UNSUPPORTED,
+    STATUS_PLACED, STATUS_REJECTED, STATUS_UNSUPPORTED,
 };
 use crate::naming;
 use crate::phash;
@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::RgbImage;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -85,6 +85,244 @@ struct Ctx<'a> {
     no_decide: bool,
 }
 
+/// Where a photo's JPEG is. The folder a file is in *is* the human's answer
+/// about it, so these three double as the gestures a person can make with a
+/// file manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Folder {
+    Final,
+    Review,
+    Reject,
+}
+
+/// The gesture a folder move amounts to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveKind {
+    /// Now in `final/`: accepted.
+    Accept,
+    /// Now in `reject/`: no, for good.
+    Reject,
+    /// Now in `review/`: back to the human.
+    Reopen,
+}
+
+impl MoveKind {
+    pub fn verb(self) -> &'static str {
+        match self {
+            MoveKind::Accept => "accept",
+            MoveKind::Reject => "reject",
+            MoveKind::Reopen => "reopen",
+        }
+    }
+}
+
+/// A row that disagrees with the folder its file turned up in. Applying it
+/// writes the folder's meaning into the manifest; the probabilities are left
+/// alone so the disagreement stays visible.
+#[derive(Debug)]
+pub struct Move {
+    pub src_path: String,
+    pub out_path: String,
+    pub kind: MoveKind,
+    status: &'static str,
+    decision: Option<String>,
+}
+
+impl Move {
+    fn apply_to(&self, r: &mut Record) {
+        r.status = self.status.to_string();
+        r.decision = self.decision.clone();
+        r.out_path = Some(self.out_path.clone());
+    }
+}
+
+/// What the folders say that the manifest does not.
+#[derive(Debug, Default)]
+pub struct Audit {
+    pub moves: Vec<Move>,
+    /// Placed rows whose JPEG is in no folder; the next ingest re-creates them.
+    pub missing: Vec<String>,
+    /// Files in the output folders with no row behind them.
+    pub orphans: Vec<PathBuf>,
+}
+
+impl Audit {
+    pub fn is_empty(&self) -> bool {
+        self.moves.is_empty() && self.missing.is_empty() && self.orphans.is_empty()
+    }
+
+    pub fn count(&self, kind: MoveKind) -> usize {
+        self.moves.iter().filter(|m| m.kind == kind).count()
+    }
+}
+
+/// The output folders, spelled the way rows record them.
+struct Dirs {
+    final_dir: PathBuf,
+    review_dir: PathBuf,
+    /// Absent when `[paths].reject` is unset: no folder, no reject gesture.
+    reject_dir: Option<PathBuf>,
+    /// Absent when `[paths].errors` is unset: failures then leave no file.
+    errors_dir: Option<PathBuf>,
+}
+
+impl Dirs {
+    /// Resolve without creating, so an audit can run against a library whose
+    /// folders are missing. A path that cannot be canonicalized is used as
+    /// given; that only happens when it does not exist yet.
+    fn resolve(cfg: &Config) -> Result<Self> {
+        let final_dir = cfg
+            .paths
+            .final_dir
+            .as_ref()
+            .context("no final directory: set [paths].final or pass --final")?;
+        let review_dir = cfg
+            .paths
+            .review
+            .as_ref()
+            .context("no review directory: set [paths].review or pass --review")?;
+        Ok(Self {
+            final_dir: canonical(final_dir),
+            review_dir: canonical(review_dir),
+            reject_dir: cfg.paths.reject.as_deref().map(canonical),
+            errors_dir: cfg.paths.errors.as_deref().map(canonical),
+        })
+    }
+
+    /// Create the folders, then settle on their canonical spelling: a folder
+    /// has no canonical form until it exists, and writing `/var/...` where a
+    /// later run writes `/private/var/...` would stop matching on macOS.
+    /// `.part` files from a killed run are cleared at the same time.
+    fn prepare(&self) -> Result<Self> {
+        for dir in self.present() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+            sweep_parts(dir);
+        }
+        Ok(Self {
+            final_dir: canonical(&self.final_dir),
+            review_dir: canonical(&self.review_dir),
+            reject_dir: self.reject_dir.as_deref().map(canonical),
+            errors_dir: self.errors_dir.as_deref().map(canonical),
+        })
+    }
+
+    fn present(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.final_dir.as_path())
+            .chain(std::iter::once(self.review_dir.as_path()))
+            .chain(self.reject_dir.as_deref())
+            .chain(self.errors_dir.as_deref())
+    }
+
+    /// Where `name` lives now, if anywhere. A rejection outranks a copy left
+    /// behind in another folder, then acceptance, then the queue.
+    fn locate(&self, name: &str) -> Option<(Folder, PathBuf)> {
+        use Folder::{Final, Reject, Review};
+        let candidates = [
+            (Reject, self.reject_dir.as_deref()),
+            (Final, Some(self.final_dir.as_path())),
+            (Review, Some(self.review_dir.as_path())),
+        ];
+        candidates.into_iter().find_map(|(folder, dir)| {
+            let path = dir?.join(name);
+            path.exists().then_some((folder, path))
+        })
+    }
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Compare the manifest with the folders and say where they disagree. Reads
+/// only: `check` reports this, `run` applies it before deciding what to do.
+fn audit(dirs: &Dirs, manifest: &Manifest) -> Result<Audit> {
+    let mut audit = Audit::default();
+    let mut known: HashSet<String> = HashSet::new();
+    for r in manifest.outputs()? {
+        let Some(name) = r
+            .out_path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        // Every claimed name counts as known, whatever the row's status, so a
+        // row that points at `errors/` does not report its own file as stray.
+        known.insert(name.clone());
+        // Only placed and rejected rows have a folder-decided state. An error
+        // row's copy is wherever the failure left it, which is already right.
+        if r.status != STATUS_PLACED && r.status != STATUS_REJECTED {
+            continue;
+        }
+        let Some((folder, path)) = dirs.locate(&name) else {
+            if r.status == STATUS_PLACED {
+                audit.missing.push(r.src_path.clone());
+            }
+            continue;
+        };
+        let out_path = path.to_string_lossy().into_owned();
+        let (kind, status, decision) = match folder {
+            Folder::Reject => (MoveKind::Reject, STATUS_REJECTED, r.decision.clone()),
+            Folder::Final => (
+                MoveKind::Accept,
+                STATUS_PLACED,
+                Some(Decision::Keep.as_str().to_string()),
+            ),
+            Folder::Review => (
+                MoveKind::Reopen,
+                STATUS_PLACED,
+                // A keeper dragged back here means "look again". Anything else
+                // keeps the call it already had, including "no decision yet".
+                if r.decision.as_deref() == Some(Decision::Keep.as_str()) {
+                    Some(Decision::Review.as_str().to_string())
+                } else {
+                    r.decision.clone()
+                },
+            ),
+        };
+        let already = status == r.status
+            && decision == r.decision
+            && r.out_path.as_deref() == Some(out_path.as_str());
+        if !already {
+            audit.moves.push(Move {
+                src_path: r.src_path,
+                out_path,
+                kind,
+                status,
+                decision,
+            });
+        }
+    }
+
+    for dir in dirs.present() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for path in entries.flatten().map(|e| e.path()) {
+            if !path.extension().is_some_and(|e| e == "jpg") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !known.contains(&name) {
+                audit.orphans.push(path);
+            }
+        }
+    }
+    audit.orphans.sort();
+    Ok(audit)
+}
+
+/// Report only: what `photo-collect check` prints.
+pub fn check(cfg: &Config, state_path: &Path) -> Result<Audit> {
+    let dirs = Dirs::resolve(cfg)?;
+    let manifest = Manifest::open(state_path)?;
+    audit(&dirs, &manifest)
+}
+
 pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
     cfg.validate()?;
     let source = cfg
@@ -93,18 +331,7 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
         .as_ref()
         .context("no source directory: set [paths].source or pass --source")?
         .clone();
-    let final_dir = cfg
-        .paths
-        .final_dir
-        .as_ref()
-        .context("no final directory: set [paths].final or pass --final")?
-        .clone();
-    let review_dir = cfg
-        .paths
-        .review
-        .as_ref()
-        .context("no review directory: set [paths].review or pass --review")?
-        .clone();
+    let dirs = Dirs::resolve(cfg)?;
 
     if !source.exists() {
         bail!(
@@ -121,6 +348,45 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
     }
 
     let manifest = Manifest::open(state_path)?;
+    // Settle what the folders say before working out what needs doing.
+    // Otherwise a photo moved into `final/` still looks like a placed row whose
+    // file is missing, and gets written a second time into the folder the row
+    // still names.
+    let report = audit(&dirs, &manifest)?;
+    let planned: HashMap<&str, &Move> = report
+        .moves
+        .iter()
+        .map(|m| (m.src_path.as_str(), m))
+        .collect();
+    if opts.dry_run {
+        if !report.moves.is_empty() {
+            println!(
+                "would apply {} folder moves (accept {} · reject {} · reopen {})",
+                report.moves.len(),
+                report.count(MoveKind::Accept),
+                report.count(MoveKind::Reject),
+                report.count(MoveKind::Reopen),
+            );
+        }
+    } else {
+        for mv in &report.moves {
+            manifest.set_state(
+                &mv.src_path,
+                mv.status,
+                mv.decision.as_deref(),
+                &mv.out_path,
+            )?;
+        }
+        if !report.moves.is_empty() {
+            println!(
+                "folders: accept {} · reject {} · reopen {}",
+                report.count(MoveKind::Accept),
+                report.count(MoveKind::Reject),
+                report.count(MoveKind::Reopen),
+            );
+        }
+    }
+
     let walked = walk::walk(&source);
     if !walked.unreadable.is_empty() {
         eprintln!(
@@ -147,7 +413,13 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
     // would borrow walked.files into the 'static worker closures.
     for f in walked.files {
         let key = f.path.to_string_lossy().into_owned();
-        let row = manifest.get(&key)?;
+        let mut row = manifest.get(&key)?;
+        // Judge the photo by where its file actually is, not by what the row
+        // said before this run settled the folders. A dry run applies nothing,
+        // so the plan is folded in here instead.
+        if let (Some(r), Some(mv)) = (row.as_mut(), planned.get(key.as_str())) {
+            mv.apply_to(r);
+        }
         let process = needs_processing(row.as_ref(), &f, opts);
         seen.push(key);
         if process {
@@ -178,24 +450,7 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
         summary.gone = manifest.mark_gone(&source.to_string_lossy(), &seen)?;
     }
 
-    std::fs::create_dir_all(&final_dir)?;
-    std::fs::create_dir_all(&review_dir)?;
-    let final_dir = std::fs::canonicalize(&final_dir).unwrap_or(final_dir);
-    let review_dir = std::fs::canonicalize(&review_dir).unwrap_or(review_dir);
-    // A killed run leaves `.part` files behind. They are ours and are never
-    // valid output, so clear them out before writing anything new.
-    sweep_parts(&final_dir);
-    sweep_parts(&review_dir);
-    // Optional: without an errors folder a failure leaves only a manifest row.
-    let errors_dir = match cfg.paths.errors.clone() {
-        Some(dir) => {
-            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-            sweep_parts(&dir);
-            Some(dir)
-        }
-        None => None,
-    };
+    let dirs = dirs.prepare()?;
 
     let index = Arc::new(Mutex::new(manifest.load_hashes()?));
     let manifest = Arc::new(manifest);
@@ -237,9 +492,9 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
         let claimed = Arc::clone(&claimed);
         let cfg = cfg.clone();
         let agent = agent.clone();
-        let final_dir = final_dir.clone();
-        let review_dir = review_dir.clone();
-        let errors_dir = errors_dir.clone();
+        let final_dir = dirs.final_dir.clone();
+        let review_dir = dirs.review_dir.clone();
+        let errors_dir = dirs.errors_dir.clone();
         handles.push(std::thread::spawn(move || {
             let ctx = Ctx {
                 cfg: &cfg,
@@ -309,7 +564,8 @@ fn needs_processing(row: Option<&Record>, f: &Found, opts: Options) -> bool {
             // again: outputs get moved or deleted by hand, and the manifest has
             // no other way to notice, since "placed" is otherwise terminal.
             STATUS_PLACED => (r.decision.is_none() && !opts.no_decide) || output_missing(r),
-            // Exact and near duplicates stay as they are.
+            // Duplicates, unsupported files, and rejected photos stay as they
+            // are: nothing will place them any differently.
             _ => false,
         },
     }
@@ -791,6 +1047,16 @@ mod tests {
         assert!(!needs_processing(Some(&placed), &found(1, 1), DECIDING));
     }
 
+    /// A rejection is terminal: no pass places the photo again, not a retry and
+    /// not a --no-decide run. That is what makes "no" mean no.
+    #[test]
+    fn a_rejected_photo_is_never_processed_again() {
+        let rejected = row(STATUS_REJECTED, 1, 1);
+        for opts in [DECIDING, RETRYING, SKIPPING_DECISIONS] {
+            assert!(!needs_processing(Some(&rejected), &found(1, 1), opts));
+        }
+    }
+
     /// Files recorded as unsupported by a build without HEIC should be retried
     /// once the feature is compiled in, and left alone while it is not.
     #[test]
@@ -853,6 +1119,7 @@ mod tests {
                 source: Some(s.clone()),
                 final_dir: Some(f.clone()),
                 review: Some(r.clone()),
+                reject: None,
                 errors: None,
             },
             ..Default::default()
@@ -951,10 +1218,11 @@ mod tests {
         s: PathBuf,
         f: PathBuf,
         r: PathBuf,
+        x: PathBuf,
         e: PathBuf,
         db: PathBuf,
         // Held so the folders survive the test body.
-        _dirs: (TempDir, TempDir, TempDir, TempDir, TempDir),
+        _dirs: (TempDir, TempDir, TempDir, TempDir, TempDir, TempDir),
     }
 
     impl Fixture {
@@ -962,13 +1230,15 @@ mod tests {
             let src = TempDir::new(&format!("{tag}-src"));
             let fin = TempDir::new(&format!("{tag}-fin"));
             let rev = TempDir::new(&format!("{tag}-rev"));
+            let rej = TempDir::new(&format!("{tag}-rej"));
             let err = TempDir::new(&format!("{tag}-err"));
             let state = TempDir::new(&format!("{tag}-state"));
             let s = src.0.join("s");
             let f = fin.0.join("f");
             let r = rev.0.join("r");
+            let x = rej.0.join("x");
             let e = err.0.join("e");
-            for d in [&s, &f, &r, &e] {
+            for d in [&s, &f, &r, &x, &e] {
                 std::fs::create_dir_all(d).unwrap();
             }
             Self {
@@ -976,9 +1246,10 @@ mod tests {
                 s: std::fs::canonicalize(&s).unwrap(),
                 f,
                 r,
+                x: std::fs::canonicalize(&x).unwrap(),
                 e: std::fs::canonicalize(&e).unwrap(),
                 db: state.0.join("db.sqlite3"),
-                _dirs: (src, fin, rev, err, state),
+                _dirs: (src, fin, rev, rej, err, state),
             }
         }
 
@@ -988,6 +1259,7 @@ mod tests {
                     source: Some(self.s.clone()),
                     final_dir: Some(self.f.clone()),
                     review: Some(self.r.clone()),
+                    reject: Some(self.x.clone()),
                     errors: Some(self.e.clone()),
                 },
                 // One worker: the order files are handled in stops depending on
@@ -1152,6 +1424,174 @@ mod tests {
             Path::new(&out).exists(),
             "the name it owns is reused: {out}"
         );
+    }
+
+    /// The key a row is filed under.
+    fn key(fx: &Fixture, name: &str) -> String {
+        fx.s.join(name).to_string_lossy().into_owned()
+    }
+
+    /// Where a photo's JPEG is right now, per the manifest.
+    fn out_path_of(fx: &Fixture, name: &str) -> String {
+        Manifest::open(&fx.db)
+            .unwrap()
+            .get(&key(fx, name))
+            .unwrap()
+            .expect("row")
+            .out_path
+            .expect("placed")
+    }
+
+    /// What a human does with a file manager.
+    fn move_to(fx: &Fixture, from: &str, dir: &Path) {
+        let name = Path::new(from).file_name().unwrap();
+        std::fs::rename(from, dir.join(name)).unwrap();
+    }
+
+    /// Moving a JPEG between folders is how a human overrides the model, and it
+    /// has to settle *before* the run decides what needs doing: a row whose file
+    /// moved looks exactly like a missing output, so getting the order wrong
+    /// writes the photo a second time into the folder the row still names.
+    #[test]
+    fn folder_moves_drive_the_manifest() {
+        let fx = Fixture::new("moves");
+        make_jpeg(&fx.s.join("a.jpg"), 0);
+        make_jpeg(&fx.s.join("b.jpg"), 1);
+        assert_eq!(
+            run(&fx.config(), SKIPPING_DECISIONS, &fx.db)
+                .unwrap()
+                .placed,
+            2
+        );
+
+        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.f);
+        move_to(&fx, &out_path_of(&fx, "b.jpg"), &fx.x);
+
+        let again = run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+        assert_eq!(again.todo, 0, "triaged photos must not be processed again");
+        assert_eq!(again.placed, 0);
+
+        let m = Manifest::open(&fx.db).unwrap();
+        let accepted = m.get(&key(&fx, "a.jpg")).unwrap().unwrap();
+        assert_eq!(accepted.status, STATUS_PLACED);
+        assert_eq!(
+            accepted.decision.as_deref(),
+            Some("keep"),
+            "final/ means accepted"
+        );
+        let rejected = m.get(&key(&fx, "b.jpg")).unwrap().unwrap();
+        assert_eq!(rejected.status, STATUS_REJECTED);
+
+        assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 1);
+        assert!(
+            std::fs::read_dir(&fx.r).unwrap().next().is_none(),
+            "the moved photos were not written twice"
+        );
+    }
+
+    /// Every folder is a gesture, and the gestures are reversible: a keeper can
+    /// be sent back to the queue, and a rejection can be undone by moving the
+    /// file back where it came from.
+    #[test]
+    fn folder_moves_are_reversible() {
+        let fx = Fixture::new("reverse");
+        make_jpeg(&fx.s.join("a.jpg"), 0);
+        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+        let a = key(&fx, "a.jpg");
+        let m = Manifest::open(&fx.db).unwrap();
+
+        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.f);
+        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+        assert_eq!(
+            m.get(&a).unwrap().unwrap().decision.as_deref(),
+            Some("keep")
+        );
+
+        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.r);
+        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+        let reopened = m.get(&a).unwrap().unwrap();
+        assert_eq!(reopened.decision.as_deref(), Some("review"));
+        assert_eq!(reopened.status, STATUS_PLACED);
+
+        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.x);
+        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+        assert_eq!(m.get(&a).unwrap().unwrap().status, STATUS_REJECTED);
+
+        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.r);
+        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+        let undone = m.get(&a).unwrap().unwrap();
+        assert_eq!(undone.status, STATUS_PLACED);
+        assert_eq!(undone.decision.as_deref(), Some("review"));
+        assert_eq!(std::fs::read_dir(&fx.r).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 0);
+    }
+
+    /// A rejection is about the contents, so it outlives the JPEG: `reject/`
+    /// can be emptied to reclaim space and the no still stands.
+    #[test]
+    fn a_deleted_reject_keeps_its_rejection() {
+        let fx = Fixture::new("rejectgone");
+        make_jpeg(&fx.s.join("a.jpg"), 0);
+        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.x);
+        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+        let a = key(&fx, "a.jpg");
+        assert_eq!(
+            Manifest::open(&fx.db)
+                .unwrap()
+                .get(&a)
+                .unwrap()
+                .unwrap()
+                .status,
+            STATUS_REJECTED
+        );
+
+        std::fs::remove_file(out_path_of(&fx, "a.jpg")).unwrap();
+        let again = run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+        assert_eq!(again.todo, 0, "a rejection is terminal, file or no file");
+        assert_eq!(
+            Manifest::open(&fx.db)
+                .unwrap()
+                .get(&a)
+                .unwrap()
+                .unwrap()
+                .status,
+            STATUS_REJECTED
+        );
+        assert!(std::fs::read_dir(&fx.r).unwrap().next().is_none());
+        assert!(std::fs::read_dir(&fx.f).unwrap().next().is_none());
+    }
+
+    /// `check` reads only: it reports the moves `ingest` would apply, the files
+    /// it would re-create, and files with no row behind them.
+    #[test]
+    fn check_reports_what_the_folders_say() {
+        let fx = Fixture::new("check");
+        make_jpeg(&fx.s.join("a.jpg"), 0);
+        make_jpeg(&fx.s.join("b.jpg"), 1);
+        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+        let clean = check(&fx.config(), &fx.db).unwrap();
+        assert!(clean.is_empty(), "a fresh library has nothing to report");
+
+        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.f);
+        std::fs::remove_file(out_path_of(&fx, "b.jpg")).unwrap();
+        make_jpeg(&fx.f.join("stray.jpg"), 1); // no row: hand-copied in
+
+        let report = check(&fx.config(), &fx.db).unwrap();
+        assert_eq!(report.count(MoveKind::Accept), 1);
+        assert_eq!(report.missing, vec![key(&fx, "b.jpg")]);
+        assert_eq!(report.orphans, vec![fx.f.join("stray.jpg")]);
+        // Reading the audit must not have changed any row.
+        let a = Manifest::open(&fx.db)
+            .unwrap()
+            .get(&key(&fx, "a.jpg"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.decision, None, "check applies nothing");
     }
 
     #[test]
