@@ -18,6 +18,7 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 
 [model]
 # url = "http://192.0.2.50:8080"       # llama-server running d1-2B
+# name = "d1-2B"                         # sent as the request's "model"; llama-server rejects a request without one
 # review_lo = 0.35                       # probability band meaning "ask a human"
 # review_hi = 0.65
 # keep_threshold = 0.5
@@ -58,6 +59,9 @@ pub struct Paths {
 #[serde(deny_unknown_fields, default)]
 pub struct Model {
     pub url: Option<String>,
+    /// Sent as the request's `model`. llama-server's OpenAI-compatible layer
+    /// rejects a request that omits it, and never looks at the value.
+    pub name: String,
     pub review_lo: f64,
     pub review_hi: f64,
     pub keep_threshold: f64,
@@ -67,6 +71,7 @@ impl Default for Model {
     fn default() -> Self {
         Self {
             url: None,
+            name: "d1-2B".into(),
             review_lo: 0.35,
             review_hi: 0.65,
             keep_threshold: 0.5,
@@ -169,6 +174,11 @@ impl Config {
                 bail!("[model] url must start with http:// or https://, got {url}");
             }
         }
+        // llama-server answers a request without a model name with a bare 400,
+        // which looks like a broken server rather than a broken config.
+        if m.name.trim().is_empty() {
+            bail!("[model] name must not be empty: llama-server rejects requests without one");
+        }
         Ok(())
     }
 }
@@ -211,6 +221,7 @@ mod tests {
     #[test]
     fn defaults_are_sane() {
         let c = Config::default();
+        assert_eq!(c.model.name, "d1-2B");
         assert_eq!(c.model.review_lo, 0.35);
         assert_eq!(c.model.review_hi, 0.65);
         assert_eq!(c.model.keep_threshold, 0.5);
@@ -230,6 +241,7 @@ mod tests {
             review = "/b/review"
             [model]
             url = "http://host:8080"
+            name = "q8-alias"
             [dedup]
             near = "keep"
             near_threshold = 10
@@ -245,6 +257,7 @@ mod tests {
         assert_eq!(c.paths.final_dir.unwrap(), PathBuf::from("/b/final"));
         assert_eq!(c.paths.review.unwrap(), PathBuf::from("/b/review"));
         assert_eq!(c.model.url.unwrap(), "http://host:8080");
+        assert_eq!(c.model.name, "q8-alias");
         assert_eq!(c.dedup.near, NearPolicy::Keep);
         assert_eq!(c.dedup.near_threshold, 10);
         assert_eq!(c.output.long_side, 1024);
@@ -278,6 +291,7 @@ mod tests {
             "[model]\nreview_lo = 0.9\nreview_hi = 0.1", // band could never fire
             "[model]\nkeep_threshold = 2.0",
             "[model]\nurl = \"192.0.2.50:8080\"",
+            "[model]\nname = \"  \"", // llama-server would answer with a bare 400
         ];
         for case in cases {
             let c: Config = toml::from_str(case).unwrap();

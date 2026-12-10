@@ -46,6 +46,9 @@ enum Cmd {
         /// llama-server base URL running d1-2B
         #[arg(long)]
         server: Option<String>,
+        /// Model name sent with each request (default: d1-2B)
+        #[arg(long)]
+        model: Option<String>,
         /// Worker threads (default: one per CPU)
         #[arg(long)]
         workers: Option<usize>,
@@ -87,6 +90,7 @@ fn main() -> Result<()> {
             final_dir,
             review,
             server,
+            model,
             workers,
             retry_errors,
             dry_run,
@@ -104,6 +108,9 @@ fn main() -> Result<()> {
             }
             if server.is_some() {
                 cfg.model.url = server;
+            }
+            if let Some(name) = model {
+                cfg.model.name = name;
             }
             if workers.is_some() {
                 cfg.workers.count = workers;

@@ -175,9 +175,11 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
     let claimed = Arc::new(Mutex::new(HashSet::new()));
 
     // Connect and body timeouts, not just connect: without a body timeout one
-    // stalled inference server parks a worker forever.
+    // stalled inference server parks a worker forever. Statuses are handled by
+    // `decide` so the server's own error text reaches the operator.
     let agent = Agent::new_with_config(
         Agent::config_builder()
+            .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_send_body(Some(Duration::from_secs(60)))
             .timeout_recv_response(Some(Duration::from_secs(300)))
@@ -463,7 +465,7 @@ fn process_one(
             .url
             .as_deref()
             .context("no model server configured")?;
-        let p = decide::ask(ctx.agent, url, &jpeg)?;
+        let p = decide::ask(ctx.agent, url, &ctx.cfg.model.name, &jpeg)?;
         let d = decide::classify(
             p,
             ctx.cfg.model.review_lo,

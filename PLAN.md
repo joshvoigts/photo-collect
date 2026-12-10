@@ -101,9 +101,9 @@ CREATE TABLE photos (
 
 ## Configuration
 
-`xdg` crate. Config: `$XDG_CONFIG_HOME/photo-collect/config.toml` (written by `photo-collect init`, all keys commented with the operator's actual paths). State: `$XDG_STATE_HOME/photo-collect/db.sqlite3`. CLI flags (`--source`, `--final`, `--review`, `--server`, `--workers`) override the file. Unknown config keys are rejected so typos surface immediately.
+`xdg` crate. Config: `$XDG_CONFIG_HOME/photo-collect/config.toml` (written by `photo-collect init`, all keys commented with the operator's actual paths). State: `$XDG_STATE_HOME/photo-collect/db.sqlite3`. CLI flags (`--source`, `--final`, `--review`, `--server`, `--model`, `--workers`) override the file. Unknown config keys are rejected so typos surface immediately.
 
-Keys: `[paths] source/final/review`, `[model] url/review_lo/review_hi/keep_threshold`, `[dedup] near/near_threshold`, `[output] long_side/quality`, `[workers] count`.
+Keys: `[paths] source/final/review`, `[model] url/name/review_lo/review_hi/keep_threshold`, `[dedup] near/near_threshold`, `[output] long_side/quality`, `[workers] count`.
 
 ## Crates (all pure Rust, single binary, no system dependencies)
 
@@ -138,7 +138,7 @@ Keys: `[paths] source/final/review`, `[model] url/review_lo/review_hi/keep_thres
 
 ## Open items / to verify against real files
 
-- Model server, before any long run: confirm with one `curl` that `/v1/systemone` accepts `"state": null` with the image as the only state (the spec rejects a null state for models that require instructions), and whether serving needs `--logprobs-mode raw_logprobs`. Either problem fails every photo rather than a few, so it is worth checking against the live server, not the docs.
+- Model server, before any long run: confirm with one `curl` that `/v1/systemone` accepts `"state": null` with the image as the only state (the spec rejects a null state for models that require instructions), and whether serving needs `--logprobs-mode raw_logprobs`. Either problem fails every photo rather than a few, so it is worth checking against the live server, not the docs. Confirmed the hard way: llama-server's OpenAI-compatible layer also rejects a request whose body has no `model`, with a bare 400 — hence `[model] name`.
 - RAW orientation: we apply EXIF orientation ourselves; verify rawler doesn't also apply it (double-rotation would show up immediately on a sample).
 - `exif` crate reading orientation/date from JPEG APP1 in practice.
 - HEIC rotation is applied solely by `zune-heic`'s transform pass (clap/irot/imir); the EXIF date is read separately. Verify on a sample that iPhone photos come out upright exactly once. 10-bit HEIC is rejected (recorded as errors) — revisit if the library holds 10-bit content.

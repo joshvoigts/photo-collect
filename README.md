@@ -28,9 +28,10 @@ review = "/mnt/usb/photos/review"      # model-excluded or uncertain photos
 
 [model]
 url = "http://192.0.2.50:8080"       # llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0 -b 8192 -ub 8192
+name = "d1-2B"                         # sent as the request's "model"; llama-server rejects a request without one
 ```
 
-Every path can be overridden per-run with `--source`, `--final`, `--review`, `--server`.
+Every path can be overridden per-run with `--source`, `--final`, `--review`, `--server`, `--model`.
 
 ## Run
 

@@ -1,8 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
-use std::fmt::Display;
 use std::time::Duration;
-use ureq::Error as UreqError;
 
 /// Calibrated P(true) for each of the three questions.
 #[derive(Debug, Clone, Copy)]
@@ -80,18 +78,16 @@ pub fn classify(p: Probabilities, review_lo: f64, review_hi: f64, threshold: f64
 /// How many times to ask about one photo before giving up on it.
 const ATTEMPTS: u32 = 3;
 
-/// The HTTP status if the server answered at all; `None` means the request never
-/// got an answer (name lookup, reset, timeout).
-fn status_of(err: &UreqError) -> Option<u16> {
-    match err {
-        UreqError::StatusCode(code) => Some(*code),
-        _ => None,
-    }
+/// A failed attempt: what to show the operator, and whether asking again could
+/// plausibly help.
+struct Failure {
+    message: String,
+    worth_retrying: bool,
 }
 
 /// One request is a single forward pass, so a retry is cheap and a dropped
 /// photo is not. A 4xx is our payload's fault and will fail identically, so
-/// only trouble (`None`), 429 and 5xx are worth another go.
+/// only trouble (no answer at all), 429 and 5xx are worth another go.
 fn retryable(status: Option<u16>) -> bool {
     match status {
         None => true,
@@ -100,17 +96,53 @@ fn retryable(status: Option<u16>) -> bool {
     }
 }
 
-fn retry_now(err: &impl Display, attempt: u32) {
+fn retry_now(err: &str, attempt: u32) {
     eprintln!("model request failed (attempt {attempt}/{ATTEMPTS}): {err}; retrying");
     std::thread::sleep(Duration::from_secs(u64::from(attempt)));
 }
 
+/// The status is read here rather than by ureq's `http_status_as_error`, which
+/// reports the bare code: when the server rejects a photo it says why in the
+/// body ("image too large", "unknown question"), and that sentence is the only
+/// thing that makes a per-photo error actionable.
+fn post(agent: &ureq::Agent, endpoint: &str, body: &Value) -> Result<Value, Failure> {
+    let transport = |e: ureq::Error| Failure {
+        message: e.to_string(),
+        worth_retrying: retryable(None),
+    };
+    let mut resp = agent.post(endpoint).send_json(body).map_err(transport)?;
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        let detail = resp.body_mut().read_to_string().unwrap_or_default();
+        let detail = detail.trim();
+        let mut shown: String = detail.chars().take(400).collect();
+        if detail.chars().count() > 400 {
+            shown.push('…');
+        }
+        let message = if shown.is_empty() {
+            format!("http status: {status}")
+        } else {
+            format!("http status: {status}: {shown}")
+        };
+        return Err(Failure {
+            message,
+            worth_retrying: retryable(Some(status)),
+        });
+    }
+    // Only a 2xx body reaches here, so a failure is a truncated read rather
+    // than a rejected request.
+    resp.body_mut().read_json::<Value>().map_err(transport)
+}
+
 /// Ask the decision model about one JPEG. One forward pass, zero output
 /// tokens, three probabilities back.
-pub fn ask(agent: &ureq::Agent, url: &str, jpeg: &[u8]) -> Result<Probabilities> {
+pub fn ask(agent: &ureq::Agent, url: &str, model: &str, jpeg: &[u8]) -> Result<Probabilities> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let b64 = STANDARD.encode(jpeg);
     let body = json!({
+        // Required by llama-server's OpenAI-compatible layer, which rejects a
+        // request without it even though the value is never used.
+        "model": model,
         "state": null,
         "images": [format!("data:image/jpeg;base64,{b64}")],
         "questions": questions(),
@@ -118,24 +150,13 @@ pub fn ask(agent: &ureq::Agent, url: &str, jpeg: &[u8]) -> Result<Probabilities>
     let endpoint = format!("{}/v1/systemone", url.trim_end_matches('/'));
     let mut attempt = 1u32;
     let resp: Value = loop {
-        match agent.post(endpoint.as_str()).send_json(&body) {
-            Ok(mut sent) => match sent.body_mut().read_json::<Value>() {
-                Ok(v) => break v,
-                // Only a 2xx body reaches `read_json`, so a failure here is a
-                // truncated read rather than a rejected request.
-                Err(e) if attempt < ATTEMPTS => {
-                    retry_now(&e, attempt);
-                    attempt += 1;
-                }
-                Err(e) => {
-                    return Err(anyhow!(e).context(format!("reading response from {endpoint}")))
-                }
-            },
-            Err(e) if attempt < ATTEMPTS && retryable(status_of(&e)) => {
-                retry_now(&e, attempt);
+        match post(agent, &endpoint, &body) {
+            Ok(v) => break v,
+            Err(f) if attempt < ATTEMPTS && f.worth_retrying => {
+                retry_now(&f.message, attempt);
                 attempt += 1;
             }
-            Err(e) => return Err(anyhow!(e).context(format!("POST {endpoint}"))),
+            Err(f) => return Err(anyhow!(f.message).context(format!("POST {endpoint}"))),
         }
     };
     let noul = |key: &str| -> Result<f64> {
