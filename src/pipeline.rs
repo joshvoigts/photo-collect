@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use ureq::AgentBuilder;
+use ureq::Agent;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -56,7 +56,7 @@ struct Ctx<'a> {
     cfg: &'a Config,
     manifest: &'a Manifest,
     index: &'a Mutex<HashIndex>,
-    agent: &'a ureq::Agent,
+    agent: &'a Agent,
     counters: &'a Counters,
     final_dir: &'a Path,
     review_dir: &'a Path,
@@ -174,13 +174,16 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
     let done = Arc::new(AtomicUsize::new(0));
     let claimed = Arc::new(Mutex::new(HashSet::new()));
 
-    // Connect, read and write timeouts, not just connect: without a read
-    // timeout one stalled inference server parks a worker forever.
-    let agent = AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(300))
-        .timeout_write(Duration::from_secs(60))
-        .build();
+    // Connect and body timeouts, not just connect: without a body timeout one
+    // stalled inference server parks a worker forever.
+    let agent = Agent::new_with_config(
+        Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_send_body(Some(Duration::from_secs(60)))
+            .timeout_recv_response(Some(Duration::from_secs(300)))
+            .timeout_recv_body(Some(Duration::from_secs(300)))
+            .build(),
+    );
 
     let workers = cfg.workers.count.filter(|n| *n > 0).unwrap_or_else(|| {
         std::thread::available_parallelism()
@@ -318,6 +321,18 @@ fn process_file(f: &Found, ctx: &Ctx<'_>) {
     }
 }
 
+/// Lowercase hex. `sha2` 0.11's digest is a plain byte array with no `LowerHex`,
+/// and a two-push loop beats a `hex` dependency for one 32-byte digest.
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// One file, start to finish. The output from a previous ingest is removed only
 /// after this attempt succeeds; deleting it up front would mean a transient
 /// failure (a share that blinked, a server that is down) costs us a photo we
@@ -359,7 +374,7 @@ fn process_one(
     }
 
     let bytes = std::fs::read(&f.path).with_context(|| format!("reading {}", f.path.display()))?;
-    let sha = format!("{:x}", Sha256::digest(&bytes));
+    let sha = hex(&Sha256::digest(&bytes));
 
     // Exact-duplicate check. The hash is reserved under the lock so two
     // workers can never both claim the same bytes.

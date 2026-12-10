@@ -84,8 +84,8 @@ const ATTEMPTS: u32 = 3;
 /// got an answer (name lookup, reset, timeout).
 fn status_of(err: &UreqError) -> Option<u16> {
     match err {
-        UreqError::Status(code, _) => Some(*code),
-        UreqError::Transport(_) => None,
+        UreqError::StatusCode(code) => Some(*code),
+        _ => None,
     }
 }
 
@@ -118,10 +118,10 @@ pub fn ask(agent: &ureq::Agent, url: &str, jpeg: &[u8]) -> Result<Probabilities>
     let endpoint = format!("{}/v1/systemone", url.trim_end_matches('/'));
     let mut attempt = 1u32;
     let resp: Value = loop {
-        match agent.post(&endpoint).send_json(&body) {
-            Ok(sent) => match sent.into_json::<Value>() {
+        match agent.post(endpoint.as_str()).send_json(&body) {
+            Ok(mut sent) => match sent.body_mut().read_json::<Value>() {
                 Ok(v) => break v,
-                // Only a 2xx body reaches `into_json`, so a failure here is a
+                // Only a 2xx body reaches `read_json`, so a failure here is a
                 // truncated read rather than a rejected request.
                 Err(e) if attempt < ATTEMPTS => {
                     retry_now(&e, attempt);

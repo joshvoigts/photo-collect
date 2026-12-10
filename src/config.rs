@@ -173,8 +173,10 @@ impl Config {
     }
 }
 
-pub fn xdg_dirs() -> Result<BaseDirectories> {
-    BaseDirectories::with_prefix(APP).context("could not determine XDG directories (is HOME set?)")
+/// xdg 3 resolves `HOME` itself (falling back to the same directory as
+/// `std::env::home_dir`), so this cannot fail.
+pub fn xdg_dirs() -> BaseDirectories {
+    BaseDirectories::with_prefix(APP)
 }
 
 /// $XDG_CONFIG_HOME/photo-collect/config.toml (or the --config override).
@@ -183,13 +185,13 @@ pub fn config_path(override_path: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = override_path {
         return Ok(p.to_path_buf());
     }
-    Ok(xdg_dirs()?.place_config_file(CONFIG_FILE)?)
+    Ok(xdg_dirs().place_config_file(CONFIG_FILE)?)
 }
 
 /// $XDG_STATE_HOME/photo-collect/db.sqlite3 — the manifest.
 /// App-prefixed so a generic "db.sqlite3" cannot collide with other apps.
 pub fn state_path() -> Result<PathBuf> {
-    Ok(xdg_dirs()?.place_state_file(STATE_FILE)?)
+    Ok(xdg_dirs().place_state_file(STATE_FILE)?)
 }
 
 /// Load the config; a missing file yields defaults.
