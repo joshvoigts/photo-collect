@@ -42,7 +42,7 @@ photo-collect ingest --dry-run    # what would be processed?
 photo-collect ingest              # convert, dedupe, decide, place
 photo-collect stats               # manifest counts
 photo-collect check               # audit the manifest against the files on disk
-photo-collect review              # what is in the review folder, with probabilities
+photo-collect review              # what is in the review folder, with the question behind each
 ```
 
 The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys every source file by `(path, size, mtime)`, so re-running `ingest` only processes what is new or changed. Killing the run and starting it again resumes where it left off, and `.part` files from a killed run are cleared on the next one.
@@ -91,6 +91,8 @@ Duplicates are skipped before the model call, so bursts cost zero inference.
 ## The decision model
 
 One request per unique photo, three `noul` questions (keep / sensitive / blur), each answered with a calibrated P(true) in a single forward pass. Any probability inside `[review_lo, review_hi]` (default 0.35-0.65) sends the photo to the review folder for a human; otherwise the 0.5 threshold decides. All three probabilities are stored per photo, so tuning thresholds later is a manifest query, not a re-run. Calibrate on a few hundred labeled photos before trusting the defaults — the model ships calibrated in general, not for your library.
+
+`photo-collect review` names the question behind each decision — `exclude(blur)` is a keeper the model thought was a blurry mistake, `review(blur)` is one where the blur answer landed in the band. The label is derived from the stored probabilities every time it is printed, never recorded, so it cannot go stale if you change a threshold. `--decision exclude|review|keep|undecided` narrows the listing to one of them, which is how you get the confident discards on their own.
 
 Connection trouble, 429 and 5xx are retried up to three times per photo; a 4xx is our payload's fault and is not retried. Read and connect timeouts are set, so a stalled server costs a recorded error instead of parking a worker forever.
 

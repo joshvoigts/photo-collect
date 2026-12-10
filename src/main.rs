@@ -11,7 +11,8 @@ mod phash;
 mod pipeline;
 mod walk;
 
-use manifest::Manifest;
+use decide::{Decision, Probabilities};
+use manifest::{DecisionFilter, Manifest, Record};
 
 #[derive(Parser)]
 #[command(
@@ -72,7 +73,7 @@ enum Cmd {
     Stats,
     /// Audit the manifest against the files on disk
     Check,
-    /// List photos awaiting human review
+    /// List photos awaiting human review, with the question that decided them
     Review {
         /// Review folder whose contents to list (default: [paths].review)
         #[arg(long)]
@@ -80,6 +81,9 @@ enum Cmd {
         /// Maximum number of rows (default 50)
         #[arg(long)]
         limit: Option<usize>,
+        /// Only rows with this decision: keep, review, exclude, or undecided
+        #[arg(long)]
+        decision: Option<String>,
     },
 }
 
@@ -209,7 +213,11 @@ fn main() -> Result<()> {
                 s.placed_source_bytes as f64 / (1024.0 * 1024.0),
             );
         }
-        Cmd::Review { review, limit } => {
+        Cmd::Review {
+            review,
+            limit,
+            decision,
+        } => {
             let mut cfg = config::load(&config::config_path(cli.config.as_deref())?)?;
             if review.is_some() {
                 cfg.paths.review = review;
@@ -221,8 +229,18 @@ fn main() -> Result<()> {
             // `run` canonicalizes before it writes `out_path`, so match its
             // spelling or the prefix test would find nothing.
             let review_dir = std::fs::canonicalize(&review_dir).unwrap_or(review_dir);
+            // Matched against the strings the manifest stores, so a typo fails
+            // here rather than silently listing nothing.
+            let filter = match decision.as_deref() {
+                None => DecisionFilter::Any,
+                Some("undecided") => DecisionFilter::Undecided,
+                Some(d @ ("keep" | "review" | "exclude")) => DecisionFilter::Is(d),
+                Some(other) => {
+                    bail!("unknown decision {other}: expected keep, review, exclude, or undecided")
+                }
+            };
             let m = Manifest::open(&config::state_path()?)?;
-            let rows = m.review_list(&review_dir, limit.unwrap_or(50))?;
+            let rows = m.review_list(&review_dir, limit.unwrap_or(50), filter)?;
             if rows.is_empty() {
                 println!("nothing in review ({})", review_dir.display());
                 return Ok(());
@@ -239,9 +257,9 @@ fn main() -> Result<()> {
                     })
                     .unwrap_or_default();
                 println!(
-                    "{:<28} {:<8} keep={:<5} sensitive={:<5} blur={:<5} <- {}",
+                    "{:<28} {:<22} keep={:<5} sensitive={:<5} blur={:<5} <- {}",
                     name,
-                    r.decision.as_deref().unwrap_or("?"),
+                    why(r, &cfg.model),
                     opt1(r.p_keep),
                     opt1(r.p_sensitive),
                     opt1(r.p_blur),
@@ -251,6 +269,33 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The decision and the questions behind it, e.g. `exclude(blur)`.
+fn why(r: &Record, model: &config::Model) -> String {
+    let Some(decision) = r.decision.as_deref() else {
+        return "?".into();
+    };
+    // Every placed row records all three or none of them.
+    let (Some(keep), Some(sensitive), Some(blur)) = (r.p_keep, r.p_sensitive, r.p_blur) else {
+        return decision.into();
+    };
+    let d = match decision {
+        "keep" => Decision::Keep,
+        "review" => Decision::Review,
+        _ => Decision::Exclude,
+    };
+    let p = Probabilities {
+        keep,
+        sensitive,
+        blur,
+    };
+    let fired = decide::reasons(d, p, model.review_lo, model.review_hi, model.keep_threshold);
+    if fired.is_empty() {
+        decision.into()
+    } else {
+        format!("{decision}({})", fired.join(","))
+    }
 }
 
 fn opt1(v: Option<f64>) -> String {

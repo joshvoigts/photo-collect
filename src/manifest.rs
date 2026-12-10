@@ -93,6 +93,17 @@ pub struct HashIndex {
     pub sha: HashMap<String, String>,
 }
 
+/// Which decision a listing should show: all of them, one of the three the
+/// model can produce, or the rows nothing has decided yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DecisionFilter<'a> {
+    #[default]
+    Any,
+    Is(&'a str),
+    /// `decision IS NULL`: converted by `--no-decide`, or never decided.
+    Undecided,
+}
+
 pub struct Manifest {
     conn: Mutex<Connection>,
 }
@@ -313,20 +324,40 @@ impl Manifest {
     /// yet, and one that was left there and then failed still has its JPEG on
     /// disk — while the folder is exactly what a human will see when they open
     /// it. `review_dir` must be spelled the way `run` spells it (canonical).
-    pub fn review_list(&self, review_dir: &Path, limit: usize) -> Result<Vec<Record>> {
+    pub fn review_list(
+        &self,
+        review_dir: &Path,
+        limit: usize,
+        filter: DecisionFilter,
+    ) -> Result<Vec<Record>> {
         let prefix = format!("{}/", review_dir.to_string_lossy().trim_end_matches('/'));
         let conn = self.conn();
         // A prefix test, not LIKE: `%` and `_` in a path are not wildcards here.
         // Rows without an output path fall out on their own (NULL compares false).
+        // The decision filter is interpolated because only `Is` binds a
+        // parameter; the value it binds comes from an allow-list in `main`.
+        let (clause, decision) = match filter {
+            DecisionFilter::Any => ("", None),
+            DecisionFilter::Is(d) => ("AND decision = ?3 ", Some(d)),
+            DecisionFilter::Undecided => ("AND decision IS NULL ", None),
+        };
         let mut stmt = conn.prepare(&format!(
             "SELECT {SELECT_COLS} FROM photos \
-             WHERE substr(out_path, 1, length(?1)) = ?1 \
+             WHERE substr(out_path, 1, length(?1)) = ?1 {clause}\
              ORDER BY COALESCE(taken_at, ''), src_path LIMIT ?2"
         ))?;
-        let rows = stmt
-            .query_map(params![prefix, limit as i64], row_to_record)?
-            .filter_map(|r| r.ok())
-            .collect();
+        // `params!` cannot take a variable arity, so the bound-parameter case
+        // is its own arm.
+        let rows: Vec<Record> = match decision {
+            Some(d) => stmt
+                .query_map(params![prefix, limit as i64, d], row_to_record)?
+                .filter_map(|r| r.ok())
+                .collect(),
+            None => stmt
+                .query_map(params![prefix, limit as i64], row_to_record)?
+                .filter_map(|r| r.ok())
+                .collect(),
+        };
         Ok(rows)
     }
 }
@@ -472,7 +503,9 @@ mod tests {
         assert_eq!(s.placed_source_bytes, 300);
         assert_eq!(s.placed_out_bytes, 50);
         assert_eq!(s.near_flagged, 1);
-        let list = m.review_list(Path::new("/out/review"), 10).unwrap();
+        let list = m
+            .review_list(Path::new("/out/review"), 10, DecisionFilter::Any)
+            .unwrap();
         let paths: Vec<&str> = list.iter().map(|r| r.src_path.as_str()).collect();
         assert_eq!(paths, vec!["/b.jpg", "/d.jpg"]);
         assert_eq!(list[0].p_keep, Some(0.52));
@@ -506,11 +539,50 @@ mod tests {
             m.upsert(r).unwrap();
         }
 
-        let list = m.review_list(Path::new("/out/review/"), 10).unwrap();
+        let list = m
+            .review_list(Path::new("/out/review/"), 10, DecisionFilter::Any)
+            .unwrap();
         let paths: Vec<&str> = list.iter().map(|r| r.src_path.as_str()).collect();
         assert_eq!(paths, vec!["/a.jpg", "/b.jpg"]);
         // The limit still applies on top of the prefix.
-        assert_eq!(m.review_list(Path::new("/out/review"), 1).unwrap().len(), 1);
+        assert_eq!(
+            m.review_list(Path::new("/out/review"), 1, DecisionFilter::Any)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// Filtering by decision is how an operator separates the confident
+    /// exclusions from the ones the model actually asked for help with.
+    #[test]
+    fn review_list_can_narrow_to_one_decision() {
+        let m = mem();
+        let mut excluded = rec("/a.jpg", STATUS_PLACED);
+        excluded.decision = Some(Decision::Exclude.as_str().into());
+        excluded.out_path = Some("/out/review/20240714-143022_aaaaaaaa.jpg".into());
+        let mut unsure = rec("/b.jpg", STATUS_PLACED);
+        unsure.decision = Some(Decision::Review.as_str().into());
+        unsure.out_path = Some("/out/review/20240714-143023_bbbbbbbb.jpg".into());
+        let mut undecided = rec("/c.jpg", STATUS_PLACED);
+        undecided.out_path = Some("/out/review/20240714-143024_cccccccc.jpg".into());
+        for r in [&excluded, &unsure, &undecided] {
+            m.upsert(r).unwrap();
+        }
+        let dir = Path::new("/out/review");
+        let srcs = |filter| {
+            m.review_list(dir, 10, filter)
+                .unwrap()
+                .iter()
+                .map(|r| r.src_path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(srcs(DecisionFilter::Is("exclude")), vec!["/a.jpg"]);
+        assert_eq!(srcs(DecisionFilter::Is("review")), vec!["/b.jpg"]);
+        assert_eq!(srcs(DecisionFilter::Undecided), vec!["/c.jpg"]);
+        assert_eq!(srcs(DecisionFilter::Any).len(), 3);
+        // A decision nothing in the folder has is an empty list, not an error.
+        assert!(srcs(DecisionFilter::Is("keep")).is_empty());
     }
 
     #[test]

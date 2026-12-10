@@ -58,14 +58,23 @@ fn questions() -> Value {
     })
 }
 
+/// The questions in the order `Probabilities` stores them.
+const QUESTIONS: [&str; 3] = ["keep", "sensitive", "blur"];
+
+fn vals(p: Probabilities) -> [f64; 3] {
+    [p.keep, p.sensitive, p.blur]
+}
+
+/// A probability no answer can resolve is as uncertain as one in the band, so
+/// both mean "ask a human". One definition, used by `classify` and `reasons`.
+fn in_band(v: f64, lo: f64, hi: f64) -> bool {
+    v.is_nan() || (v >= lo && v <= hi)
+}
+
 /// Turn probabilities into a decision. Any probability inside the review band
 /// means "ask a human"; otherwise each question is decided at `threshold`.
 pub fn classify(p: Probabilities, review_lo: f64, review_hi: f64, threshold: f64) -> Decision {
-    let vals = [p.keep, p.sensitive, p.blur];
-    if vals
-        .iter()
-        .any(|v| v.is_nan() || (*v >= review_lo && *v <= review_hi))
-    {
+    if vals(p).iter().any(|v| in_band(*v, review_lo, review_hi)) {
         return Decision::Review;
     }
     if p.keep >= threshold && p.sensitive < threshold && p.blur < threshold {
@@ -73,6 +82,41 @@ pub fn classify(p: Probabilities, review_lo: f64, review_hi: f64, threshold: f64
     } else {
         Decision::Exclude
     }
+}
+
+/// Which question put a photo where it is, as question names. Derived from the
+/// stored probabilities rather than recorded, so the label cannot drift from
+/// `classify` and no row needs a new field to explain itself.
+///
+/// A `Review` is explained by the questions sitting in the band; an `Exclude`
+/// by the ones that failed the threshold. Both are reported in full, because a
+/// photo can be excluded twice over and the count is the honest answer.
+pub fn reasons(
+    decision: Decision,
+    p: Probabilities,
+    review_lo: f64,
+    review_hi: f64,
+    threshold: f64,
+) -> Vec<&'static str> {
+    let vals = vals(p);
+    let fired = |i: usize| match decision {
+        Decision::Keep => false,
+        Decision::Review => in_band(vals[i], review_lo, review_hi),
+        // keep has to be true; sensitive and blur have to be false.
+        Decision::Exclude => {
+            if i == 0 {
+                vals[0] < threshold
+            } else {
+                vals[i] >= threshold
+            }
+        }
+    };
+    QUESTIONS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| fired(*i))
+        .map(|(_, q)| *q)
+        .collect()
 }
 
 /// How many times to ask about one photo before giving up on it.
@@ -236,6 +280,36 @@ mod tests {
             classify(p(f64::NAN, 0.1, 0.1), LO, HI, THR),
             Decision::Review
         );
+    }
+
+    #[test]
+    fn reasons_name_the_question_that_disagreed() {
+        // The burst from the field data: a keeper the model thought was blurry.
+        let blurry = p(0.99, 0.01, 0.87);
+        assert_eq!(classify(blurry, LO, HI, THR), Decision::Exclude);
+        assert_eq!(
+            reasons(Decision::Exclude, blurry, LO, HI, THR),
+            vec!["blur"]
+        );
+        // Same photo, but the blur answer landed in the band.
+        let unsure = p(0.99, 0.07, 0.41);
+        assert_eq!(classify(unsure, LO, HI, THR), Decision::Review);
+        assert_eq!(reasons(Decision::Review, unsure, LO, HI, THR), vec!["blur"]);
+        // More than one question can fire, and both are worth showing.
+        let double = p(0.2, 0.8, 0.9);
+        assert_eq!(classify(double, LO, HI, THR), Decision::Exclude);
+        assert_eq!(
+            reasons(Decision::Exclude, double, LO, HI, THR),
+            vec!["keep", "sensitive", "blur"]
+        );
+        // A keeper needs no explanation.
+        let sharp = p(0.9, 0.05, 0.02);
+        assert_eq!(classify(sharp, LO, HI, THR), Decision::Keep);
+        assert!(reasons(Decision::Keep, sharp, LO, HI, THR).is_empty());
+        // A probability that is not a number explains itself the same way.
+        let broken = p(f64::NAN, 0.1, 0.1);
+        assert_eq!(classify(broken, LO, HI, THR), Decision::Review);
+        assert_eq!(reasons(Decision::Review, broken, LO, HI, THR), vec!["keep"]);
     }
 
     #[test]
