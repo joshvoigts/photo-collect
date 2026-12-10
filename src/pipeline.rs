@@ -3,8 +3,9 @@ use crate::decide::{self, Decision};
 use crate::decode;
 use crate::decode::Format;
 use crate::manifest::{
-    HashIndex, Manifest, Record, STATUS_DUP_EXACT, STATUS_DUP_NEAR, STATUS_ERROR, STATUS_EXCLUDED,
-    STATUS_GONE, STATUS_PLACED, STATUS_UNSUPPORTED,
+  HashIndex, Manifest, Record, STATUS_DUP_EXACT, STATUS_DUP_NEAR,
+  STATUS_ERROR, STATUS_EXCLUDED, STATUS_GONE, STATUS_PLACED,
+  STATUS_UNSUPPORTED,
 };
 use crate::naming;
 use crate::phash;
@@ -22,84 +23,84 @@ use ureq::Agent;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
-    pub retry_errors: bool,
-    pub dry_run: bool,
-    pub no_decide: bool,
+  pub retry_errors: bool,
+  pub dry_run: bool,
+  pub no_decide: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct Summary {
-    pub scanned: usize,
-    pub todo: usize,
-    pub gone: usize,
-    /// Source roots this run did not fully scan: missing ones, and ones the
-    /// walk found no photos under. Their rows are left alone.
-    pub skipped_roots: usize,
-    pub placed: usize,
-    pub dup_exact: usize,
-    pub dup_near: usize,
-    pub keep: usize,
-    pub review: usize,
-    pub exclude: usize,
-    /// Photos excluded by the size floor, before the model was asked.
-    pub too_small: usize,
-    pub errors: usize,
-    /// Failures that left a JPEG behind in the errors folder.
-    pub error_jpegs: usize,
+  pub scanned: usize,
+  pub todo: usize,
+  pub gone: usize,
+  /// Source roots this run did not fully scan: missing ones, and ones the
+  /// walk found no photos under. Their rows are left alone.
+  pub skipped_roots: usize,
+  pub placed: usize,
+  pub dup_exact: usize,
+  pub dup_near: usize,
+  pub keep: usize,
+  pub review: usize,
+  pub exclude: usize,
+  /// Photos excluded by the size floor, before the model was asked.
+  pub too_small: usize,
+  pub errors: usize,
+  /// Failures that left a JPEG behind in the errors folder.
+  pub error_jpegs: usize,
 }
 
 /// The tail a run's summary line gets when it could not scan every root. Empty
 /// when it could, so a normal run does not grow a zero.
 pub fn skipped_note(skipped_roots: usize) -> String {
-    if skipped_roots == 0 {
-        String::new()
-    } else {
-        format!(" · sources skipped {skipped_roots}")
-    }
+  if skipped_roots == 0 {
+    String::new()
+  } else {
+    format!(" · sources skipped {skipped_roots}")
+  }
 }
 
 #[derive(Default)]
 struct Counters {
-    placed: AtomicUsize,
-    dup_exact: AtomicUsize,
-    dup_near: AtomicUsize,
-    keep: AtomicUsize,
-    review: AtomicUsize,
-    exclude: AtomicUsize,
-    too_small: AtomicUsize,
-    errors: AtomicUsize,
-    error_jpegs: AtomicUsize,
+  placed: AtomicUsize,
+  dup_exact: AtomicUsize,
+  dup_near: AtomicUsize,
+  keep: AtomicUsize,
+  review: AtomicUsize,
+  exclude: AtomicUsize,
+  too_small: AtomicUsize,
+  errors: AtomicUsize,
+  error_jpegs: AtomicUsize,
 }
 
 /// A failed attempt. `kept` is set when the photo was already converted: its
 /// JPEG goes to the errors folder so a human can look at what the server choked
 /// on, and the manifest row points at it so the next good attempt clears it.
 struct AttemptFailed {
-    error: anyhow::Error,
-    kept: Option<PathBuf>,
+  error: anyhow::Error,
+  kept: Option<PathBuf>,
 }
 
 impl From<anyhow::Error> for AttemptFailed {
-    fn from(error: anyhow::Error) -> Self {
-        Self { error, kept: None }
-    }
+  fn from(error: anyhow::Error) -> Self {
+    Self { error, kept: None }
+  }
 }
 
 struct Ctx<'a> {
-    cfg: &'a Config,
-    manifest: &'a Manifest,
-    index: &'a Mutex<HashIndex>,
-    agent: &'a Agent,
-    counters: &'a Counters,
-    final_dir: &'a Path,
-    review_dir: &'a Path,
-    exclude_dir: &'a Path,
-    /// Absent when `[paths].errors` is unset; failures then leave no file.
-    errors_dir: Option<&'a Path>,
-    /// Output names handed out this run, so two workers cannot both settle on
-    /// the same name and overwrite each other.
-    claimed: &'a Mutex<HashSet<String>>,
-    no_decide: bool,
+  cfg: &'a Config,
+  manifest: &'a Manifest,
+  index: &'a Mutex<HashIndex>,
+  agent: &'a Agent,
+  counters: &'a Counters,
+  final_dir: &'a Path,
+  review_dir: &'a Path,
+  exclude_dir: &'a Path,
+  /// Absent when `[paths].errors` is unset; failures then leave no file.
+  errors_dir: Option<&'a Path>,
+  /// Output names handed out this run, so two workers cannot both settle on
+  /// the same name and overwrite each other.
+  claimed: &'a Mutex<HashSet<String>>,
+  no_decide: bool,
 }
 
 /// Where a photo's JPEG is. The folder a file is in *is* the human's answer
@@ -107,30 +108,30 @@ struct Ctx<'a> {
 /// file manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Folder {
-    Final,
-    Review,
-    Exclude,
+  Final,
+  Review,
+  Exclude,
 }
 
 /// The gesture a folder move amounts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveKind {
-    /// Now in `final/`: accepted.
-    Accept,
-    /// Now in `exclude/`: out of the library, for good.
-    Exclude,
-    /// Now in `review/`: back to the human.
-    Reopen,
+  /// Now in `final/`: accepted.
+  Accept,
+  /// Now in `exclude/`: out of the library, for good.
+  Exclude,
+  /// Now in `review/`: back to the human.
+  Reopen,
 }
 
 impl MoveKind {
-    pub fn verb(self) -> &'static str {
-        match self {
-            MoveKind::Accept => "accept",
-            MoveKind::Exclude => "exclude",
-            MoveKind::Reopen => "reopen",
-        }
+  pub fn verb(self) -> &'static str {
+    match self {
+      MoveKind::Accept => "accept",
+      MoveKind::Exclude => "exclude",
+      MoveKind::Reopen => "reopen",
     }
+  }
 }
 
 /// A row that disagrees with the folder its file turned up in. Applying it
@@ -138,216 +139,215 @@ impl MoveKind {
 /// alone so the disagreement stays visible.
 #[derive(Debug)]
 pub struct Move {
-    pub src_path: String,
-    pub out_path: String,
-    pub kind: MoveKind,
-    status: &'static str,
-    decision: Option<String>,
+  pub src_path: String,
+  pub out_path: String,
+  pub kind: MoveKind,
+  status: &'static str,
+  decision: Option<String>,
 }
 
 impl Move {
-    fn apply_to(&self, r: &mut Record) {
-        r.status = self.status.to_string();
-        r.decision = self.decision.clone();
-        r.out_path = Some(self.out_path.clone());
-    }
+  fn apply_to(&self, r: &mut Record) {
+    r.status = self.status.to_string();
+    r.decision = self.decision.clone();
+    r.out_path = Some(self.out_path.clone());
+  }
 }
 
 /// What the folders say that the manifest does not.
 #[derive(Debug, Default)]
 pub struct Audit {
-    pub moves: Vec<Move>,
-    /// Placed rows whose JPEG is in no folder; the next ingest re-creates them.
-    pub missing: Vec<String>,
-    /// Files in the output folders with no row behind them.
-    pub orphans: Vec<PathBuf>,
+  pub moves: Vec<Move>,
+  /// Placed rows whose JPEG is in no folder; the next ingest re-creates them.
+  pub missing: Vec<String>,
+  /// Files in the output folders with no row behind them.
+  pub orphans: Vec<PathBuf>,
 }
 
 impl Audit {
-    pub fn is_empty(&self) -> bool {
-        self.moves.is_empty() && self.missing.is_empty() && self.orphans.is_empty()
-    }
+  pub fn is_empty(&self) -> bool {
+    self.moves.is_empty()
+      && self.missing.is_empty()
+      && self.orphans.is_empty()
+  }
 
-    pub fn count(&self, kind: MoveKind) -> usize {
-        self.moves.iter().filter(|m| m.kind == kind).count()
-    }
+  pub fn count(&self, kind: MoveKind) -> usize {
+    self.moves.iter().filter(|m| m.kind == kind).count()
+  }
 }
 
 /// The output folders, spelled the way rows record them.
 struct Dirs {
-    final_dir: PathBuf,
-    review_dir: PathBuf,
-    /// Where excluded photos live, whoever excluded them.
-    exclude_dir: PathBuf,
-    /// Absent when `[paths].errors` is unset: failures then leave no file.
-    errors_dir: Option<PathBuf>,
+  final_dir: PathBuf,
+  review_dir: PathBuf,
+  /// Where excluded photos live, whoever excluded them.
+  exclude_dir: PathBuf,
+  /// Absent when `[paths].errors` is unset: failures then leave no file.
+  errors_dir: Option<PathBuf>,
 }
 
 impl Dirs {
-    /// Resolve without creating, so an audit can run against a library whose
-    /// folders are missing. A path that cannot be canonicalized is used as
-    /// given; that only happens when it does not exist yet.
-    fn resolve(cfg: &Config) -> Result<Self> {
-        let final_dir = cfg
-            .paths
-            .final_dir
-            .as_ref()
-            .context("no final directory: set [paths].final or pass --final")?;
-        let review_dir = cfg
-            .paths
-            .review
-            .as_ref()
-            .context("no review directory: set [paths].review or pass --review")?;
-        let exclude_dir = cfg
-            .paths
-            .exclude
-            .as_ref()
-            .context("no exclude directory: set [paths].exclude or pass --exclude")?;
-        Ok(Self {
-            final_dir: canonical(final_dir),
-            review_dir: canonical(review_dir),
-            exclude_dir: canonical(exclude_dir),
-            errors_dir: cfg.paths.errors.as_deref().map(canonical),
-        })
-    }
+  /// Resolve without creating, so an audit can run against a library whose
+  /// folders are missing. A path that cannot be canonicalized is used as
+  /// given; that only happens when it does not exist yet.
+  fn resolve(cfg: &Config) -> Result<Self> {
+    let final_dir = cfg.paths.final_dir.as_ref().context(
+      "no final directory: set [paths].final or pass --final",
+    )?;
+    let review_dir = cfg.paths.review.as_ref().context(
+      "no review directory: set [paths].review or pass --review",
+    )?;
+    let exclude_dir = cfg.paths.exclude.as_ref().context(
+      "no exclude directory: set [paths].exclude or pass --exclude",
+    )?;
+    Ok(Self {
+      final_dir: canonical(final_dir),
+      review_dir: canonical(review_dir),
+      exclude_dir: canonical(exclude_dir),
+      errors_dir: cfg.paths.errors.as_deref().map(canonical),
+    })
+  }
 
-    /// Create the folders, then settle on their canonical spelling: a folder
-    /// has no canonical form until it exists, and writing `/var/...` where a
-    /// later run writes `/private/var/...` would stop matching on macOS.
-    /// `.part` files from a killed run are cleared at the same time.
-    fn prepare(&self) -> Result<Self> {
-        for dir in self.present() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-            sweep_parts(dir);
-        }
-        Ok(Self {
-            final_dir: canonical(&self.final_dir),
-            review_dir: canonical(&self.review_dir),
-            exclude_dir: canonical(&self.exclude_dir),
-            errors_dir: self.errors_dir.as_deref().map(canonical),
-        })
+  /// Create the folders, then settle on their canonical spelling: a folder
+  /// has no canonical form until it exists, and writing `/var/...` where a
+  /// later run writes `/private/var/...` would stop matching on macOS.
+  /// `.part` files from a killed run are cleared at the same time.
+  fn prepare(&self) -> Result<Self> {
+    for dir in self.present() {
+      std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+      sweep_parts(dir);
     }
+    Ok(Self {
+      final_dir: canonical(&self.final_dir),
+      review_dir: canonical(&self.review_dir),
+      exclude_dir: canonical(&self.exclude_dir),
+      errors_dir: self.errors_dir.as_deref().map(canonical),
+    })
+  }
 
-    fn present(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(self.final_dir.as_path())
-            .chain(std::iter::once(self.review_dir.as_path()))
-            .chain(std::iter::once(self.exclude_dir.as_path()))
-            .chain(self.errors_dir.as_deref())
-    }
+  fn present(&self) -> impl Iterator<Item = &Path> {
+    std::iter::once(self.final_dir.as_path())
+      .chain(std::iter::once(self.review_dir.as_path()))
+      .chain(std::iter::once(self.exclude_dir.as_path()))
+      .chain(self.errors_dir.as_deref())
+  }
 
-    /// Where `name` lives now, if anywhere. An exclusion outranks a copy left
-    /// behind in another folder, then acceptance, then the queue.
-    fn locate(&self, name: &str) -> Option<(Folder, PathBuf)> {
-        use Folder::{Exclude, Final, Review};
-        let candidates = [
-            (Exclude, Some(self.exclude_dir.as_path())),
-            (Final, Some(self.final_dir.as_path())),
-            (Review, Some(self.review_dir.as_path())),
-        ];
-        candidates.into_iter().find_map(|(folder, dir)| {
-            let path = dir?.join(name);
-            path.exists().then_some((folder, path))
-        })
-    }
+  /// Where `name` lives now, if anywhere. An exclusion outranks a copy left
+  /// behind in another folder, then acceptance, then the queue.
+  fn locate(&self, name: &str) -> Option<(Folder, PathBuf)> {
+    use Folder::{Exclude, Final, Review};
+    let candidates = [
+      (Exclude, Some(self.exclude_dir.as_path())),
+      (Final, Some(self.final_dir.as_path())),
+      (Review, Some(self.review_dir.as_path())),
+    ];
+    candidates.into_iter().find_map(|(folder, dir)| {
+      let path = dir?.join(name);
+      path.exists().then_some((folder, path))
+    })
+  }
 }
 
 fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+  std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Compare the manifest with the folders and say where they disagree. Reads
 /// only: `check` reports this, `run` applies it before deciding what to do.
 fn audit(dirs: &Dirs, manifest: &Manifest) -> Result<Audit> {
-    let mut audit = Audit::default();
-    let mut known: HashSet<String> = HashSet::new();
-    for r in manifest.outputs()? {
-        let Some(name) = r
-            .out_path
-            .as_deref()
-            .and_then(|p| Path::new(p).file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-        else {
-            continue;
-        };
-        // Every claimed name counts as known, whatever the row's status, so a
-        // row that points at `errors/` does not report its own file as stray.
-        known.insert(name.clone());
-        // Only placed and excluded rows have a folder-decided state. An error
-        // row's copy is wherever the failure left it, which is already right.
-        if r.status != STATUS_PLACED && r.status != STATUS_EXCLUDED {
-            continue;
-        }
-        let Some((folder, path)) = dirs.locate(&name) else {
-            if r.status == STATUS_PLACED {
-                audit.missing.push(r.src_path.clone());
-            }
-            continue;
-        };
-        let out_path = path.to_string_lossy().into_owned();
-        let (kind, status, decision) = match folder {
-            // The decision is left alone, so `decision` keeps saying who put
-            // the photo here: `exclude` for the model, anything else for you.
-            Folder::Exclude => (MoveKind::Exclude, STATUS_EXCLUDED, r.decision.clone()),
-            Folder::Final => (
-                MoveKind::Accept,
-                STATUS_PLACED,
-                Some(Decision::Keep.as_str().to_string()),
-            ),
-            Folder::Review => (
-                MoveKind::Reopen,
-                STATUS_PLACED,
-                // A keeper dragged back here means "look again"; the row keeps
-                // that opinion. Anything else is a call someone now doubts, so
-                // it goes back to undecided and the next run asks the model
-                // again — which is the whole point of dragging it out of
-                // `exclude/`.
-                if r.decision.as_deref() == Some(Decision::Keep.as_str()) {
-                    Some(Decision::Review.as_str().to_string())
-                } else {
-                    None
-                },
-            ),
-        };
-        let already = status == r.status
-            && decision == r.decision
-            && r.out_path.as_deref() == Some(out_path.as_str());
-        if !already {
-            audit.moves.push(Move {
-                src_path: r.src_path,
-                out_path,
-                kind,
-                status,
-                decision,
-            });
-        }
+  let mut audit = Audit::default();
+  let mut known: HashSet<String> = HashSet::new();
+  for r in manifest.outputs()? {
+    let Some(name) = r
+      .out_path
+      .as_deref()
+      .and_then(|p| Path::new(p).file_name())
+      .map(|n| n.to_string_lossy().into_owned())
+    else {
+      continue;
+    };
+    // Every claimed name counts as known, whatever the row's status, so a
+    // row that points at `errors/` does not report its own file as stray.
+    known.insert(name.clone());
+    // Only placed and excluded rows have a folder-decided state. An error
+    // row's copy is wherever the failure left it, which is already right.
+    if r.status != STATUS_PLACED && r.status != STATUS_EXCLUDED {
+      continue;
     }
+    let Some((folder, path)) = dirs.locate(&name) else {
+      if r.status == STATUS_PLACED {
+        audit.missing.push(r.src_path.clone());
+      }
+      continue;
+    };
+    let out_path = path.to_string_lossy().into_owned();
+    let (kind, status, decision) = match folder {
+      // The decision is left alone, so `decision` keeps saying who put
+      // the photo here: `exclude` for the model, anything else for you.
+      Folder::Exclude => {
+        (MoveKind::Exclude, STATUS_EXCLUDED, r.decision.clone())
+      }
+      Folder::Final => (
+        MoveKind::Accept,
+        STATUS_PLACED,
+        Some(Decision::Keep.as_str().to_string()),
+      ),
+      Folder::Review => (
+        MoveKind::Reopen,
+        STATUS_PLACED,
+        // A keeper dragged back here means "look again"; the row keeps
+        // that opinion. Anything else is a call someone now doubts, so
+        // it goes back to undecided and the next run asks the model
+        // again — which is the whole point of dragging it out of
+        // `exclude/`.
+        if r.decision.as_deref() == Some(Decision::Keep.as_str()) {
+          Some(Decision::Review.as_str().to_string())
+        } else {
+          None
+        },
+      ),
+    };
+    let already = status == r.status
+      && decision == r.decision
+      && r.out_path.as_deref() == Some(out_path.as_str());
+    if !already {
+      audit.moves.push(Move {
+        src_path: r.src_path,
+        out_path,
+        kind,
+        status,
+        decision,
+      });
+    }
+  }
 
-    for dir in dirs.present() {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for path in entries.flatten().map(|e| e.path()) {
-            if !path.extension().is_some_and(|e| e == "jpg") {
-                continue;
-            }
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if !known.contains(&name) {
-                audit.orphans.push(path);
-            }
-        }
+  for dir in dirs.present() {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+      continue;
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+      if !path.extension().is_some_and(|e| e == "jpg") {
+        continue;
+      }
+      let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+      if !known.contains(&name) {
+        audit.orphans.push(path);
+      }
     }
-    audit.orphans.sort();
-    Ok(audit)
+  }
+  audit.orphans.sort();
+  Ok(audit)
 }
 
 /// Report only: what `photo-collect check` prints.
 pub fn check(cfg: &Config, state_path: &Path) -> Result<Audit> {
-    let dirs = Dirs::resolve(cfg)?;
-    let manifest = Manifest::open(state_path)?;
-    audit(&dirs, &manifest)
+  let dirs = Dirs::resolve(cfg)?;
+  let manifest = Manifest::open(state_path)?;
+  audit(&dirs, &manifest)
 }
 
 /// The source roots, canonicalized, with any root nested inside another dropped:
@@ -358,238 +358,252 @@ pub fn check(cfg: &Config, state_path: &Path) -> Result<Audit> {
 /// An unmounted share must not look like a mass deletion, but it must not stop
 /// the drives that are mounted either — the caller skips their gone-marking.
 fn roots(cfg: &Config) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    if cfg.paths.sources.is_empty() {
-        bail!("no source directory: set [paths].sources or pass --source");
+  if cfg.paths.sources.is_empty() {
+    bail!(
+      "no source directory: set [paths].sources or pass --source"
+    );
+  }
+  let mut existing: Vec<PathBuf> = Vec::new();
+  let mut missing: Vec<PathBuf> = Vec::new();
+  for configured in &cfg.paths.sources {
+    if !configured.exists() {
+      missing.push(configured.clone());
+      continue;
     }
-    let mut existing: Vec<PathBuf> = Vec::new();
-    let mut missing: Vec<PathBuf> = Vec::new();
-    for configured in &cfg.paths.sources {
-        if !configured.exists() {
-            missing.push(configured.clone());
-            continue;
-        }
-        // The manifest keys rows by these paths and `mark_gone` matches on the
-        // source prefix, so `--source photos` and `--source ./photos` have to
-        // mean the same files.
-        let root = canonical(configured);
-        if !existing.contains(&root) {
-            existing.push(root);
-        }
+    // The manifest keys rows by these paths and `mark_gone` matches on the
+    // source prefix, so `--source photos` and `--source ./photos` have to
+    // mean the same files.
+    let root = canonical(configured);
+    if !existing.contains(&root) {
+      existing.push(root);
     }
-    let mut roots = existing.clone();
-    roots.retain(|r| !existing.iter().any(|o| o != r && r.starts_with(o)));
-    Ok((roots, missing))
+  }
+  let mut roots = existing.clone();
+  roots
+    .retain(|r| !existing.iter().any(|o| o != r && r.starts_with(o)));
+  Ok((roots, missing))
 }
 
-pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
-    cfg.validate()?;
-    let (roots, missing) = roots(cfg)?;
-    for path in &missing {
-        eprintln!(
+pub fn run(
+  cfg: &Config,
+  opts: Options,
+  state_path: &Path,
+) -> Result<Summary> {
+  cfg.validate()?;
+  let (roots, missing) = roots(cfg)?;
+  for path in &missing {
+    eprintln!(
             "warning: source does not exist, skipped: {} (an unmounted SMB share looks like \
              this; its photos are left alone, not recorded as gone)",
             path.display()
         );
-    }
-    if roots.is_empty() {
-        bail!(
+  }
+  if roots.is_empty() {
+    bail!(
             "no source directory exists: set [paths].sources or pass --source (an unmounted \
              SMB share looks like this; refusing to guess)"
         );
-    }
-    let dirs = Dirs::resolve(cfg)?;
+  }
+  let dirs = Dirs::resolve(cfg)?;
 
-    if !opts.no_decide && cfg.model.url.is_none() {
-        bail!("no model server: set [model].url or pass --server, or use --no-decide");
-    }
+  if !opts.no_decide && cfg.model.url.is_none() {
+    bail!("no model server: set [model].url or pass --server, or use --no-decide");
+  }
 
-    let manifest = Manifest::open(state_path)?;
-    // Settle what the folders say before working out what needs doing.
-    // Otherwise a photo moved into `final/` still looks like a placed row whose
-    // file is missing, and gets written a second time into the folder the row
-    // still names.
-    let report = audit(&dirs, &manifest)?;
-    let planned: HashMap<&str, &Move> = report
-        .moves
-        .iter()
-        .map(|m| (m.src_path.as_str(), m))
-        .collect();
-    if opts.dry_run {
-        if !report.moves.is_empty() {
-            println!(
+  let manifest = Manifest::open(state_path)?;
+  // Settle what the folders say before working out what needs doing.
+  // Otherwise a photo moved into `final/` still looks like a placed row whose
+  // file is missing, and gets written a second time into the folder the row
+  // still names.
+  let report = audit(&dirs, &manifest)?;
+  let planned: HashMap<&str, &Move> = report
+    .moves
+    .iter()
+    .map(|m| (m.src_path.as_str(), m))
+    .collect();
+  if opts.dry_run {
+    if !report.moves.is_empty() {
+      println!(
                 "would apply {} folder moves (accept {} · exclude {} · reopen {})",
                 report.moves.len(),
                 report.count(MoveKind::Accept),
                 report.count(MoveKind::Exclude),
                 report.count(MoveKind::Reopen),
             );
-        }
-    } else {
-        for mv in &report.moves {
-            manifest.set_state(
-                &mv.src_path,
-                mv.status,
-                mv.decision.as_deref(),
-                &mv.out_path,
-            )?;
-        }
-        if !report.moves.is_empty() {
-            println!(
-                "folders: accept {} · exclude {} · reopen {}",
-                report.count(MoveKind::Accept),
-                report.count(MoveKind::Exclude),
-                report.count(MoveKind::Reopen),
-            );
-        }
     }
+  } else {
+    for mv in &report.moves {
+      manifest.set_state(
+        &mv.src_path,
+        mv.status,
+        mv.decision.as_deref(),
+        &mv.out_path,
+      )?;
+    }
+    if !report.moves.is_empty() {
+      println!(
+        "folders: accept {} · exclude {} · reopen {}",
+        report.count(MoveKind::Accept),
+        report.count(MoveKind::Exclude),
+        report.count(MoveKind::Reopen),
+      );
+    }
+  }
 
-    let walked = walk::walk_roots(&roots);
-    if !walked.unreadable.is_empty() {
-        eprintln!(
+  let walked = walk::walk_roots(&roots);
+  if !walked.unreadable.is_empty() {
+    eprintln!(
             "warning: {} directories could not be read (incomplete scan; deletions will not be recorded)",
             walked.unreadable.len()
         );
-        // A root we could not read is the one that matters: that is a whole
-        // drive, not a corner of one, and it must not hide behind five
-        // unreadable subfolders.
-        for root in roots.iter().filter(|r| walked.unreadable.contains(r)) {
-            eprintln!("  unreadable source: {}", root.display());
-        }
-        for d in walked
-            .unreadable
-            .iter()
-            .filter(|d| !roots.contains(d))
-            .take(5)
-        {
-            eprintln!("  unreadable: {}", d.display());
-        }
+    // A root we could not read is the one that matters: that is a whole
+    // drive, not a corner of one, and it must not hide behind five
+    // unreadable subfolders.
+    for root in roots.iter().filter(|r| walked.unreadable.contains(r))
+    {
+      eprintln!("  unreadable source: {}", root.display());
     }
-    if !walked.non_utf8.is_empty() {
-        eprintln!(
+    for d in walked
+      .unreadable
+      .iter()
+      .filter(|d| !roots.contains(d))
+      .take(5)
+    {
+      eprintln!("  unreadable: {}", d.display());
+    }
+  }
+  if !walked.non_utf8.is_empty() {
+    eprintln!(
             "warning: {} files have names that are not valid UTF-8 and were skipped (rows are keyed by path text)",
             walked.non_utf8.len()
         );
-        for p in walked.non_utf8.iter().take(5) {
-            eprintln!("  skipped: {}", p.display());
-        }
+    for p in walked.non_utf8.iter().take(5) {
+      eprintln!("  skipped: {}", p.display());
     }
+  }
 
-    // A root that produced no photos is not evidence of a mass deletion: an
-    // unmounted mountpoint still exists and still reads as empty, and retiring
-    // every row under it would wipe a drive's manifest in one run. Only a root
-    // we actually saw photos under may retire rows.
-    let populated: Vec<&Path> = roots
-        .iter()
-        .map(PathBuf::as_path)
-        .filter(|root| walked.files.iter().any(|f| f.path.starts_with(root)))
-        .collect();
-    for root in roots.iter().map(PathBuf::as_path) {
-        if !populated.contains(&root) {
-            eprintln!(
+  // A root that produced no photos is not evidence of a mass deletion: an
+  // unmounted mountpoint still exists and still reads as empty, and retiring
+  // every row under it would wipe a drive's manifest in one run. Only a root
+  // we actually saw photos under may retire rows.
+  let populated: Vec<&Path> = roots
+    .iter()
+    .map(PathBuf::as_path)
+    .filter(|root| {
+      walked.files.iter().any(|f| f.path.starts_with(root))
+    })
+    .collect();
+  for root in roots.iter().map(PathBuf::as_path) {
+    if !populated.contains(&root) {
+      eprintln!(
                 "warning: no photos found under {} (an unmounted mountpoint looks like this); \
                  its rows are left alone, not recorded as gone",
                 root.display()
             );
-        }
     }
+  }
 
-    let mut todo = Vec::new();
-    let mut seen: Vec<String> = Vec::with_capacity(walked.files.len());
-    // Move files out of the walk: cloning a &Found clones the reference, which
-    // would borrow walked.files into the 'static worker closures.
-    for f in walked.files {
-        let key = f.path.to_string_lossy().into_owned();
-        let mut row = manifest.get(&key)?;
-        // Judge the photo by where its file actually is, not by what the row
-        // said before this run settled the folders. A dry run applies nothing,
-        // so the plan is folded in here instead.
-        if let (Some(r), Some(mv)) = (row.as_mut(), planned.get(key.as_str())) {
-            mv.apply_to(r);
-        }
-        let process = needs_processing(row.as_ref(), &f, opts);
-        seen.push(key);
-        if process {
-            todo.push(f);
-        }
+  let mut todo = Vec::new();
+  let mut seen: Vec<String> = Vec::with_capacity(walked.files.len());
+  // Move files out of the walk: cloning a &Found clones the reference, which
+  // would borrow walked.files into the 'static worker closures.
+  for f in walked.files {
+    let key = f.path.to_string_lossy().into_owned();
+    let mut row = manifest.get(&key)?;
+    // Judge the photo by where its file actually is, not by what the row
+    // said before this run settled the folders. A dry run applies nothing,
+    // so the plan is folded in here instead.
+    if let (Some(r), Some(mv)) =
+      (row.as_mut(), planned.get(key.as_str()))
+    {
+      mv.apply_to(r);
     }
-
-    let mut summary = Summary {
-        scanned: seen.len(),
-        todo: todo.len(),
-        skipped_roots: missing.len() + roots.len() - populated.len(),
-        ..Default::default()
-    };
-
-    if opts.dry_run {
-        println!(
-            "scanned {} photos, {} to process{}",
-            summary.scanned,
-            summary.todo,
-            skipped_note(summary.skipped_roots)
-        );
-        return Ok(summary);
+    let process = needs_processing(row.as_ref(), &f, opts);
+    seen.push(key);
+    if process {
+      todo.push(f);
     }
-    if todo.is_empty() {
-        println!("nothing to do{}", skipped_note(summary.skipped_roots));
-        return Ok(summary);
-    }
+  }
 
-    // Only trust deletions when the scan was complete, and only for the roots
-    // this run actually walked and found photos under: a share that is gone, or
-    // a mountpoint with nothing mounted on it, is not a folder you emptied.
-    if walked.unreadable.is_empty() {
-        for root in &populated {
-            summary.gone += manifest.mark_gone(&root.to_string_lossy(), &seen)?;
-        }
-    }
+  let mut summary = Summary {
+    scanned: seen.len(),
+    todo: todo.len(),
+    skipped_roots: missing.len() + roots.len() - populated.len(),
+    ..Default::default()
+  };
 
-    let dirs = dirs.prepare()?;
-
-    let index = Arc::new(Mutex::new(manifest.load_hashes()?));
-    let manifest = Arc::new(manifest);
-    let counters = Arc::new(Counters::default());
-    let done = Arc::new(AtomicUsize::new(0));
-    let claimed = Arc::new(Mutex::new(HashSet::new()));
-
-    // Connect and body timeouts, not just connect: without a body timeout one
-    // stalled inference server parks a worker forever. Statuses are handled by
-    // `decide` so the server's own error text reaches the operator.
-    let agent = Agent::new_with_config(
-        Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_send_body(Some(Duration::from_secs(60)))
-            .timeout_recv_response(Some(Duration::from_secs(300)))
-            .timeout_recv_body(Some(Duration::from_secs(300)))
-            .build(),
+  if opts.dry_run {
+    println!(
+      "scanned {} photos, {} to process{}",
+      summary.scanned,
+      summary.todo,
+      skipped_note(summary.skipped_roots)
     );
+    return Ok(summary);
+  }
+  if todo.is_empty() {
+    println!("nothing to do{}", skipped_note(summary.skipped_roots));
+    return Ok(summary);
+  }
 
-    let workers = cfg.workers.count.filter(|n| *n > 0).unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+  // Only trust deletions when the scan was complete, and only for the roots
+  // this run actually walked and found photos under: a share that is gone, or
+  // a mountpoint with nothing mounted on it, is not a folder you emptied.
+  if walked.unreadable.is_empty() {
+    for root in &populated {
+      summary.gone +=
+        manifest.mark_gone(&root.to_string_lossy(), &seen)?;
+    }
+  }
+
+  let dirs = dirs.prepare()?;
+
+  let index = Arc::new(Mutex::new(manifest.load_hashes()?));
+  let manifest = Arc::new(manifest);
+  let counters = Arc::new(Counters::default());
+  let done = Arc::new(AtomicUsize::new(0));
+  let claimed = Arc::new(Mutex::new(HashSet::new()));
+
+  // Connect and body timeouts, not just connect: without a body timeout one
+  // stalled inference server parks a worker forever. Statuses are handled by
+  // `decide` so the server's own error text reaches the operator.
+  let agent = Agent::new_with_config(
+    Agent::config_builder()
+      .http_status_as_error(false)
+      .timeout_connect(Some(Duration::from_secs(15)))
+      .timeout_send_body(Some(Duration::from_secs(60)))
+      .timeout_recv_response(Some(Duration::from_secs(300)))
+      .timeout_recv_body(Some(Duration::from_secs(300)))
+      .build(),
+  );
+
+  let workers =
+    cfg.workers.count.filter(|n| *n > 0).unwrap_or_else(|| {
+      std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
     });
-    let total = todo.len();
-    // Workers pull the next file from a shared queue. A std mpsc receiver
-    // cannot be shared, and dynamic pulling beats static chunking when one
-    // worker draws a handful of large RAWs.
-    let queue = Arc::new(Mutex::new(todo));
+  let total = todo.len();
+  // Workers pull the next file from a shared queue. A std mpsc receiver
+  // cannot be shared, and dynamic pulling beats static chunking when one
+  // worker draws a handful of large RAWs.
+  let queue = Arc::new(Mutex::new(todo));
 
-    let mut handles = Vec::new();
-    for _ in 0..workers {
-        let queue = Arc::clone(&queue);
-        let index = Arc::clone(&index);
-        let manifest = Arc::clone(&manifest);
-        let counters = Arc::clone(&counters);
-        let done = Arc::clone(&done);
-        let claimed = Arc::clone(&claimed);
-        let cfg = cfg.clone();
-        let agent = agent.clone();
-        let final_dir = dirs.final_dir.clone();
-        let review_dir = dirs.review_dir.clone();
-        let exclude_dir = dirs.exclude_dir.clone();
-        let errors_dir = dirs.errors_dir.clone();
-        handles.push(std::thread::spawn(move || {
+  let mut handles = Vec::new();
+  for _ in 0..workers {
+    let queue = Arc::clone(&queue);
+    let index = Arc::clone(&index);
+    let manifest = Arc::clone(&manifest);
+    let counters = Arc::clone(&counters);
+    let done = Arc::clone(&done);
+    let claimed = Arc::clone(&claimed);
+    let cfg = cfg.clone();
+    let agent = agent.clone();
+    let final_dir = dirs.final_dir.clone();
+    let review_dir = dirs.review_dir.clone();
+    let exclude_dir = dirs.exclude_dir.clone();
+    let errors_dir = dirs.errors_dir.clone();
+    handles.push(std::thread::spawn(move || {
             let ctx = Ctx {
                 cfg: &cfg,
                 manifest: &manifest,
@@ -623,364 +637,393 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
                 }
             }
         }));
-    }
-    for h in handles {
-        h.join()
-            .map_err(|_| anyhow::anyhow!("worker thread panicked"))?;
-    }
+  }
+  for h in handles {
+    h.join()
+      .map_err(|_| anyhow::anyhow!("worker thread panicked"))?;
+  }
 
-    summary.placed = counters.placed.load(Ordering::Relaxed);
-    summary.dup_exact = counters.dup_exact.load(Ordering::Relaxed);
-    summary.dup_near = counters.dup_near.load(Ordering::Relaxed);
-    summary.keep = counters.keep.load(Ordering::Relaxed);
-    summary.review = counters.review.load(Ordering::Relaxed);
-    summary.exclude = counters.exclude.load(Ordering::Relaxed);
-    summary.too_small = counters.too_small.load(Ordering::Relaxed);
-    summary.errors = counters.errors.load(Ordering::Relaxed);
-    summary.error_jpegs = counters.error_jpegs.load(Ordering::Relaxed);
-    Ok(summary)
+  summary.placed = counters.placed.load(Ordering::Relaxed);
+  summary.dup_exact = counters.dup_exact.load(Ordering::Relaxed);
+  summary.dup_near = counters.dup_near.load(Ordering::Relaxed);
+  summary.keep = counters.keep.load(Ordering::Relaxed);
+  summary.review = counters.review.load(Ordering::Relaxed);
+  summary.exclude = counters.exclude.load(Ordering::Relaxed);
+  summary.too_small = counters.too_small.load(Ordering::Relaxed);
+  summary.errors = counters.errors.load(Ordering::Relaxed);
+  summary.error_jpegs = counters.error_jpegs.load(Ordering::Relaxed);
+  Ok(summary)
 }
 
 /// Decide whether a found file needs (re)processing, given its manifest row.
-fn needs_processing(row: Option<&Record>, f: &Found, opts: Options) -> bool {
-    match row {
-        None => true,
-        // Size or mtime changed: reprocess.
-        Some(r) if r.size != f.size || r.mtime_ns != f.mtime_ns => true,
-        Some(r) => match r.status.as_str() {
-            STATUS_ERROR => opts.retry_errors,
-            // gone means it reappeared.
-            STATUS_GONE => true,
-            // A build without HEIC recorded those files as unsupported; once
-            // the feature is compiled in they are worth another attempt. With
-            // it still off, retrying would only repeat the same outcome.
-            STATUS_UNSUPPORTED => heic_supported(),
-            // Placed but never decided came from a --no-decide pass: a run that
-            // does have a model should finish the job instead of skipping it.
-            // Either way, a row whose JPEG is no longer on disk is worth doing
-            // again: outputs get moved or deleted by hand, and the manifest has
-            // no other way to notice, since "placed" is otherwise terminal.
-            STATUS_PLACED => (r.decision.is_none() && !opts.no_decide) || output_missing(r),
-            // Duplicates, unsupported files, and excluded photos stay as they
-            // are: nothing will place them any differently.
-            _ => false,
-        },
-    }
+fn needs_processing(
+  row: Option<&Record>,
+  f: &Found,
+  opts: Options,
+) -> bool {
+  match row {
+    None => true,
+    // Size or mtime changed: reprocess.
+    Some(r) if r.size != f.size || r.mtime_ns != f.mtime_ns => true,
+    Some(r) => match r.status.as_str() {
+      STATUS_ERROR => opts.retry_errors,
+      // gone means it reappeared.
+      STATUS_GONE => true,
+      // A build without HEIC recorded those files as unsupported; once
+      // the feature is compiled in they are worth another attempt. With
+      // it still off, retrying would only repeat the same outcome.
+      STATUS_UNSUPPORTED => heic_supported(),
+      // Placed but never decided came from a --no-decide pass: a run that
+      // does have a model should finish the job instead of skipping it.
+      // Either way, a row whose JPEG is no longer on disk is worth doing
+      // again: outputs get moved or deleted by hand, and the manifest has
+      // no other way to notice, since "placed" is otherwise terminal.
+      STATUS_PLACED => {
+        (r.decision.is_none() && !opts.no_decide) || output_missing(r)
+      }
+      // Duplicates, unsupported files, and excluded photos stay as they
+      // are: nothing will place them any differently.
+      _ => false,
+    },
+  }
 }
 
 /// The manifest says this photo was placed, but the file is not there. Statting
 /// each placed row on every run is the price of trusting the disk over the
 /// database, and it is a cheap price.
 fn output_missing(r: &Record) -> bool {
-    r.out_path
-        .as_deref()
-        .is_some_and(|p| !Path::new(p).exists())
+  r.out_path
+    .as_deref()
+    .is_some_and(|p| !Path::new(p).exists())
 }
 
 /// Remove `.part` files a killed run left in an output folder.
 fn sweep_parts(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "part") {
-            let _ = std::fs::remove_file(path);
-        }
+  let Ok(entries) = std::fs::read_dir(dir) else {
+    return;
+  };
+  for entry in entries.flatten() {
+    let path = entry.path();
+    if path.extension().is_some_and(|e| e == "part") {
+      let _ = std::fs::remove_file(path);
     }
+  }
 }
 
 fn process_file(f: &Found, ctx: &Ctx<'_>) {
-    let key = f.path.to_string_lossy().into_owned();
-    if let Err(fail) = try_process(f, ctx, &key) {
-        ctx.counters.errors.fetch_add(1, Ordering::Relaxed);
-        // Give back the place this photo reserved in the dedup index. Leaving
-        // it there means every later copy is recorded as a duplicate of a file
-        // that was never placed — and "duplicate" is terminal, so one inference
-        // error would lose a whole burst for good.
-        {
-            let mut idx = ctx.index.lock().unwrap_or_else(|e| e.into_inner());
-            idx.sha.retain(|_, path| *path != key);
-            idx.near.retain(|(_, path)| *path != key);
-        }
-        if fail.kept.is_some() {
-            ctx.counters.error_jpegs.fetch_add(1, Ordering::Relaxed);
-        }
-        let rec = Record {
-            src_path: key.clone(),
-            size: f.size,
-            mtime_ns: f.mtime_ns,
-            status: STATUS_ERROR.into(),
-            error: Some(format!("{:#}", fail.error)),
-            // Set only for the copy in the errors folder; `mark_error` leaves
-            // an existing output path alone otherwise, because that file is
-            // still on disk.
-            out_path: fail.kept.map(|p| p.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        // This updates status and error: the hashes and output path from an
-        // earlier success still describe a file that exists on disk.
-        if let Err(me) = ctx.manifest.mark_error(&rec) {
-            eprintln!("manifest write failed for {}: {me:#}", f.path.display());
-        }
-        eprintln!("error processing {}: {:#}", f.path.display(), fail.error);
+  let key = f.path.to_string_lossy().into_owned();
+  if let Err(fail) = try_process(f, ctx, &key) {
+    ctx.counters.errors.fetch_add(1, Ordering::Relaxed);
+    // Give back the place this photo reserved in the dedup index. Leaving
+    // it there means every later copy is recorded as a duplicate of a file
+    // that was never placed — and "duplicate" is terminal, so one inference
+    // error would lose a whole burst for good.
+    {
+      let mut idx =
+        ctx.index.lock().unwrap_or_else(|e| e.into_inner());
+      idx.sha.retain(|_, path| *path != key);
+      idx.near.retain(|(_, path)| *path != key);
     }
+    if fail.kept.is_some() {
+      ctx.counters.error_jpegs.fetch_add(1, Ordering::Relaxed);
+    }
+    let rec = Record {
+      src_path: key.clone(),
+      size: f.size,
+      mtime_ns: f.mtime_ns,
+      status: STATUS_ERROR.into(),
+      error: Some(format!("{:#}", fail.error)),
+      // Set only for the copy in the errors folder; `mark_error` leaves
+      // an existing output path alone otherwise, because that file is
+      // still on disk.
+      out_path: fail.kept.map(|p| p.to_string_lossy().into_owned()),
+      ..Default::default()
+    };
+    // This updates status and error: the hashes and output path from an
+    // earlier success still describe a file that exists on disk.
+    if let Err(me) = ctx.manifest.mark_error(&rec) {
+      eprintln!(
+        "manifest write failed for {}: {me:#}",
+        f.path.display()
+      );
+    }
+    eprintln!(
+      "error processing {}: {:#}",
+      f.path.display(),
+      fail.error
+    );
+  }
 }
 
 /// Lowercase hex. `sha2` 0.11's digest is a plain byte array with no `LowerHex`,
 /// and a two-push loop beats a `hex` dependency for one 32-byte digest.
 fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(DIGITS[(b >> 4) as usize] as char);
-        out.push(DIGITS[(b & 0x0f) as usize] as char);
-    }
-    out
+  const DIGITS: &[u8; 16] = b"0123456789abcdef";
+  let mut out = String::with_capacity(bytes.len() * 2);
+  for b in bytes {
+    out.push(DIGITS[(b >> 4) as usize] as char);
+    out.push(DIGITS[(b & 0x0f) as usize] as char);
+  }
+  out
 }
 
 /// One file, start to finish. The output from a previous ingest is removed only
 /// after this attempt succeeds; deleting it up front would mean a transient
 /// failure (a share that blinked, a server that is down) costs us a photo we
 /// already had.
-fn try_process(f: &Found, ctx: &Ctx<'_>, key: &str) -> Result<Option<PathBuf>, AttemptFailed> {
-    // Take the row's output path only if the file is still there. A path whose
-    // file is gone is why this photo is being processed again at all, and
-    // treating it as a live output would leave the new JPEG unreachable.
-    let previous = ctx
-        .manifest
-        .get(key)?
-        .and_then(|r| r.out_path)
-        .filter(|p| Path::new(p).exists());
-    let placed = process_one(f, ctx, key, previous.as_deref())?;
-    if let Some(old) = &previous {
-        if placed.as_deref() != Some(Path::new(old)) {
-            let _ = std::fs::remove_file(old);
-        }
+fn try_process(
+  f: &Found,
+  ctx: &Ctx<'_>,
+  key: &str,
+) -> Result<Option<PathBuf>, AttemptFailed> {
+  // Take the row's output path only if the file is still there. A path whose
+  // file is gone is why this photo is being processed again at all, and
+  // treating it as a live output would leave the new JPEG unreachable.
+  let previous = ctx
+    .manifest
+    .get(key)?
+    .and_then(|r| r.out_path)
+    .filter(|p| Path::new(p).exists());
+  let placed = process_one(f, ctx, key, previous.as_deref())?;
+  if let Some(old) = &previous {
+    if placed.as_deref() != Some(Path::new(old)) {
+      let _ = std::fs::remove_file(old);
     }
-    Ok(placed)
+  }
+  Ok(placed)
 }
 
 /// `previous` is a live output an earlier run placed for this photo, if any; it
 /// is ours to reuse as an output name. Returns the path written, or `None` when
 /// the file produced no output (duplicate or unsupported format).
 fn process_one(
-    f: &Found,
-    ctx: &Ctx<'_>,
-    key: &str,
-    previous: Option<&str>,
+  f: &Found,
+  ctx: &Ctx<'_>,
+  key: &str,
+  previous: Option<&str>,
 ) -> Result<Option<PathBuf>, AttemptFailed> {
-    let format = decode::format_for_ext(&f.path).context("unrecognized photo format")?;
+  let format = decode::format_for_ext(&f.path)
+    .context("unrecognized photo format")?;
 
-    // HEIC without the feature compiled in: record and move on, before reading
-    // and hashing a file we are about to skip.
-    if format == Format::Heic && !heic_supported() {
-        let rec = Record {
-            src_path: key.into(),
-            size: f.size,
-            mtime_ns: f.mtime_ns,
-            status: STATUS_UNSUPPORTED.into(),
-            ..Default::default()
-        };
-        ctx.manifest.upsert(&rec)?;
-        return Ok(None);
-    }
-
-    let bytes = std::fs::read(&f.path).with_context(|| format!("reading {}", f.path.display()))?;
-    let sha = hex(&Sha256::digest(&bytes));
-
-    // Exact-duplicate check. The hash is reserved under the lock so two
-    // workers can never both claim the same bytes. The index has an entry for
-    // this photo too — being seen before is why it is being reprocessed — so a
-    // photo must not be reported as a duplicate of itself.
-    let exact_of = {
-        let mut idx = ctx.index.lock().unwrap_or_else(|e| e.into_inner());
-        idx.sha
-            .insert(sha.clone(), key.to_string())
-            .filter(|other| other != key)
-    };
-    if let Some(other) = exact_of {
-        let rec = Record {
-            src_path: key.into(),
-            size: f.size,
-            mtime_ns: f.mtime_ns,
-            sha256: Some(sha),
-            status: STATUS_DUP_EXACT.into(),
-            near_of: Some(other),
-            ..Default::default()
-        };
-        ctx.manifest.upsert(&rec)?;
-        ctx.counters.dup_exact.fetch_add(1, Ordering::Relaxed);
-        return Ok(None);
-    }
-
-    let decoded = decode::decode(&f.path, &bytes, ctx.cfg.output.long_side)?;
-    // Judged on the original, before the resize, so shrinking a photo to fit
-    // `long_side` never makes it look small. Panos and tall scans pass: the
-    // long side is the measure of whether there is enough picture left.
-    let (w, h_px) = decoded.size;
-    let too_small = ctx.cfg.output.min_long_side > 0 && w.max(h_px) < ctx.cfg.output.min_long_side;
-
-    let img = decoded.image;
-    let h = phash::phash(&img);
-    let phash_hex = format!("{h:016x}");
-
-    // Near-duplicate check, atomic with inserting ourselves. An undersized
-    // photo stays out of the index: a full-size copy of the same shot must not
-    // be filed as a duplicate of something that was never kept.
-    let near = if too_small {
-        None
-    } else {
-        let mut idx = ctx.index.lock().unwrap_or_else(|e| e.into_inner());
-        let best = idx
-            .near
-            .iter()
-            .filter(|(_, other)| other != key)
-            .map(|(p, s)| (phash::hamming(h, *p), s.clone()))
-            .min_by_key(|(d, _)| *d);
-        // Replace this photo's own entry rather than adding another one: a
-        // reprocess would otherwise grow the index by one hash per run.
-        idx.near.retain(|(_, other)| other != key);
-        idx.near.push((h, key.to_string()));
-        let near = best.filter(|(d, _)| (*d as u64) <= ctx.cfg.dedup.near_threshold as u64);
-        drop(idx);
-        if let Some((dist, src)) = &near {
-            if ctx.cfg.dedup.near == NearPolicy::Skip {
-                let rec = Record {
-                    src_path: key.into(),
-                    size: f.size,
-                    mtime_ns: f.mtime_ns,
-                    sha256: Some(sha),
-                    phash: Some(phash_hex),
-                    format: Some(format.as_str().into()),
-                    taken_at: None,
-                    status: STATUS_DUP_NEAR.into(),
-                    decision: None,
-                    p_keep: None,
-                    p_sensitive: None,
-                    p_blur: None,
-                    near_of: Some(src.clone()),
-                    near_dist: Some(*dist as i64),
-                    out_path: None,
-                    out_bytes: 0,
-                    error: None,
-                };
-                ctx.manifest.upsert(&rec)?;
-                ctx.counters.dup_near.fetch_add(1, Ordering::Relaxed);
-                return Ok(None);
-            }
-            // NearPolicy::Keep falls through; the near-duplicate is placed like
-            // any other photo and flagged in its row.
-        }
-        near
-    };
-
-    let jpeg = encode_jpeg(img, ctx.cfg.output.quality)?;
-
-    let stamp = naming::stamp(
-        decoded
-            .exif_date
-            .as_deref()
-            .and_then(naming::normalize_exif),
-        f.mtime_ns,
-    );
-    let stem = naming::output_stem(&stamp, h);
-    let taken_at = format!("{}-{}", stamp.0, stamp.1);
-
-    // The decision, and the note when the tool spoke instead of the model.
-    let (decision, probs, note) = if too_small {
-        (None, None, Some(format!("too small: {w}x{h_px}")))
-    } else if ctx.no_decide {
-        (None, None, None)
-    } else {
-        let url = ctx
-            .cfg
-            .model
-            .url
-            .as_deref()
-            .context("no model server configured")?;
-        let p = match decide::ask(ctx.agent, url, &ctx.cfg.model.name, &jpeg) {
-            Ok(p) => p,
-            Err(error) => {
-                // The conversion worked and only the decision failed, so keep
-                // what we have: a human can open the JPEG the server choked on
-                // instead of looking at an error string. A photo that already
-                // has an output has something to look at, so no second copy.
-                let kept = match (ctx.errors_dir, previous) {
-                    (Some(dir), None) => write_output(dir, None, &stem, &jpeg, ctx.claimed).ok(),
-                    _ => None,
-                };
-                return Err(AttemptFailed { error, kept });
-            }
-        };
-        let d = decide::classify(
-            p,
-            ctx.cfg.model.review_lo,
-            ctx.cfg.model.review_hi,
-            ctx.cfg.model.keep_threshold,
-        );
-        (Some(d), Some(p), None)
-    };
-
-    // A photo below the size floor is excluded by rule rather than by a
-    // decision, which is why `note` exists and `decision` stays empty.
-    let place = if too_small {
-        Place::Exclude
-    } else {
-        place_for(decision)
-    };
-    let (dir, status) = match place {
-        Place::Final => (ctx.final_dir, STATUS_PLACED),
-        Place::Review => (ctx.review_dir, STATUS_PLACED),
-        // Out of the library, so the row is terminal the moment it is written:
-        // an exclusion that comes back when its file is deleted is only half a
-        // decision.
-        Place::Exclude => (ctx.exclude_dir, STATUS_EXCLUDED),
-    };
-    let out_path = write_output(dir, previous, &stem, &jpeg, ctx.claimed)?;
-    let out_bytes = jpeg.len() as i64;
-
+  // HEIC without the feature compiled in: record and move on, before reading
+  // and hashing a file we are about to skip.
+  if format == Format::Heic && !heic_supported() {
     let rec = Record {
-        src_path: key.into(),
-        size: f.size,
-        mtime_ns: f.mtime_ns,
-        sha256: Some(sha),
-        // An undersized photo stores no perceptual hash: the dedup index is
-        // built from every row that has one, and it would then turn away the
-        // full-size copy of the same shot as a duplicate of this.
-        phash: if too_small { None } else { Some(phash_hex) },
-        format: Some(format.as_str().into()),
-        taken_at: Some(taken_at),
-        status: status.into(),
-        decision: decision.map(|d| d.as_str().to_string()),
-        p_keep: probs.map(|p| p.keep),
-        p_sensitive: probs.map(|p| p.sensitive),
-        p_blur: probs.map(|p| p.blur),
-        near_of: near.as_ref().map(|(_, s)| s.clone()),
-        near_dist: near.as_ref().map(|(d, _)| *d as i64),
-        out_path: Some(out_path.to_string_lossy().into_owned()),
-        out_bytes,
-        error: note,
+      src_path: key.into(),
+      size: f.size,
+      mtime_ns: f.mtime_ns,
+      status: STATUS_UNSUPPORTED.into(),
+      ..Default::default()
     };
     ctx.manifest.upsert(&rec)?;
+    return Ok(None);
+  }
 
-    ctx.counters.placed.fetch_add(1, Ordering::Relaxed);
-    if too_small {
-        ctx.counters.too_small.fetch_add(1, Ordering::Relaxed);
+  let bytes = std::fs::read(&f.path)
+    .with_context(|| format!("reading {}", f.path.display()))?;
+  let sha = hex(&Sha256::digest(&bytes));
+
+  // Exact-duplicate check. The hash is reserved under the lock so two
+  // workers can never both claim the same bytes. The index has an entry for
+  // this photo too — being seen before is why it is being reprocessed — so a
+  // photo must not be reported as a duplicate of itself.
+  let exact_of = {
+    let mut idx = ctx.index.lock().unwrap_or_else(|e| e.into_inner());
+    idx
+      .sha
+      .insert(sha.clone(), key.to_string())
+      .filter(|other| other != key)
+  };
+  if let Some(other) = exact_of {
+    let rec = Record {
+      src_path: key.into(),
+      size: f.size,
+      mtime_ns: f.mtime_ns,
+      sha256: Some(sha),
+      status: STATUS_DUP_EXACT.into(),
+      near_of: Some(other),
+      ..Default::default()
+    };
+    ctx.manifest.upsert(&rec)?;
+    ctx.counters.dup_exact.fetch_add(1, Ordering::Relaxed);
+    return Ok(None);
+  }
+
+  let decoded =
+    decode::decode(&f.path, &bytes, ctx.cfg.output.long_side)?;
+  // Judged on the original, before the resize, so shrinking a photo to fit
+  // `long_side` never makes it look small. Panos and tall scans pass: the
+  // long side is the measure of whether there is enough picture left.
+  let (w, h_px) = decoded.size;
+  let too_small = ctx.cfg.output.min_long_side > 0
+    && w.max(h_px) < ctx.cfg.output.min_long_side;
+
+  let img = decoded.image;
+  let h = phash::phash(&img);
+  let phash_hex = format!("{h:016x}");
+
+  // Near-duplicate check, atomic with inserting ourselves. An undersized
+  // photo stays out of the index: a full-size copy of the same shot must not
+  // be filed as a duplicate of something that was never kept.
+  let near = if too_small {
+    None
+  } else {
+    let mut idx = ctx.index.lock().unwrap_or_else(|e| e.into_inner());
+    let best = idx
+      .near
+      .iter()
+      .filter(|(_, other)| other != key)
+      .map(|(p, s)| (phash::hamming(h, *p), s.clone()))
+      .min_by_key(|(d, _)| *d);
+    // Replace this photo's own entry rather than adding another one: a
+    // reprocess would otherwise grow the index by one hash per run.
+    idx.near.retain(|(_, other)| other != key);
+    idx.near.push((h, key.to_string()));
+    let near = best.filter(|(d, _)| {
+      (*d as u64) <= ctx.cfg.dedup.near_threshold as u64
+    });
+    drop(idx);
+    if let Some((dist, src)) = &near {
+      if ctx.cfg.dedup.near == NearPolicy::Skip {
+        let rec = Record {
+          src_path: key.into(),
+          size: f.size,
+          mtime_ns: f.mtime_ns,
+          sha256: Some(sha),
+          phash: Some(phash_hex),
+          format: Some(format.as_str().into()),
+          taken_at: None,
+          status: STATUS_DUP_NEAR.into(),
+          decision: None,
+          p_keep: None,
+          p_sensitive: None,
+          p_blur: None,
+          near_of: Some(src.clone()),
+          near_dist: Some(*dist as i64),
+          out_path: None,
+          out_bytes: 0,
+          error: None,
+        };
+        ctx.manifest.upsert(&rec)?;
+        ctx.counters.dup_near.fetch_add(1, Ordering::Relaxed);
+        return Ok(None);
+      }
+      // NearPolicy::Keep falls through; the near-duplicate is placed like
+      // any other photo and flagged in its row.
     }
-    match decision {
-        Some(Decision::Keep) => {
-            ctx.counters.keep.fetch_add(1, Ordering::Relaxed);
+    near
+  };
+
+  let jpeg = encode_jpeg(img, ctx.cfg.output.quality)?;
+
+  let stamp = naming::stamp(
+    decoded
+      .exif_date
+      .as_deref()
+      .and_then(naming::normalize_exif),
+    f.mtime_ns,
+  );
+  let stem = naming::output_stem(&stamp, h);
+  let taken_at = format!("{}-{}", stamp.0, stamp.1);
+
+  // The decision, and the note when the tool spoke instead of the model.
+  let (decision, probs, note) = if too_small {
+    (None, None, Some(format!("too small: {w}x{h_px}")))
+  } else if ctx.no_decide {
+    (None, None, None)
+  } else {
+    let url = ctx
+      .cfg
+      .model
+      .url
+      .as_deref()
+      .context("no model server configured")?;
+    let p =
+      match decide::ask(ctx.agent, url, &ctx.cfg.model.name, &jpeg) {
+        Ok(p) => p,
+        Err(error) => {
+          // The conversion worked and only the decision failed, so keep
+          // what we have: a human can open the JPEG the server choked on
+          // instead of looking at an error string. A photo that already
+          // has an output has something to look at, so no second copy.
+          let kept = match (ctx.errors_dir, previous) {
+            (Some(dir), None) => {
+              write_output(dir, None, &stem, &jpeg, ctx.claimed).ok()
+            }
+            _ => None,
+          };
+          return Err(AttemptFailed { error, kept });
         }
-        Some(Decision::Review) => {
-            ctx.counters.review.fetch_add(1, Ordering::Relaxed);
-        }
-        Some(Decision::Exclude) => {
-            ctx.counters.exclude.fetch_add(1, Ordering::Relaxed);
-        }
-        None => {}
+      };
+    let d = decide::classify(
+      p,
+      ctx.cfg.model.review_lo,
+      ctx.cfg.model.review_hi,
+      ctx.cfg.model.keep_threshold,
+    );
+    (Some(d), Some(p), None)
+  };
+
+  // A photo below the size floor is excluded by rule rather than by a
+  // decision, which is why `note` exists and `decision` stays empty.
+  let place = if too_small {
+    Place::Exclude
+  } else {
+    place_for(decision)
+  };
+  let (dir, status) = match place {
+    Place::Final => (ctx.final_dir, STATUS_PLACED),
+    Place::Review => (ctx.review_dir, STATUS_PLACED),
+    // Out of the library, so the row is terminal the moment it is written:
+    // an exclusion that comes back when its file is deleted is only half a
+    // decision.
+    Place::Exclude => (ctx.exclude_dir, STATUS_EXCLUDED),
+  };
+  let out_path =
+    write_output(dir, previous, &stem, &jpeg, ctx.claimed)?;
+  let out_bytes = jpeg.len() as i64;
+
+  let rec = Record {
+    src_path: key.into(),
+    size: f.size,
+    mtime_ns: f.mtime_ns,
+    sha256: Some(sha),
+    // An undersized photo stores no perceptual hash: the dedup index is
+    // built from every row that has one, and it would then turn away the
+    // full-size copy of the same shot as a duplicate of this.
+    phash: if too_small { None } else { Some(phash_hex) },
+    format: Some(format.as_str().into()),
+    taken_at: Some(taken_at),
+    status: status.into(),
+    decision: decision.map(|d| d.as_str().to_string()),
+    p_keep: probs.map(|p| p.keep),
+    p_sensitive: probs.map(|p| p.sensitive),
+    p_blur: probs.map(|p| p.blur),
+    near_of: near.as_ref().map(|(_, s)| s.clone()),
+    near_dist: near.as_ref().map(|(d, _)| *d as i64),
+    out_path: Some(out_path.to_string_lossy().into_owned()),
+    out_bytes,
+    error: note,
+  };
+  ctx.manifest.upsert(&rec)?;
+
+  ctx.counters.placed.fetch_add(1, Ordering::Relaxed);
+  if too_small {
+    ctx.counters.too_small.fetch_add(1, Ordering::Relaxed);
+  }
+  match decision {
+    Some(Decision::Keep) => {
+      ctx.counters.keep.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(Some(out_path))
+    Some(Decision::Review) => {
+      ctx.counters.review.fetch_add(1, Ordering::Relaxed);
+    }
+    Some(Decision::Exclude) => {
+      ctx.counters.exclude.fetch_add(1, Ordering::Relaxed);
+    }
+    None => {}
+  }
+  Ok(Some(out_path))
 }
 
 /// Which folder a decided photo's JPEG goes in. Excluded and unsure both wait
@@ -988,43 +1031,45 @@ fn process_one(
 /// someone disagrees, `review/` is the queue of decisions still owed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
-    Final,
-    Review,
-    Exclude,
+  Final,
+  Review,
+  Exclude,
 }
 
 fn place_for(decision: Option<Decision>) -> Place {
-    match decision {
-        Some(Decision::Keep) => Place::Final,
-        Some(Decision::Exclude) => Place::Exclude,
-        // Unsure, or a --no-decide pass that got this far: the next run with a
-        // model configured reprocesses it (see `needs_processing`).
-        Some(Decision::Review) | None => Place::Review,
-    }
+  match decision {
+    Some(Decision::Keep) => Place::Final,
+    Some(Decision::Exclude) => Place::Exclude,
+    // Unsure, or a --no-decide pass that got this far: the next run with a
+    // model configured reprocesses it (see `needs_processing`).
+    Some(Decision::Review) | None => Place::Review,
+  }
 }
 
 fn encode_jpeg(img: RgbImage, quality: u8) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
-    enc.encode_image(&img).context("JPEG encoding")?;
-    Ok(buf)
+  let mut buf = Vec::new();
+  let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
+  enc.encode_image(&img).context("JPEG encoding")?;
+  Ok(buf)
 }
 
 /// Write `jpeg` into `dir` under a name nothing else owns and return its path.
 /// The bytes land in a `.part` file first, so a killed run cannot leave a
 /// half-written JPEG that looks like finished output.
 fn write_output(
-    dir: &Path,
-    previous: Option<&str>,
-    stem: &str,
-    jpeg: &[u8],
-    claimed: &Mutex<HashSet<String>>,
+  dir: &Path,
+  previous: Option<&str>,
+  stem: &str,
+  jpeg: &[u8],
+  claimed: &Mutex<HashSet<String>>,
 ) -> Result<PathBuf> {
-    let out_path = claim_output_name(dir, stem, previous, claimed);
-    let tmp = out_path.with_extension("jpg.part");
-    std::fs::write(&tmp, jpeg).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &out_path).with_context(|| format!("placing {}", out_path.display()))?;
-    Ok(out_path)
+  let out_path = claim_output_name(dir, stem, previous, claimed);
+  let tmp = out_path.with_extension("jpg.part");
+  std::fs::write(&tmp, jpeg)
+    .with_context(|| format!("writing {}", tmp.display()))?;
+  std::fs::rename(&tmp, &out_path)
+    .with_context(|| format!("placing {}", out_path.display()))?;
+  Ok(out_path)
 }
 
 /// Pick an output path that nothing else is using.
@@ -1036,928 +1081,981 @@ fn write_output(
 /// already owns (it gets reused rather than pushed to `-2`), and `claimed`
 /// covers names handed out to other workers in this run.
 fn claim_output_name(
-    dir: &Path,
-    stem: &str,
-    previous: Option<&str>,
-    claimed: &Mutex<HashSet<String>>,
+  dir: &Path,
+  stem: &str,
+  previous: Option<&str>,
+  claimed: &Mutex<HashSet<String>>,
 ) -> PathBuf {
-    let mut claimed = claimed.lock().unwrap_or_else(|e| e.into_inner());
-    let mut n = 1u32;
-    loop {
-        let name = naming::variant(stem, n);
-        let path = dir.join(&name);
-        let already_ours = previous.is_some_and(|old| old == path.as_os_str());
-        if already_ours || (!claimed.contains(&name) && !path.exists()) {
-            claimed.insert(name);
-            return path;
-        }
-        n += 1;
+  let mut claimed = claimed.lock().unwrap_or_else(|e| e.into_inner());
+  let mut n = 1u32;
+  loop {
+    let name = naming::variant(stem, n);
+    let path = dir.join(&name);
+    let already_ours =
+      previous.is_some_and(|old| old == path.as_os_str());
+    if already_ours || (!claimed.contains(&name) && !path.exists()) {
+      claimed.insert(name);
+      return path;
     }
+    n += 1;
+  }
 }
 
 /// True when this build can decode HEIC files.
 #[cfg(feature = "heic")]
 fn heic_supported() -> bool {
-    true
+  true
 }
 
 #[cfg(not(feature = "heic"))]
 fn heic_supported() -> bool {
-    false
+  false
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::config::{Paths, Workers};
+  use super::*;
+  use crate::config::{Paths, Workers};
 
-    /// A run with a model configured.
-    const DECIDING: Options = Options {
+  /// A run with a model configured.
+  const DECIDING: Options = Options {
+    retry_errors: false,
+    dry_run: false,
+    no_decide: false,
+  };
+  const RETRYING: Options = Options {
+    retry_errors: true,
+    dry_run: false,
+    no_decide: false,
+  };
+  const SKIPPING_DECISIONS: Options = Options {
+    retry_errors: false,
+    dry_run: false,
+    no_decide: true,
+  };
+
+  fn found(size: i64, mtime: i64) -> Found {
+    Found {
+      path: "/x/a.jpg".into(),
+      size,
+      mtime_ns: mtime,
+    }
+  }
+
+  fn row(status: &str, size: i64, mtime: i64) -> Record {
+    Record {
+      src_path: "/x/a.jpg".into(),
+      size,
+      mtime_ns: mtime,
+      status: status.into(),
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn new_files_are_processed() {
+    assert!(needs_processing(None, &found(1, 1), DECIDING));
+  }
+
+  #[test]
+  fn unchanged_terminal_files_are_skipped() {
+    for s in [STATUS_DUP_EXACT, STATUS_DUP_NEAR] {
+      assert!(!needs_processing(
+        Some(&row(s, 1, 1)),
+        &found(1, 1),
+        DECIDING
+      ));
+    }
+  }
+
+  #[test]
+  fn errors_respect_the_flag() {
+    assert!(!needs_processing(
+      Some(&row(STATUS_ERROR, 1, 1)),
+      &found(1, 1),
+      DECIDING
+    ));
+    assert!(needs_processing(
+      Some(&row(STATUS_ERROR, 1, 1)),
+      &found(1, 1),
+      RETRYING
+    ));
+  }
+
+  #[test]
+  fn changed_or_reappeared_files_are_reprocessed() {
+    assert!(needs_processing(
+      Some(&row(STATUS_PLACED, 2, 1)),
+      &found(1, 1),
+      DECIDING
+    )); // size changed
+    assert!(needs_processing(
+      Some(&row(STATUS_PLACED, 1, 2)),
+      &found(1, 1),
+      DECIDING
+    )); // mtime changed
+    assert!(needs_processing(
+      Some(&row(STATUS_GONE, 1, 1)),
+      &found(1, 1),
+      DECIDING
+    )); // reappeared
+  }
+
+  /// A --no-decide pass leaves photos in the review folder with no decision.
+  /// A later run that has a model has to finish them; otherwise they sit there
+  /// forever, because the row otherwise looks terminal.
+  #[test]
+  fn undecided_photos_are_decided_by_a_later_run() {
+    let mut placed = row(STATUS_PLACED, 1, 1);
+    placed.decision = None;
+    assert!(needs_processing(Some(&placed), &found(1, 1), DECIDING));
+    // Without a model there is nothing to add, so do not churn the library.
+    assert!(!needs_processing(
+      Some(&placed),
+      &found(1, 1),
+      SKIPPING_DECISIONS
+    ));
+    // A decided photo stays decided.
+    placed.decision = Some("keep".into());
+    assert!(!needs_processing(Some(&placed), &found(1, 1), DECIDING));
+  }
+
+  /// A placed row whose output is still on disk is done; one whose output has
+  /// gone missing is not, whatever the manifest remembers.
+  #[test]
+  fn a_placed_row_whose_output_is_gone_is_live_again() {
+    let mut placed = row(STATUS_PLACED, 1, 1);
+    placed.decision = Some("keep".into());
+    placed.out_path = Some(
+      "/definitely/not/there/20101031-090053_230e1387.jpg".into(),
+    );
+    assert!(needs_processing(Some(&placed), &found(1, 1), DECIDING));
+    // Even a --no-decide run restores a file that went missing.
+    assert!(needs_processing(
+      Some(&placed),
+      &found(1, 1),
+      SKIPPING_DECISIONS
+    ));
+    // With the file present the same row is left alone.
+    placed.out_path = None;
+    assert!(!needs_processing(Some(&placed), &found(1, 1), DECIDING));
+  }
+
+  /// An exclusion is terminal: no pass places the photo again, not a retry and
+  /// not a --no-decide run. That is what makes "no" mean no, and what makes
+  /// deleting from `exclude/` stick.
+  #[test]
+  fn an_excluded_photo_is_never_processed_again() {
+    let excluded = row(STATUS_EXCLUDED, 1, 1);
+    for opts in [DECIDING, RETRYING, SKIPPING_DECISIONS] {
+      assert!(!needs_processing(Some(&excluded), &found(1, 1), opts));
+    }
+  }
+
+  /// The one routing rule the folders rest on. `exclude/` and `review/` both
+  /// wait on a human, so the difference is not "decided or not" but "someone
+  /// already said no" against "the question is still open".
+  #[test]
+  fn decisions_route_to_three_folders() {
+    assert_eq!(place_for(Some(Decision::Keep)), Place::Final);
+    assert_eq!(place_for(Some(Decision::Exclude)), Place::Exclude);
+    assert_eq!(place_for(Some(Decision::Review)), Place::Review);
+    assert_eq!(place_for(None), Place::Review);
+  }
+
+  /// Files recorded as unsupported by a build without HEIC should be retried
+  /// once the feature is compiled in, and left alone while it is not.
+  #[test]
+  fn unsupported_files_are_retried_only_when_this_build_can_read_them(
+  ) {
+    assert_eq!(
+      needs_processing(
+        Some(&row(STATUS_UNSUPPORTED, 1, 1)),
+        &found(1, 1),
+        DECIDING
+      ),
+      heic_supported()
+    );
+  }
+
+  /// A photo under the size floor is out without anyone being asked: no
+  /// probabilities, the size recorded in `error`, and the JPEG in `exclude/`.
+  /// The JPEG matters — it is what a human looks at before emptying the
+  /// folder, and emptying it is what confirms the call.
+  #[test]
+  fn a_photo_under_the_size_floor_is_excluded_without_the_model() {
+    let fx = Fixture::new("small");
+    make_jpeg_sized(&fx.s.join("tiny.jpg"), 0, 40);
+    let mut cfg = fx.config();
+    cfg.output.min_long_side = 64;
+    // A dead server: reaching the model for this photo would be an error, so
+    // a clean exclusion proves the floor ran first.
+    cfg.model.url = Some("http://127.0.0.1:1".into());
+
+    let summary = run(&cfg, DECIDING, &fx.db).unwrap();
+    assert_eq!(summary.too_small, 1);
+    assert_eq!(summary.errors, 0, "the floor ran before the model");
+
+    let r = Manifest::open(&fx.db)
+      .unwrap()
+      .get(&key(&fx, "tiny.jpg"))
+      .unwrap()
+      .unwrap();
+    assert_eq!(r.status, STATUS_EXCLUDED);
+    assert_eq!(r.decision, None, "a rule is not a decision");
+    assert_eq!(r.error.as_deref(), Some("too small: 40x40"));
+    // No perceptual hash, or the next run's index would turn away the
+    // full-size copy of the same shot as a duplicate.
+    assert_eq!(r.phash, None);
+    let out = PathBuf::from(r.out_path.expect("an output path"));
+    assert_eq!(out.parent(), Some(fx.x.as_path()));
+    assert!(out.exists());
+
+    // Terminal: a second run does not reconsider it.
+    let again = run(&cfg, DECIDING, &fx.db).unwrap();
+    assert_eq!(again.todo, 0);
+    assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 1);
+  }
+
+  /// The same shot at full size must not be written off as a duplicate of the
+  /// thumbnail that was excluded first.
+  #[test]
+  fn an_excluded_thumbnail_does_not_claim_the_copy_at_full_size() {
+    let fx = Fixture::new("tiny-then-big");
+    let mut cfg = fx.config();
+    cfg.output.min_long_side = 64;
+    make_jpeg_sized(&fx.s.join("tiny.jpg"), 0, 40);
+    assert_eq!(
+      run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap().too_small,
+      1
+    );
+
+    make_jpeg_sized(&fx.s.join("big.jpg"), 0, 96);
+    let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    assert_eq!(summary.dup_near, 0, "the thumbnail is not a keeper");
+    assert_eq!(summary.placed, 1);
+    assert_eq!(std::fs::read_dir(&fx.r).unwrap().count(), 1);
+  }
+
+  /// Write a 96x96 JPEG whose content depends on `mode`, so distinct modes
+  /// produce perceptually distinct images.
+  fn make_jpeg(path: &Path, mode: u8) {
+    make_jpeg_sized(path, mode, 96);
+  }
+
+  fn make_jpeg_sized(path: &Path, mode: u8, side: u32) {
+    let (w, h) = (side, side);
+    let img = RgbImage::from_fn(w, h, |x, y| {
+      match mode {
+        0 => image::Rgb([((x * 255) / w) as u8, 40, 200]), // horizontal gradient
+        _ => image::Rgb([((y * 255) / h) as u8, 40, 200]), // vertical gradient
+      }
+    });
+    let mut buf = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut buf, 92);
+    enc.encode_image(&img).unwrap();
+    std::fs::write(path, buf).unwrap();
+  }
+
+  struct TempDir(PathBuf);
+  impl TempDir {
+    fn new(name: &str) -> Self {
+      let p = std::env::temp_dir().join(format!(
+        "pc-e2e-{}-{}",
+        std::process::id(),
+        name
+      ));
+      let _ = std::fs::remove_dir_all(&p);
+      std::fs::create_dir_all(&p).unwrap();
+      Self(p)
+    }
+  }
+  impl Drop for TempDir {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  #[test]
+  fn end_to_end_places_resizes_and_dedupes() {
+    let src = TempDir::new("src");
+    let fin = TempDir::new("fin");
+    let rev = TempDir::new("rev");
+    let exc = TempDir::new("exc");
+    let state = TempDir::new("state");
+
+    let s = src.0.join("s");
+    let f = fin.0.join("f");
+    let r = rev.0.join("r");
+    let x = exc.0.join("x");
+    std::fs::create_dir_all(&s).unwrap();
+
+    make_jpeg(&s.join("a.jpg"), 0);
+    make_jpeg(&s.join("b.jpg"), 0); // byte-identical to a.jpg -> dup_exact
+    make_jpeg(&s.join("c.jpg"), 1); // distinct -> placed
+
+    let mut cfg = Config {
+      paths: Paths {
+        sources: vec![s.clone()],
+        final_dir: Some(f.clone()),
+        review: Some(r.clone()),
+        exclude: Some(x.clone()),
+        errors: None,
+      },
+      ..Default::default()
+    };
+    cfg.output.long_side = 32; // force a resize from 96px
+    cfg.output.min_long_side = 0; // test images are smaller than any sane floor
+    let db = state.0.join("db.sqlite3");
+
+    // The dry run must not populate the output dirs.
+    std::fs::create_dir_all(&f).unwrap();
+    std::fs::create_dir_all(&r).unwrap();
+
+    // Dry run touches nothing.
+    let dry = run(
+      &cfg,
+      Options {
         retry_errors: false,
-        dry_run: false,
-        no_decide: false,
-    };
-    const RETRYING: Options = Options {
-        retry_errors: true,
-        dry_run: false,
-        no_decide: false,
-    };
-    const SKIPPING_DECISIONS: Options = Options {
+        dry_run: true,
+        no_decide: true,
+      },
+      &db,
+    )
+    .unwrap();
+    assert_eq!(dry.scanned, 3);
+    assert_eq!(dry.todo, 3);
+    assert_eq!(dry.placed, 0);
+    assert!(std::fs::read_dir(&f).unwrap().next().is_none());
+
+    let summary = run(
+      &cfg,
+      Options {
         retry_errors: false,
         dry_run: false,
         no_decide: true,
-    };
+      },
+      &db,
+    )
+    .unwrap();
+    assert_eq!(summary.scanned, 3);
+    assert_eq!(summary.placed, 2, "a (or b) and c should be placed");
+    assert_eq!(
+      summary.dup_exact, 1,
+      "the byte-identical copy is skipped"
+    );
 
-    fn found(size: i64, mtime: i64) -> Found {
-        Found {
-            path: "/x/a.jpg".into(),
-            size,
-            mtime_ns: mtime,
-        }
+    // Nothing was decided, so nothing belongs in the keeper folder: the two
+    // converted photos wait in review/ until a run with a model decides.
+    let placed: Vec<_> = std::fs::read_dir(&r)
+      .unwrap()
+      .map(|e| e.unwrap().path())
+      .collect();
+    assert_eq!(placed.len(), 2);
+    assert!(
+      std::fs::read_dir(&f).unwrap().next().is_none(),
+      "final/ holds keepers only"
+    );
+
+    // Each output is resized so its long side is 32.
+    for p in &placed {
+      let bytes = std::fs::read(p).unwrap();
+      let img = image::load_from_memory(&bytes).unwrap();
+      assert_eq!(
+        img.width().max(img.height()),
+        32,
+        "long side should be 32 for {}",
+        p.display()
+      );
     }
 
-    fn row(status: &str, size: i64, mtime: i64) -> Record {
-        Record {
-            src_path: "/x/a.jpg".into(),
-            size,
-            mtime_ns: mtime,
-            status: status.into(),
-            ..Default::default()
-        }
+    // Re-running is a no-op: nothing new to process.
+    let again = run(
+      &cfg,
+      Options {
+        retry_errors: false,
+        dry_run: false,
+        no_decide: true,
+      },
+      &db,
+    )
+    .unwrap();
+    assert_eq!(again.todo, 0, "second run should find nothing new");
+
+    // Manifest reflects the outcome.
+    let m = Manifest::open(&db).unwrap();
+    assert_eq!(
+      m.stats()
+        .unwrap()
+        .by_status
+        .iter()
+        .filter(|(k, _)| k == &STATUS_PLACED)
+        .map(|(_, v)| *v)
+        .sum::<i64>(),
+      2
+    );
+    // Written bytes are counted, not the originals behind them.
+    assert!(m.stats().unwrap().placed_out_bytes > 0);
+  }
+
+  struct Fixture {
+    s: PathBuf,
+    f: PathBuf,
+    r: PathBuf,
+    x: PathBuf,
+    e: PathBuf,
+    db: PathBuf,
+    // Held so the folders survive the test body.
+    _dirs: (TempDir, TempDir, TempDir, TempDir, TempDir, TempDir),
+  }
+
+  impl Fixture {
+    fn new(tag: &str) -> Self {
+      let src = TempDir::new(&format!("{tag}-src"));
+      let fin = TempDir::new(&format!("{tag}-fin"));
+      let rev = TempDir::new(&format!("{tag}-rev"));
+      let exc = TempDir::new(&format!("{tag}-exc"));
+      let err = TempDir::new(&format!("{tag}-err"));
+      let state = TempDir::new(&format!("{tag}-state"));
+      let s = src.0.join("s");
+      let f = fin.0.join("f");
+      let r = rev.0.join("r");
+      let x = exc.0.join("x");
+      let e = err.0.join("e");
+      for d in [&s, &f, &r, &x, &e] {
+        std::fs::create_dir_all(d).unwrap();
+      }
+      Self {
+        // `run` canonicalizes the source, and so must we to look rows up.
+        s: std::fs::canonicalize(&s).unwrap(),
+        f,
+        r,
+        x: std::fs::canonicalize(&x).unwrap(),
+        e: std::fs::canonicalize(&e).unwrap(),
+        db: state.0.join("db.sqlite3"),
+        _dirs: (src, fin, rev, exc, err, state),
+      }
     }
 
-    #[test]
-    fn new_files_are_processed() {
-        assert!(needs_processing(None, &found(1, 1), DECIDING));
+    fn config(&self) -> Config {
+      let mut cfg = Config {
+        paths: Paths {
+          sources: vec![self.s.clone()],
+          final_dir: Some(self.f.clone()),
+          review: Some(self.r.clone()),
+          exclude: Some(self.x.clone()),
+          errors: Some(self.e.clone()),
+        },
+        // One worker: the order files are handled in stops depending on
+        // thread timing.
+        workers: Workers { count: Some(1) },
+        ..Default::default()
+      };
+      cfg.output.long_side = 32;
+      // Fixtures are 96px square, which is under any real size floor.
+      cfg.output.min_long_side = 0;
+      cfg
     }
+  }
 
-    #[test]
-    fn unchanged_terminal_files_are_skipped() {
-        for s in [STATUS_DUP_EXACT, STATUS_DUP_NEAR] {
-            assert!(!needs_processing(
-                Some(&row(s, 1, 1)),
-                &found(1, 1),
-                DECIDING
-            ));
-        }
-    }
+  /// A second source root, canonicalized the way `run` does it so rows can be
+  /// looked up by the path they were keyed with.
+  fn extra_root(tag: &str) -> (PathBuf, TempDir) {
+    let dir = TempDir::new(tag);
+    let s = dir.0.join("s");
+    std::fs::create_dir_all(&s).unwrap();
+    (std::fs::canonicalize(&s).unwrap(), dir)
+  }
 
-    #[test]
-    fn errors_respect_the_flag() {
-        assert!(!needs_processing(
-            Some(&row(STATUS_ERROR, 1, 1)),
-            &found(1, 1),
-            DECIDING
-        ));
-        assert!(needs_processing(
-            Some(&row(STATUS_ERROR, 1, 1)),
-            &found(1, 1),
-            RETRYING
-        ));
-    }
+  /// Several roots are one library: the dedup index is shared, so a photo
+  /// that lives on two drives is a duplicate, not two keepers.
+  #[test]
+  fn several_roots_are_walked_as_one_library() {
+    let fx = Fixture::new("multi-root");
+    let (s2, _keep) = extra_root("multi-root-extra");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&s2.join("a-copy.jpg"), 0); // the same shot, on the other drive
+    make_jpeg(&s2.join("b.jpg"), 1);
 
-    #[test]
-    fn changed_or_reappeared_files_are_reprocessed() {
-        assert!(needs_processing(
-            Some(&row(STATUS_PLACED, 2, 1)),
-            &found(1, 1),
-            DECIDING
-        )); // size changed
-        assert!(needs_processing(
-            Some(&row(STATUS_PLACED, 1, 2)),
-            &found(1, 1),
-            DECIDING
-        )); // mtime changed
-        assert!(needs_processing(
-            Some(&row(STATUS_GONE, 1, 1)),
-            &found(1, 1),
-            DECIDING
-        )); // reappeared
-    }
+    let mut cfg = fx.config();
+    cfg.paths.sources = vec![fx.s.clone(), s2.clone()];
 
-    /// A --no-decide pass leaves photos in the review folder with no decision.
-    /// A later run that has a model has to finish them; otherwise they sit there
-    /// forever, because the row otherwise looks terminal.
-    #[test]
-    fn undecided_photos_are_decided_by_a_later_run() {
-        let mut placed = row(STATUS_PLACED, 1, 1);
-        placed.decision = None;
-        assert!(needs_processing(Some(&placed), &found(1, 1), DECIDING));
-        // Without a model there is nothing to add, so do not churn the library.
-        assert!(!needs_processing(
-            Some(&placed),
-            &found(1, 1),
-            SKIPPING_DECISIONS
-        ));
-        // A decided photo stays decided.
-        placed.decision = Some("keep".into());
-        assert!(!needs_processing(Some(&placed), &found(1, 1), DECIDING));
-    }
+    let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    assert_eq!(summary.scanned, 3);
+    assert_eq!(
+      summary.dup_exact, 1,
+      "the copy on the other drive is the same photo"
+    );
+    assert_eq!(summary.placed, 2);
+  }
 
-    /// A placed row whose output is still on disk is done; one whose output has
-    /// gone missing is not, whatever the manifest remembers.
-    #[test]
-    fn a_placed_row_whose_output_is_gone_is_live_again() {
-        let mut placed = row(STATUS_PLACED, 1, 1);
-        placed.decision = Some("keep".into());
-        placed.out_path = Some("/definitely/not/there/20101031-090053_230e1387.jpg".into());
-        assert!(needs_processing(Some(&placed), &found(1, 1), DECIDING));
-        // Even a --no-decide run restores a file that went missing.
-        assert!(needs_processing(
-            Some(&placed),
-            &found(1, 1),
-            SKIPPING_DECISIONS
-        ));
-        // With the file present the same row is left alone.
-        placed.out_path = None;
-        assert!(!needs_processing(Some(&placed), &found(1, 1), DECIDING));
-    }
+  /// Naming a root and a folder inside it must not walk the inner one twice:
+  /// the second pass would file every photo as a duplicate of itself.
+  #[test]
+  fn a_root_nested_in_another_is_walked_once() {
+    let fx = Fixture::new("nested-root");
+    let sub = fx.s.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&sub.join("b.jpg"), 1);
 
-    /// An exclusion is terminal: no pass places the photo again, not a retry and
-    /// not a --no-decide run. That is what makes "no" mean no, and what makes
-    /// deleting from `exclude/` stick.
-    #[test]
-    fn an_excluded_photo_is_never_processed_again() {
-        let excluded = row(STATUS_EXCLUDED, 1, 1);
-        for opts in [DECIDING, RETRYING, SKIPPING_DECISIONS] {
-            assert!(!needs_processing(Some(&excluded), &found(1, 1), opts));
-        }
-    }
+    let mut cfg = fx.config();
+    cfg.paths.sources = vec![fx.s.clone(), sub, fx.s.clone()];
 
-    /// The one routing rule the folders rest on. `exclude/` and `review/` both
-    /// wait on a human, so the difference is not "decided or not" but "someone
-    /// already said no" against "the question is still open".
-    #[test]
-    fn decisions_route_to_three_folders() {
-        assert_eq!(place_for(Some(Decision::Keep)), Place::Final);
-        assert_eq!(place_for(Some(Decision::Exclude)), Place::Exclude);
-        assert_eq!(place_for(Some(Decision::Review)), Place::Review);
-        assert_eq!(place_for(None), Place::Review);
-    }
+    let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    assert_eq!(summary.scanned, 2, "each photo is discovered once");
+    assert_eq!(summary.dup_exact, 0);
+    assert_eq!(summary.placed, 2);
+  }
 
-    /// Files recorded as unsupported by a build without HEIC should be retried
-    /// once the feature is compiled in, and left alone while it is not.
-    #[test]
-    fn unsupported_files_are_retried_only_when_this_build_can_read_them() {
-        assert_eq!(
-            needs_processing(Some(&row(STATUS_UNSUPPORTED, 1, 1)), &found(1, 1), DECIDING),
-            heic_supported()
-        );
-    }
+  /// One unmounted drive must not look like a mass deletion, and must not
+  /// stop the drives that are there from being ingested.
+  #[test]
+  fn a_missing_root_is_skipped_and_its_rows_left_alone() {
+    let fx = Fixture::new("missing-root");
+    let (s2, keep) = extra_root("missing-root-extra");
+    make_jpeg(&s2.join("a.jpg"), 0);
 
-    /// A photo under the size floor is out without anyone being asked: no
-    /// probabilities, the size recorded in `error`, and the JPEG in `exclude/`.
-    /// The JPEG matters — it is what a human looks at before emptying the
-    /// folder, and emptying it is what confirms the call.
-    #[test]
-    fn a_photo_under_the_size_floor_is_excluded_without_the_model() {
-        let fx = Fixture::new("small");
-        make_jpeg_sized(&fx.s.join("tiny.jpg"), 0, 40);
-        let mut cfg = fx.config();
-        cfg.output.min_long_side = 64;
-        // A dead server: reaching the model for this photo would be an error, so
-        // a clean exclusion proves the floor ran first.
-        cfg.model.url = Some("http://127.0.0.1:1".into());
+    let mut cfg = fx.config();
+    cfg.paths.sources = vec![fx.s.clone(), s2.clone()];
+    assert_eq!(
+      run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap().placed,
+      1
+    );
 
-        let summary = run(&cfg, DECIDING, &fx.db).unwrap();
-        assert_eq!(summary.too_small, 1);
-        assert_eq!(summary.errors, 0, "the floor ran before the model");
+    // The second drive goes away mid-life; the first keeps working.
+    drop(keep);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    assert_eq!(
+      summary.placed, 1,
+      "the drive that is there is still processed"
+    );
+    assert_eq!(
+      summary.gone, 0,
+      "an unmounted share is not a deletion"
+    );
+    assert_eq!(summary.skipped_roots, 1);
+  }
 
-        let r = Manifest::open(&fx.db)
-            .unwrap()
-            .get(&key(&fx, "tiny.jpg"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(r.status, STATUS_EXCLUDED);
-        assert_eq!(r.decision, None, "a rule is not a decision");
-        assert_eq!(r.error.as_deref(), Some("too small: 40x40"));
-        // No perceptual hash, or the next run's index would turn away the
-        // full-size copy of the same shot as a duplicate.
-        assert_eq!(r.phash, None);
-        let out = PathBuf::from(r.out_path.expect("an output path"));
-        assert_eq!(out.parent(), Some(fx.x.as_path()));
-        assert!(out.exists());
+  /// The nastier version of a missing drive: the mountpoint still exists and
+  /// still reads cleanly, so the scan is "complete" and the only evidence is
+  /// that the root is empty. That must not retire its rows either.
+  #[test]
+  fn an_empty_root_does_not_retire_its_rows() {
+    let fx = Fixture::new("empty-root");
+    let (s2, _keep) = extra_root("empty-root-extra");
+    make_jpeg(&s2.join("a.jpg"), 0);
 
-        // Terminal: a second run does not reconsider it.
-        let again = run(&cfg, DECIDING, &fx.db).unwrap();
-        assert_eq!(again.todo, 0);
-        assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 1);
-    }
+    let mut cfg = fx.config();
+    cfg.paths.sources = vec![fx.s.clone(), s2.clone()];
+    assert_eq!(
+      run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap().placed,
+      1
+    );
 
-    /// The same shot at full size must not be written off as a duplicate of the
-    /// thumbnail that was excluded first.
-    #[test]
-    fn an_excluded_thumbnail_does_not_claim_the_copy_at_full_size() {
-        let fx = Fixture::new("tiny-then-big");
-        let mut cfg = fx.config();
-        cfg.output.min_long_side = 64;
-        make_jpeg_sized(&fx.s.join("tiny.jpg"), 0, 40);
-        assert_eq!(run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap().too_small, 1);
+    // Unmounted: the folder is still there, with nothing in it.
+    std::fs::remove_file(s2.join("a.jpg")).unwrap();
+    make_jpeg(&fx.s.join("b.jpg"), 1); // something new on the root that is there
 
-        make_jpeg_sized(&fx.s.join("big.jpg"), 0, 96);
-        let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
-        assert_eq!(summary.dup_near, 0, "the thumbnail is not a keeper");
-        assert_eq!(summary.placed, 1);
-        assert_eq!(std::fs::read_dir(&fx.r).unwrap().count(), 1);
-    }
+    let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    assert_eq!(summary.placed, 1);
+    assert_eq!(summary.gone, 0, "an empty root is not a deletion");
+    assert_eq!(summary.skipped_roots, 1);
+  }
 
-    /// Write a 96x96 JPEG whose content depends on `mode`, so distinct modes
-    /// produce perceptually distinct images.
-    fn make_jpeg(path: &Path, mode: u8) {
-        make_jpeg_sized(path, mode, 96);
-    }
+  /// A photo that fails must give back its slot in the dedup index. If it
+  /// keeps it, every later copy is recorded as a duplicate of a photo that was
+  /// never placed — and "duplicate" is terminal, so a burst lost its first
+  /// frame to one bad inference and then quietly lost the rest forever.
+  #[test]
+  fn a_failed_photo_does_not_swallow_the_photos_like_it() {
+    let fx = Fixture::new("swallow");
+    // Two byte-identical files that cannot be decoded, so both fail after
+    // their content hash has already been reserved.
+    std::fs::write(fx.s.join("a.jpg"), b"truncated download")
+      .unwrap();
+    std::fs::write(fx.s.join("b.jpg"), b"truncated download")
+      .unwrap();
+    let mut cfg = fx.config();
+    cfg.model.url = Some("http://127.0.0.1:1".into());
 
-    fn make_jpeg_sized(path: &Path, mode: u8, side: u32) {
-        let (w, h) = (side, side);
-        let img = RgbImage::from_fn(w, h, |x, y| {
-            match mode {
-                0 => image::Rgb([((x * 255) / w) as u8, 40, 200]), // horizontal gradient
-                _ => image::Rgb([((y * 255) / h) as u8, 40, 200]), // vertical gradient
-            }
-        });
-        let mut buf = Vec::new();
-        let mut enc = JpegEncoder::new_with_quality(&mut buf, 92);
-        enc.encode_image(&img).unwrap();
-        std::fs::write(path, buf).unwrap();
-    }
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("pc-e2e-{}-{}", std::process::id(), name));
-            let _ = std::fs::remove_dir_all(&p);
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn end_to_end_places_resizes_and_dedupes() {
-        let src = TempDir::new("src");
-        let fin = TempDir::new("fin");
-        let rev = TempDir::new("rev");
-        let exc = TempDir::new("exc");
-        let state = TempDir::new("state");
-
-        let s = src.0.join("s");
-        let f = fin.0.join("f");
-        let r = rev.0.join("r");
-        let x = exc.0.join("x");
-        std::fs::create_dir_all(&s).unwrap();
-
-        make_jpeg(&s.join("a.jpg"), 0);
-        make_jpeg(&s.join("b.jpg"), 0); // byte-identical to a.jpg -> dup_exact
-        make_jpeg(&s.join("c.jpg"), 1); // distinct -> placed
-
-        let mut cfg = Config {
-            paths: Paths {
-                sources: vec![s.clone()],
-                final_dir: Some(f.clone()),
-                review: Some(r.clone()),
-                exclude: Some(x.clone()),
-                errors: None,
-            },
-            ..Default::default()
-        };
-        cfg.output.long_side = 32; // force a resize from 96px
-        cfg.output.min_long_side = 0; // test images are smaller than any sane floor
-        let db = state.0.join("db.sqlite3");
-
-        // The dry run must not populate the output dirs.
-        std::fs::create_dir_all(&f).unwrap();
-        std::fs::create_dir_all(&r).unwrap();
-
-        // Dry run touches nothing.
-        let dry = run(
-            &cfg,
-            Options {
-                retry_errors: false,
-                dry_run: true,
-                no_decide: true,
-            },
-            &db,
-        )
-        .unwrap();
-        assert_eq!(dry.scanned, 3);
-        assert_eq!(dry.todo, 3);
-        assert_eq!(dry.placed, 0);
-        assert!(std::fs::read_dir(&f).unwrap().next().is_none());
-
-        let summary = run(
-            &cfg,
-            Options {
-                retry_errors: false,
-                dry_run: false,
-                no_decide: true,
-            },
-            &db,
-        )
-        .unwrap();
-        assert_eq!(summary.scanned, 3);
-        assert_eq!(summary.placed, 2, "a (or b) and c should be placed");
-        assert_eq!(summary.dup_exact, 1, "the byte-identical copy is skipped");
-
-        // Nothing was decided, so nothing belongs in the keeper folder: the two
-        // converted photos wait in review/ until a run with a model decides.
-        let placed: Vec<_> = std::fs::read_dir(&r)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        assert_eq!(placed.len(), 2);
-        assert!(
-            std::fs::read_dir(&f).unwrap().next().is_none(),
-            "final/ holds keepers only"
-        );
-
-        // Each output is resized so its long side is 32.
-        for p in &placed {
-            let bytes = std::fs::read(p).unwrap();
-            let img = image::load_from_memory(&bytes).unwrap();
-            assert_eq!(
-                img.width().max(img.height()),
-                32,
-                "long side should be 32 for {}",
-                p.display()
-            );
-        }
-
-        // Re-running is a no-op: nothing new to process.
-        let again = run(
-            &cfg,
-            Options {
-                retry_errors: false,
-                dry_run: false,
-                no_decide: true,
-            },
-            &db,
-        )
-        .unwrap();
-        assert_eq!(again.todo, 0, "second run should find nothing new");
-
-        // Manifest reflects the outcome.
-        let m = Manifest::open(&db).unwrap();
-        assert_eq!(
-            m.stats()
-                .unwrap()
-                .by_status
-                .iter()
-                .filter(|(k, _)| k == &STATUS_PLACED)
-                .map(|(_, v)| *v)
-                .sum::<i64>(),
-            2
-        );
-        // Written bytes are counted, not the originals behind them.
-        assert!(m.stats().unwrap().placed_out_bytes > 0);
-    }
-
-    struct Fixture {
-        s: PathBuf,
-        f: PathBuf,
-        r: PathBuf,
-        x: PathBuf,
-        e: PathBuf,
-        db: PathBuf,
-        // Held so the folders survive the test body.
-        _dirs: (TempDir, TempDir, TempDir, TempDir, TempDir, TempDir),
-    }
-
-    impl Fixture {
-        fn new(tag: &str) -> Self {
-            let src = TempDir::new(&format!("{tag}-src"));
-            let fin = TempDir::new(&format!("{tag}-fin"));
-            let rev = TempDir::new(&format!("{tag}-rev"));
-            let exc = TempDir::new(&format!("{tag}-exc"));
-            let err = TempDir::new(&format!("{tag}-err"));
-            let state = TempDir::new(&format!("{tag}-state"));
-            let s = src.0.join("s");
-            let f = fin.0.join("f");
-            let r = rev.0.join("r");
-            let x = exc.0.join("x");
-            let e = err.0.join("e");
-            for d in [&s, &f, &r, &x, &e] {
-                std::fs::create_dir_all(d).unwrap();
-            }
-            Self {
-                // `run` canonicalizes the source, and so must we to look rows up.
-                s: std::fs::canonicalize(&s).unwrap(),
-                f,
-                r,
-                x: std::fs::canonicalize(&x).unwrap(),
-                e: std::fs::canonicalize(&e).unwrap(),
-                db: state.0.join("db.sqlite3"),
-                _dirs: (src, fin, rev, exc, err, state),
-            }
-        }
-
-        fn config(&self) -> Config {
-            let mut cfg = Config {
-                paths: Paths {
-                    sources: vec![self.s.clone()],
-                    final_dir: Some(self.f.clone()),
-                    review: Some(self.r.clone()),
-                    exclude: Some(self.x.clone()),
-                    errors: Some(self.e.clone()),
-                },
-                // One worker: the order files are handled in stops depending on
-                // thread timing.
-                workers: Workers { count: Some(1) },
-                ..Default::default()
-            };
-            cfg.output.long_side = 32;
-            // Fixtures are 96px square, which is under any real size floor.
-            cfg.output.min_long_side = 0;
-            cfg
-        }
-    }
-
-    /// A second source root, canonicalized the way `run` does it so rows can be
-    /// looked up by the path they were keyed with.
-    fn extra_root(tag: &str) -> (PathBuf, TempDir) {
-        let dir = TempDir::new(tag);
-        let s = dir.0.join("s");
-        std::fs::create_dir_all(&s).unwrap();
-        (std::fs::canonicalize(&s).unwrap(), dir)
-    }
-
-    /// Several roots are one library: the dedup index is shared, so a photo
-    /// that lives on two drives is a duplicate, not two keepers.
-    #[test]
-    fn several_roots_are_walked_as_one_library() {
-        let fx = Fixture::new("multi-root");
-        let (s2, _keep) = extra_root("multi-root-extra");
-        make_jpeg(&fx.s.join("a.jpg"), 0);
-        make_jpeg(&s2.join("a-copy.jpg"), 0); // the same shot, on the other drive
-        make_jpeg(&s2.join("b.jpg"), 1);
-
-        let mut cfg = fx.config();
-        cfg.paths.sources = vec![fx.s.clone(), s2.clone()];
-
-        let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
-        assert_eq!(summary.scanned, 3);
-        assert_eq!(
-            summary.dup_exact, 1,
-            "the copy on the other drive is the same photo"
-        );
-        assert_eq!(summary.placed, 2);
-    }
-
-    /// Naming a root and a folder inside it must not walk the inner one twice:
-    /// the second pass would file every photo as a duplicate of itself.
-    #[test]
-    fn a_root_nested_in_another_is_walked_once() {
-        let fx = Fixture::new("nested-root");
-        let sub = fx.s.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        make_jpeg(&fx.s.join("a.jpg"), 0);
-        make_jpeg(&sub.join("b.jpg"), 1);
-
-        let mut cfg = fx.config();
-        cfg.paths.sources = vec![fx.s.clone(), sub, fx.s.clone()];
-
-        let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
-        assert_eq!(summary.scanned, 2, "each photo is discovered once");
-        assert_eq!(summary.dup_exact, 0);
-        assert_eq!(summary.placed, 2);
-    }
-
-    /// One unmounted drive must not look like a mass deletion, and must not
-    /// stop the drives that are there from being ingested.
-    #[test]
-    fn a_missing_root_is_skipped_and_its_rows_left_alone() {
-        let fx = Fixture::new("missing-root");
-        let (s2, keep) = extra_root("missing-root-extra");
-        make_jpeg(&s2.join("a.jpg"), 0);
-
-        let mut cfg = fx.config();
-        cfg.paths.sources = vec![fx.s.clone(), s2.clone()];
-        assert_eq!(run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap().placed, 1);
-
-        // The second drive goes away mid-life; the first keeps working.
-        drop(keep);
-        make_jpeg(&fx.s.join("b.jpg"), 1);
-        let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
-        assert_eq!(
-            summary.placed, 1,
-            "the drive that is there is still processed"
-        );
-        assert_eq!(summary.gone, 0, "an unmounted share is not a deletion");
-        assert_eq!(summary.skipped_roots, 1);
-    }
-
-    /// The nastier version of a missing drive: the mountpoint still exists and
-    /// still reads cleanly, so the scan is "complete" and the only evidence is
-    /// that the root is empty. That must not retire its rows either.
-    #[test]
-    fn an_empty_root_does_not_retire_its_rows() {
-        let fx = Fixture::new("empty-root");
-        let (s2, _keep) = extra_root("empty-root-extra");
-        make_jpeg(&s2.join("a.jpg"), 0);
-
-        let mut cfg = fx.config();
-        cfg.paths.sources = vec![fx.s.clone(), s2.clone()];
-        assert_eq!(run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap().placed, 1);
-
-        // Unmounted: the folder is still there, with nothing in it.
-        std::fs::remove_file(s2.join("a.jpg")).unwrap();
-        make_jpeg(&fx.s.join("b.jpg"), 1); // something new on the root that is there
-
-        let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
-        assert_eq!(summary.placed, 1);
-        assert_eq!(summary.gone, 0, "an empty root is not a deletion");
-        assert_eq!(summary.skipped_roots, 1);
-    }
-
-    /// A photo that fails must give back its slot in the dedup index. If it
-    /// keeps it, every later copy is recorded as a duplicate of a photo that was
-    /// never placed — and "duplicate" is terminal, so a burst lost its first
-    /// frame to one bad inference and then quietly lost the rest forever.
-    #[test]
-    fn a_failed_photo_does_not_swallow_the_photos_like_it() {
-        let fx = Fixture::new("swallow");
-        // Two byte-identical files that cannot be decoded, so both fail after
-        // their content hash has already been reserved.
-        std::fs::write(fx.s.join("a.jpg"), b"truncated download").unwrap();
-        std::fs::write(fx.s.join("b.jpg"), b"truncated download").unwrap();
-        let mut cfg = fx.config();
-        cfg.model.url = Some("http://127.0.0.1:1".into());
-
-        let summary = run(&cfg, DECIDING, &fx.db).unwrap();
-        assert_eq!(summary.errors, 2, "both should be retried and fail");
-        assert_eq!(
-            summary.dup_exact, 0,
-            "b must not be filed as a duplicate of a failure"
-        );
-        assert_eq!(summary.placed, 0);
-        assert!(std::fs::read_dir(&fx.f).unwrap().next().is_none());
-        assert!(std::fs::read_dir(&fx.r).unwrap().next().is_none());
-        assert!(
+    let summary = run(&cfg, DECIDING, &fx.db).unwrap();
+    assert_eq!(summary.errors, 2, "both should be retried and fail");
+    assert_eq!(
+      summary.dup_exact, 0,
+      "b must not be filed as a duplicate of a failure"
+    );
+    assert_eq!(summary.placed, 0);
+    assert!(std::fs::read_dir(&fx.f).unwrap().next().is_none());
+    assert!(std::fs::read_dir(&fx.r).unwrap().next().is_none());
+    assert!(
             std::fs::read_dir(&fx.e).unwrap().next().is_none(),
             "files that cannot be decoded were never converted, so there is nothing to keep"
         );
-    }
+  }
 
-    /// A rerun that fails must not take away the JPEG the previous run placed.
-    #[test]
-    fn a_failed_rerun_keeps_the_previous_output() {
-        let fx = Fixture::new("keepy");
-        make_jpeg(&fx.s.join("a.jpg"), 0);
-        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+  /// A rerun that fails must not take away the JPEG the previous run placed.
+  #[test]
+  fn a_failed_rerun_keeps_the_previous_output() {
+    let fx = Fixture::new("keepy");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
 
-        let m = Manifest::open(&fx.db).unwrap();
-        let out = m
-            .get(&fx.s.join("a.jpg").to_string_lossy())
-            .unwrap()
-            .expect("row for a.jpg")
-            .out_path
-            .expect("a.jpg was placed");
-        assert!(Path::new(&out).exists());
+    let m = Manifest::open(&fx.db).unwrap();
+    let out = m
+      .get(&fx.s.join("a.jpg").to_string_lossy())
+      .unwrap()
+      .expect("row for a.jpg")
+      .out_path
+      .expect("a.jpg was placed");
+    assert!(Path::new(&out).exists());
 
-        // Different bytes, so the file looks changed and gets reprocessed...
-        std::fs::write(fx.s.join("a.jpg"), b"truncated download").unwrap();
-        let mut cfg = fx.config();
-        cfg.model.url = Some("http://127.0.0.1:1".into());
-        let summary = run(&cfg, DECIDING, &fx.db).unwrap();
+    // Different bytes, so the file looks changed and gets reprocessed...
+    std::fs::write(fx.s.join("a.jpg"), b"truncated download")
+      .unwrap();
+    let mut cfg = fx.config();
+    cfg.model.url = Some("http://127.0.0.1:1".into());
+    let summary = run(&cfg, DECIDING, &fx.db).unwrap();
 
-        assert_eq!(summary.errors, 1, "the changed file should be retried");
-        assert!(
-            Path::new(&out).exists(),
-            "a failed rerun deleted the JPEG we already had: {out}"
-        );
-        // And the row still points at it, so it is not orphaned.
-        let row = m
-            .get(&fx.s.join("a.jpg").to_string_lossy())
-            .unwrap()
-            .unwrap();
-        assert_eq!(row.status, STATUS_ERROR);
-        assert_eq!(row.out_path.as_deref(), Some(out.as_str()));
-        assert!(
+    assert_eq!(
+      summary.errors, 1,
+      "the changed file should be retried"
+    );
+    assert!(
+      Path::new(&out).exists(),
+      "a failed rerun deleted the JPEG we already had: {out}"
+    );
+    // And the row still points at it, so it is not orphaned.
+    let row = m
+      .get(&fx.s.join("a.jpg").to_string_lossy())
+      .unwrap()
+      .unwrap();
+    assert_eq!(row.status, STATUS_ERROR);
+    assert_eq!(row.out_path.as_deref(), Some(out.as_str()));
+    assert!(
             std::fs::read_dir(&fx.e).unwrap().next().is_none(),
             "the photo already has an output to look at; do not keep a second copy"
         );
-    }
+  }
 
-    /// A photo that converts but cannot be decided keeps its JPEG in the errors
-    /// folder: a human can open the photo the server choked on instead of
-    /// reading an error string. The row points at that copy, so the next
-    /// attempt that gets further clears it away.
-    #[test]
-    fn a_failed_decision_keeps_the_jpeg_in_the_errors_folder() {
-        let fx = Fixture::new("keepjpeg");
-        make_jpeg(&fx.s.join("a.jpg"), 0);
-        let mut cfg = fx.config();
-        cfg.model.url = Some("http://127.0.0.1:1".into()); // nothing listens there
+  /// A photo that converts but cannot be decided keeps its JPEG in the errors
+  /// folder: a human can open the photo the server choked on instead of
+  /// reading an error string. The row points at that copy, so the next
+  /// attempt that gets further clears it away.
+  #[test]
+  fn a_failed_decision_keeps_the_jpeg_in_the_errors_folder() {
+    let fx = Fixture::new("keepjpeg");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let mut cfg = fx.config();
+    cfg.model.url = Some("http://127.0.0.1:1".into()); // nothing listens there
 
-        let failed = run(&cfg, DECIDING, &fx.db).unwrap();
-        assert_eq!(failed.errors, 1);
-        assert_eq!(failed.error_jpegs, 1);
+    let failed = run(&cfg, DECIDING, &fx.db).unwrap();
+    assert_eq!(failed.errors, 1);
+    assert_eq!(failed.error_jpegs, 1);
 
-        let kept: Vec<PathBuf> = std::fs::read_dir(&fx.e)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        assert_eq!(kept.len(), 1, "the converted JPEG is kept, not lost");
-        image::load_from_memory(&std::fs::read(&kept[0]).unwrap())
-            .expect("the kept file is a readable JPEG");
+    let kept: Vec<PathBuf> = std::fs::read_dir(&fx.e)
+      .unwrap()
+      .map(|e| e.unwrap().path())
+      .collect();
+    assert_eq!(kept.len(), 1, "the converted JPEG is kept, not lost");
+    image::load_from_memory(&std::fs::read(&kept[0]).unwrap())
+      .expect("the kept file is a readable JPEG");
 
-        let m = Manifest::open(&fx.db).unwrap();
-        let key = fx.s.join("a.jpg").to_string_lossy().into_owned();
-        let row = m.get(&key).unwrap().expect("row for a.jpg");
-        assert_eq!(row.status, STATUS_ERROR);
-        assert_eq!(
-            row.out_path.as_deref(),
-            kept[0].to_str(),
-            "the row owns the kept copy, otherwise nobody can clean it up"
-        );
-        assert!(std::fs::read_dir(&fx.r).unwrap().next().is_none());
+    let m = Manifest::open(&fx.db).unwrap();
+    let key = fx.s.join("a.jpg").to_string_lossy().into_owned();
+    let row = m.get(&key).unwrap().expect("row for a.jpg");
+    assert_eq!(row.status, STATUS_ERROR);
+    assert_eq!(
+      row.out_path.as_deref(),
+      kept[0].to_str(),
+      "the row owns the kept copy, otherwise nobody can clean it up"
+    );
+    assert!(std::fs::read_dir(&fx.r).unwrap().next().is_none());
 
-        // Retrying without the model gets the photo placed for real, and the
-        // copy it was holding goes away.
-        let retried = run(
-            &cfg,
-            Options {
-                retry_errors: true,
-                dry_run: false,
-                no_decide: true,
-            },
-            &fx.db,
-        )
-        .unwrap();
-        assert_eq!(retried.placed, 1);
-        assert_eq!(std::fs::read_dir(&fx.r).unwrap().count(), 1);
-        assert!(
-            std::fs::read_dir(&fx.e).unwrap().next().is_none(),
-            "the kept copy should be removed once the photo is placed"
-        );
-    }
+    // Retrying without the model gets the photo placed for real, and the
+    // copy it was holding goes away.
+    let retried = run(
+      &cfg,
+      Options {
+        retry_errors: true,
+        dry_run: false,
+        no_decide: true,
+      },
+      &fx.db,
+    )
+    .unwrap();
+    assert_eq!(retried.placed, 1);
+    assert_eq!(std::fs::read_dir(&fx.r).unwrap().count(), 1);
+    assert!(
+      std::fs::read_dir(&fx.e).unwrap().next().is_none(),
+      "the kept copy should be removed once the photo is placed"
+    );
+  }
 
-    /// A placed photo whose JPEG was deleted or moved by hand is invisible to
-    /// the manifest: "placed" is terminal, so without statting the output the
-    /// file is gone for good and every run cheerfully reports nothing to do.
-    #[test]
-    fn a_vanished_output_is_placed_again() {
-        let fx = Fixture::new("vanish");
-        make_jpeg(&fx.s.join("a.jpg"), 0);
-        assert_eq!(
-            run(&fx.config(), SKIPPING_DECISIONS, &fx.db)
-                .unwrap()
-                .placed,
-            1
-        );
+  /// A placed photo whose JPEG was deleted or moved by hand is invisible to
+  /// the manifest: "placed" is terminal, so without statting the output the
+  /// file is gone for good and every run cheerfully reports nothing to do.
+  #[test]
+  fn a_vanished_output_is_placed_again() {
+    let fx = Fixture::new("vanish");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    assert_eq!(
+      run(&fx.config(), SKIPPING_DECISIONS, &fx.db)
+        .unwrap()
+        .placed,
+      1
+    );
 
-        let m = Manifest::open(&fx.db).unwrap();
-        let key = fx.s.join("a.jpg").to_string_lossy().into_owned();
-        let out = m.get(&key).unwrap().unwrap().out_path.unwrap();
-        std::fs::remove_file(&out).unwrap();
+    let m = Manifest::open(&fx.db).unwrap();
+    let key = fx.s.join("a.jpg").to_string_lossy().into_owned();
+    let out = m.get(&key).unwrap().unwrap().out_path.unwrap();
+    std::fs::remove_file(&out).unwrap();
 
-        let again = run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
-        assert_eq!(
-            again.todo, 1,
-            "the row is live again now that the file is gone"
-        );
-        assert_eq!(again.placed, 1);
-        assert!(
-            Path::new(&out).exists(),
-            "the name it owns is reused: {out}"
-        );
-    }
+    let again =
+      run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    assert_eq!(
+      again.todo, 1,
+      "the row is live again now that the file is gone"
+    );
+    assert_eq!(again.placed, 1);
+    assert!(
+      Path::new(&out).exists(),
+      "the name it owns is reused: {out}"
+    );
+  }
 
-    /// The key a row is filed under.
-    fn key(fx: &Fixture, name: &str) -> String {
-        fx.s.join(name).to_string_lossy().into_owned()
-    }
+  /// The key a row is filed under.
+  fn key(fx: &Fixture, name: &str) -> String {
+    fx.s.join(name).to_string_lossy().into_owned()
+  }
 
-    /// Where a photo's JPEG is right now, per the manifest.
-    fn out_path_of(fx: &Fixture, name: &str) -> String {
-        Manifest::open(&fx.db)
-            .unwrap()
-            .get(&key(fx, name))
-            .unwrap()
-            .expect("row")
-            .out_path
-            .expect("placed")
-    }
+  /// Where a photo's JPEG is right now, per the manifest.
+  fn out_path_of(fx: &Fixture, name: &str) -> String {
+    Manifest::open(&fx.db)
+      .unwrap()
+      .get(&key(fx, name))
+      .unwrap()
+      .expect("row")
+      .out_path
+      .expect("placed")
+  }
 
-    /// What a human does with a file manager.
-    fn move_to(fx: &Fixture, from: &str, dir: &Path) {
-        let name = Path::new(from).file_name().unwrap();
-        std::fs::rename(from, dir.join(name)).unwrap();
-    }
+  /// What a human does with a file manager.
+  fn move_to(fx: &Fixture, from: &str, dir: &Path) {
+    let name = Path::new(from).file_name().unwrap();
+    std::fs::rename(from, dir.join(name)).unwrap();
+  }
 
-    /// Moving a JPEG between folders is how a human overrides the model, and it
-    /// has to settle *before* the run decides what needs doing: a row whose file
-    /// moved looks exactly like a missing output, so getting the order wrong
-    /// writes the photo a second time into the folder the row still names.
-    #[test]
-    fn folder_moves_drive_the_manifest() {
-        let fx = Fixture::new("moves");
-        make_jpeg(&fx.s.join("a.jpg"), 0);
-        make_jpeg(&fx.s.join("b.jpg"), 1);
-        assert_eq!(
-            run(&fx.config(), SKIPPING_DECISIONS, &fx.db)
-                .unwrap()
-                .placed,
-            2
-        );
+  /// Moving a JPEG between folders is how a human overrides the model, and it
+  /// has to settle *before* the run decides what needs doing: a row whose file
+  /// moved looks exactly like a missing output, so getting the order wrong
+  /// writes the photo a second time into the folder the row still names.
+  #[test]
+  fn folder_moves_drive_the_manifest() {
+    let fx = Fixture::new("moves");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    assert_eq!(
+      run(&fx.config(), SKIPPING_DECISIONS, &fx.db)
+        .unwrap()
+        .placed,
+      2
+    );
 
-        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.f);
-        move_to(&fx, &out_path_of(&fx, "b.jpg"), &fx.x);
+    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.f);
+    move_to(&fx, &out_path_of(&fx, "b.jpg"), &fx.x);
 
-        let again = run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
-        assert_eq!(again.todo, 0, "triaged photos must not be processed again");
-        assert_eq!(again.placed, 0);
+    let again =
+      run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    assert_eq!(
+      again.todo, 0,
+      "triaged photos must not be processed again"
+    );
+    assert_eq!(again.placed, 0);
 
-        let m = Manifest::open(&fx.db).unwrap();
-        let accepted = m.get(&key(&fx, "a.jpg")).unwrap().unwrap();
-        assert_eq!(accepted.status, STATUS_PLACED);
-        assert_eq!(
-            accepted.decision.as_deref(),
-            Some("keep"),
-            "final/ means accepted"
-        );
-        let vetoed = m.get(&key(&fx, "b.jpg")).unwrap().unwrap();
-        assert_eq!(vetoed.status, STATUS_EXCLUDED);
-        assert_eq!(
+    let m = Manifest::open(&fx.db).unwrap();
+    let accepted = m.get(&key(&fx, "a.jpg")).unwrap().unwrap();
+    assert_eq!(accepted.status, STATUS_PLACED);
+    assert_eq!(
+      accepted.decision.as_deref(),
+      Some("keep"),
+      "final/ means accepted"
+    );
+    let vetoed = m.get(&key(&fx, "b.jpg")).unwrap().unwrap();
+    assert_eq!(vetoed.status, STATUS_EXCLUDED);
+    assert_eq!(
             vetoed.decision.as_deref(),
             None,
             "nothing had decided b, so dropping it into exclude/ is the first call"
         );
 
-        assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 1);
-        assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 1);
-        assert!(
-            std::fs::read_dir(&fx.r).unwrap().next().is_none(),
-            "the moved photos were not written twice"
-        );
-    }
+    assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 1);
+    assert!(
+      std::fs::read_dir(&fx.r).unwrap().next().is_none(),
+      "the moved photos were not written twice"
+    );
+  }
 
-    /// Every folder is a gesture, and the gestures are reversible: a keeper can
-    /// be sent back to the queue, and an exclusion can be undone by moving the
-    /// file back where it came from.
-    #[test]
-    fn folder_moves_are_reversible() {
-        let fx = Fixture::new("reverse");
-        make_jpeg(&fx.s.join("a.jpg"), 0);
-        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
-        let a = key(&fx, "a.jpg");
-        let m = Manifest::open(&fx.db).unwrap();
+  /// Every folder is a gesture, and the gestures are reversible: a keeper can
+  /// be sent back to the queue, and an exclusion can be undone by moving the
+  /// file back where it came from.
+  #[test]
+  fn folder_moves_are_reversible() {
+    let fx = Fixture::new("reverse");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    let a = key(&fx, "a.jpg");
+    let m = Manifest::open(&fx.db).unwrap();
 
-        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.f);
-        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
-        assert_eq!(
-            m.get(&a).unwrap().unwrap().decision.as_deref(),
-            Some("keep")
-        );
+    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.f);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    assert_eq!(
+      m.get(&a).unwrap().unwrap().decision.as_deref(),
+      Some("keep")
+    );
 
-        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.r);
-        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
-        let reopened = m.get(&a).unwrap().unwrap();
-        assert_eq!(reopened.decision.as_deref(), Some("review"));
-        assert_eq!(reopened.status, STATUS_PLACED);
+    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.r);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    let reopened = m.get(&a).unwrap().unwrap();
+    assert_eq!(reopened.decision.as_deref(), Some("review"));
+    assert_eq!(reopened.status, STATUS_PLACED);
 
-        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.x);
-        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
-        let vetoed = m.get(&a).unwrap().unwrap();
-        assert_eq!(vetoed.status, STATUS_EXCLUDED);
-        assert_eq!(
+    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.x);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    let vetoed = m.get(&a).unwrap().unwrap();
+    assert_eq!(vetoed.status, STATUS_EXCLUDED);
+    assert_eq!(
             vetoed.decision.as_deref(),
             Some("review"),
             "out of the library, and the manifest still says who had second thoughts"
         );
 
-        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.r);
-        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
-        let undone = m.get(&a).unwrap().unwrap();
-        assert_eq!(undone.status, STATUS_PLACED);
-        // Back to undecided, so the next run with a model asks about it again
-        // rather than the row sitting in review/ with an opinion nobody shares.
-        assert_eq!(undone.decision.as_deref(), None);
-        assert_eq!(std::fs::read_dir(&fx.r).unwrap().count(), 1);
-        assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 0);
-        assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 0);
-    }
+    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.r);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    let undone = m.get(&a).unwrap().unwrap();
+    assert_eq!(undone.status, STATUS_PLACED);
+    // Back to undecided, so the next run with a model asks about it again
+    // rather than the row sitting in review/ with an opinion nobody shares.
+    assert_eq!(undone.decision.as_deref(), None);
+    assert_eq!(std::fs::read_dir(&fx.r).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 0);
+  }
 
-    /// An exclusion is about the contents, so it outlives the JPEG: `exclude/`
-    /// can be emptied to reclaim space and the no still stands. That is what
-    /// makes deleting from that folder mean "confirmed", not "lost".
-    #[test]
-    fn a_deleted_exclusion_keeps_its_exclusion() {
-        let fx = Fixture::new("exclude-gone");
-        make_jpeg(&fx.s.join("a.jpg"), 0);
-        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
-        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.x);
-        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
-        let a = key(&fx, "a.jpg");
-        assert_eq!(
-            Manifest::open(&fx.db)
-                .unwrap()
-                .get(&a)
-                .unwrap()
-                .unwrap()
-                .status,
-            STATUS_EXCLUDED
-        );
+  /// An exclusion is about the contents, so it outlives the JPEG: `exclude/`
+  /// can be emptied to reclaim space and the no still stands. That is what
+  /// makes deleting from that folder mean "confirmed", not "lost".
+  #[test]
+  fn a_deleted_exclusion_keeps_its_exclusion() {
+    let fx = Fixture::new("exclude-gone");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.x);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    let a = key(&fx, "a.jpg");
+    assert_eq!(
+      Manifest::open(&fx.db)
+        .unwrap()
+        .get(&a)
+        .unwrap()
+        .unwrap()
+        .status,
+      STATUS_EXCLUDED
+    );
 
-        std::fs::remove_file(out_path_of(&fx, "a.jpg")).unwrap();
-        let again = run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    std::fs::remove_file(out_path_of(&fx, "a.jpg")).unwrap();
+    let again =
+      run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
 
-        assert_eq!(again.todo, 0, "an exclusion is terminal, file or no file");
-        assert_eq!(
-            Manifest::open(&fx.db)
-                .unwrap()
-                .get(&a)
-                .unwrap()
-                .unwrap()
-                .status,
-            STATUS_EXCLUDED
-        );
-        assert!(std::fs::read_dir(&fx.r).unwrap().next().is_none());
-        assert!(std::fs::read_dir(&fx.f).unwrap().next().is_none());
-    }
+    assert_eq!(
+      again.todo, 0,
+      "an exclusion is terminal, file or no file"
+    );
+    assert_eq!(
+      Manifest::open(&fx.db)
+        .unwrap()
+        .get(&a)
+        .unwrap()
+        .unwrap()
+        .status,
+      STATUS_EXCLUDED
+    );
+    assert!(std::fs::read_dir(&fx.r).unwrap().next().is_none());
+    assert!(std::fs::read_dir(&fx.f).unwrap().next().is_none());
+  }
 
-    /// `check` reads only: it reports the moves `ingest` would apply, the files
-    /// it would re-create, and files with no row behind them.
-    #[test]
-    fn check_reports_what_the_folders_say() {
-        let fx = Fixture::new("check");
-        make_jpeg(&fx.s.join("a.jpg"), 0);
-        make_jpeg(&fx.s.join("b.jpg"), 1);
-        run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+  /// `check` reads only: it reports the moves `ingest` would apply, the files
+  /// it would re-create, and files with no row behind them.
+  #[test]
+  fn check_reports_what_the_folders_say() {
+    let fx = Fixture::new("check");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
 
-        let clean = check(&fx.config(), &fx.db).unwrap();
-        assert!(clean.is_empty(), "a fresh library has nothing to report");
+    let clean = check(&fx.config(), &fx.db).unwrap();
+    assert!(
+      clean.is_empty(),
+      "a fresh library has nothing to report"
+    );
 
-        move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.f);
-        std::fs::remove_file(out_path_of(&fx, "b.jpg")).unwrap();
-        make_jpeg(&fx.f.join("stray.jpg"), 1); // no row: hand-copied in
+    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.f);
+    std::fs::remove_file(out_path_of(&fx, "b.jpg")).unwrap();
+    make_jpeg(&fx.f.join("stray.jpg"), 1); // no row: hand-copied in
 
-        let report = check(&fx.config(), &fx.db).unwrap();
-        assert_eq!(report.count(MoveKind::Accept), 1);
-        assert_eq!(report.missing, vec![key(&fx, "b.jpg")]);
-        assert_eq!(report.orphans, vec![fx.f.join("stray.jpg")]);
-        // Reading the audit must not have changed any row.
-        let a = Manifest::open(&fx.db)
-            .unwrap()
-            .get(&key(&fx, "a.jpg"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(a.decision, None, "check applies nothing");
-    }
+    let report = check(&fx.config(), &fx.db).unwrap();
+    assert_eq!(report.count(MoveKind::Accept), 1);
+    assert_eq!(report.missing, vec![key(&fx, "b.jpg")]);
+    assert_eq!(report.orphans, vec![fx.f.join("stray.jpg")]);
+    // Reading the audit must not have changed any row.
+    let a = Manifest::open(&fx.db)
+      .unwrap()
+      .get(&key(&fx, "a.jpg"))
+      .unwrap()
+      .unwrap();
+    assert_eq!(a.decision, None, "check applies nothing");
+  }
 
-    #[test]
-    fn two_photos_cannot_claim_the_same_output_name() {
-        let dir = TempDir::new("claim");
-        let claimed = Mutex::new(HashSet::new());
-        let stem = "20240714-143022_a1b2c3d4";
+  #[test]
+  fn two_photos_cannot_claim_the_same_output_name() {
+    let dir = TempDir::new("claim");
+    let claimed = Mutex::new(HashSet::new());
+    let stem = "20240714-143022_a1b2c3d4";
 
-        let first = claim_output_name(&dir.0, stem, None, &claimed);
-        std::fs::write(&first, b"x").unwrap();
-        let second = claim_output_name(&dir.0, stem, None, &claimed);
-        assert_ne!(first, second, "the first name is taken");
-        assert_eq!(
-            second.file_name().unwrap().to_string_lossy(),
-            "20240714-143022_a1b2c3d4-2.jpg"
-        );
-        // A photo that is reprocessing itself reuses the name it already owns.
-        let reused = claim_output_name(&dir.0, stem, Some(&first.to_string_lossy()), &claimed);
-        assert_eq!(reused, first);
-    }
+    let first = claim_output_name(&dir.0, stem, None, &claimed);
+    std::fs::write(&first, b"x").unwrap();
+    let second = claim_output_name(&dir.0, stem, None, &claimed);
+    assert_ne!(first, second, "the first name is taken");
+    assert_eq!(
+      second.file_name().unwrap().to_string_lossy(),
+      "20240714-143022_a1b2c3d4-2.jpg"
+    );
+    // A photo that is reprocessing itself reuses the name it already owns.
+    let reused = claim_output_name(
+      &dir.0,
+      stem,
+      Some(&first.to_string_lossy()),
+      &claimed,
+    );
+    assert_eq!(reused, first);
+  }
 
-    #[test]
-    fn sweep_removes_only_partial_files() {
-        let dir = TempDir::new("sweep");
-        let partial = dir.0.join("20240714-143022_deadbeef.jpg.part");
-        let keeper = dir.0.join("keeper.jpg");
-        std::fs::write(&partial, b"half a file").unwrap();
-        std::fs::write(&keeper, b"a whole file").unwrap();
+  #[test]
+  fn sweep_removes_only_partial_files() {
+    let dir = TempDir::new("sweep");
+    let partial = dir.0.join("20240714-143022_deadbeef.jpg.part");
+    let keeper = dir.0.join("keeper.jpg");
+    std::fs::write(&partial, b"half a file").unwrap();
+    std::fs::write(&keeper, b"a whole file").unwrap();
 
-        sweep_parts(&dir.0);
+    sweep_parts(&dir.0);
 
-        assert!(!partial.exists(), "a killed run's leftovers are cleared");
-        assert!(keeper.exists(), "finished output is untouched");
-    }
+    assert!(
+      !partial.exists(),
+      "a killed run's leftovers are cleared"
+    );
+    assert!(keeper.exists(), "finished output is untouched");
+  }
 }

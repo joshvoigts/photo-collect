@@ -21,37 +21,37 @@ pub const STATUS_EXCLUDED: &str = "excluded";
 /// One manifest row. Used for both inserts and reads.
 #[derive(Debug, Clone, Default)]
 pub struct Record {
-    pub src_path: String,
-    pub size: i64,
-    pub mtime_ns: i64,
-    pub sha256: Option<String>,
-    pub phash: Option<String>,
-    pub format: Option<String>,
-    /// Normalized "20240714-143022" (EXIF date, else mtime), taken at ingest.
-    pub taken_at: Option<String>,
-    pub status: String,
-    pub decision: Option<String>,
-    pub p_keep: Option<f64>,
-    pub p_sensitive: Option<f64>,
-    pub p_blur: Option<f64>,
-    /// Source path this photo duplicates (exact or near); for near-duplicates,
-    /// `near_dist` is the Hamming distance to it.
-    pub near_of: Option<String>,
-    pub near_dist: Option<i64>,
-    pub out_path: Option<String>,
-    /// Byte size of the JPEG this ingest wrote (0 when nothing was written).
-    pub out_bytes: i64,
-    pub error: Option<String>,
+  pub src_path: String,
+  pub size: i64,
+  pub mtime_ns: i64,
+  pub sha256: Option<String>,
+  pub phash: Option<String>,
+  pub format: Option<String>,
+  /// Normalized "20240714-143022" (EXIF date, else mtime), taken at ingest.
+  pub taken_at: Option<String>,
+  pub status: String,
+  pub decision: Option<String>,
+  pub p_keep: Option<f64>,
+  pub p_sensitive: Option<f64>,
+  pub p_blur: Option<f64>,
+  /// Source path this photo duplicates (exact or near); for near-duplicates,
+  /// `near_dist` is the Hamming distance to it.
+  pub near_of: Option<String>,
+  pub near_dist: Option<i64>,
+  pub out_path: Option<String>,
+  /// Byte size of the JPEG this ingest wrote (0 when nothing was written).
+  pub out_bytes: i64,
+  pub error: Option<String>,
 }
 
 pub struct Stats {
-    pub by_status: Vec<(String, i64)>,
-    pub by_decision: Vec<(String, i64)>,
-    /// Bytes of the originals behind placed photos.
-    pub placed_source_bytes: i64,
-    /// Bytes actually written to the output folders.
-    pub placed_out_bytes: i64,
-    pub near_flagged: i64,
+  pub by_status: Vec<(String, i64)>,
+  pub by_decision: Vec<(String, i64)>,
+  /// Bytes of the originals behind placed photos.
+  pub placed_source_bytes: i64,
+  /// Bytes actually written to the output folders.
+  pub placed_out_bytes: i64,
+  pub near_flagged: i64,
 }
 
 const SCHEMA: &str = r#"
@@ -88,110 +88,112 @@ const SELECT_COLS: &str = "src_path, size, mtime_ns, sha256, phash, format, take
 /// already been ingested.
 #[derive(Default)]
 pub struct HashIndex {
-    /// (phash, src_path) — brute-force compared; fine to ~500k entries.
-    pub near: Vec<(u64, String)>,
-    /// sha256 -> src_path.
-    pub sha: HashMap<String, String>,
+  /// (phash, src_path) — brute-force compared; fine to ~500k entries.
+  pub near: Vec<(u64, String)>,
+  /// sha256 -> src_path.
+  pub sha: HashMap<String, String>,
 }
 
 /// Which decision a listing should show: all of them, one of the three the
 /// model can produce, or the rows nothing has decided yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DecisionFilter<'a> {
-    #[default]
-    Any,
-    Is(&'a str),
-    /// `decision IS NULL`: converted by `--no-decide`, or never decided.
-    Undecided,
+  #[default]
+  Any,
+  Is(&'a str),
+  /// `decision IS NULL`: converted by `--no-decide`, or never decided.
+  Undecided,
 }
 
 pub struct Manifest {
-    conn: Mutex<Connection>,
+  conn: Mutex<Connection>,
 }
 
 impl Manifest {
-    /// Open (creating if needed) the manifest database. `:memory:` works for tests.
-    pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-        let conn = Connection::open(path)
-            .with_context(|| format!("opening manifest {}", path.display()))?;
-        conn.execute_batch(
+  /// Open (creating if needed) the manifest database. `:memory:` works for tests.
+  pub fn open(path: &Path) -> Result<Self> {
+    if let Some(parent) = path.parent() {
+      std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let conn = Connection::open(path).with_context(|| {
+      format!("opening manifest {}", path.display())
+    })?;
+    conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
         )?;
-        conn.execute_batch(SCHEMA)?;
-        // Databases written before `out_bytes` existed need the column; the
-        // schema above already includes it for new ones.
-        let has_out_bytes: i64 = conn.query_row(
+    conn.execute_batch(SCHEMA)?;
+    // Databases written before `out_bytes` existed need the column; the
+    // schema above already includes it for new ones.
+    let has_out_bytes: i64 = conn.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = 'out_bytes'",
             [],
             |r| r.get(0),
         )?;
-        if has_out_bytes == 0 {
-            conn.execute_batch(
+    if has_out_bytes == 0 {
+      conn.execute_batch(
                 "ALTER TABLE photos ADD COLUMN out_bytes INTEGER NOT NULL DEFAULT 0;",
             )?;
-        }
-        // `rejected` was this state's name while only a human could reach it.
-        // The folder and the meaning both widened, so the value follows.
-        conn.execute_batch("UPDATE photos SET status = 'excluded' WHERE status = 'rejected';")?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
     }
+    // `rejected` was this state's name while only a human could reach it.
+    // The folder and the meaning both widened, so the value follows.
+    conn.execute_batch("UPDATE photos SET status = 'excluded' WHERE status = 'rejected';")?;
+    Ok(Self {
+      conn: Mutex::new(conn),
+    })
+  }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(|e| e.into_inner())
-    }
+  fn conn(&self) -> MutexGuard<'_, Connection> {
+    self.conn.lock().unwrap_or_else(|e| e.into_inner())
+  }
 
-    pub fn get(&self, src_path: &str) -> Result<Option<Record>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SELECT_COLS} FROM photos WHERE src_path = ?1"
-        ))?;
-        let mut rows = stmt.query_map(params![src_path], row_to_record)?;
-        Ok(rows.next().transpose()?)
-    }
+  pub fn get(&self, src_path: &str) -> Result<Option<Record>> {
+    let conn = self.conn();
+    let mut stmt = conn.prepare(&format!(
+      "SELECT {SELECT_COLS} FROM photos WHERE src_path = ?1"
+    ))?;
+    let mut rows =
+      stmt.query_map(params![src_path], row_to_record)?;
+    Ok(rows.next().transpose()?)
+  }
 
-    /// Record where a photo's file is now, and what that means. A human who
-    /// moves a JPEG between the output folders has said something the model
-    /// could not, so this overwrites `decision` — the probabilities stay put,
-    /// which is what makes the disagreement visible later.
-    pub fn set_state(
-        &self,
-        src_path: &str,
-        status: &str,
-        decision: Option<&str>,
-        out_path: &str,
-    ) -> Result<()> {
-        let conn = self.conn();
-        conn.execute(
+  /// Record where a photo's file is now, and what that means. A human who
+  /// moves a JPEG between the output folders has said something the model
+  /// could not, so this overwrites `decision` — the probabilities stay put,
+  /// which is what makes the disagreement visible later.
+  pub fn set_state(
+    &self,
+    src_path: &str,
+    status: &str,
+    decision: Option<&str>,
+    out_path: &str,
+  ) -> Result<()> {
+    let conn = self.conn();
+    conn.execute(
             "UPDATE photos SET status = ?1, decision = ?2, out_path = ?3 WHERE src_path = ?4",
             params![status, decision, out_path, src_path],
         )?;
-        Ok(())
-    }
+    Ok(())
+  }
 
-    /// Every row that claims an output file, with the path it claims. Used to
-    /// check the manifest against the folders.
-    pub fn outputs(&self) -> Result<Vec<Record>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SELECT_COLS} FROM photos WHERE out_path IS NOT NULL"
-        ))?;
-        let rows = stmt
-            .query_map([], row_to_record)?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
-    }
+  /// Every row that claims an output file, with the path it claims. Used to
+  /// check the manifest against the folders.
+  pub fn outputs(&self) -> Result<Vec<Record>> {
+    let conn = self.conn();
+    let mut stmt = conn.prepare(&format!(
+      "SELECT {SELECT_COLS} FROM photos WHERE out_path IS NOT NULL"
+    ))?;
+    let rows = stmt
+      .query_map([], row_to_record)?
+      .filter_map(|r| r.ok())
+      .collect();
+    Ok(rows)
+  }
 
-    /// Insert or replace the row for `r.src_path`.
-    pub fn upsert(&self, r: &Record) -> Result<()> {
-        let conn = self.conn();
-        conn.execute(
+  /// Insert or replace the row for `r.src_path`.
+  pub fn upsert(&self, r: &Record) -> Result<()> {
+    let conn = self.conn();
+    conn.execute(
             "INSERT OR REPLACE INTO photos (src_path, size, mtime_ns, sha256, phash, format, taken_at, \
              status, decision, p_keep, p_sensitive, p_blur, near_of, near_dist, out_path, out_bytes, \
              error, ingested_at) \
@@ -202,18 +204,18 @@ impl Manifest {
                 &r.near_dist, &r.out_path, &r.out_bytes, &r.error, naming::now_secs(),
             ],
         )?;
-        Ok(())
-    }
+    Ok(())
+  }
 
-    /// Record a failure for `src_path` while keeping whatever an earlier
-    /// successful run learned (hashes, probabilities). A replace would lose the
-    /// output path and orphan the file on disk — but when the caller passes a
-    /// new `out_path` (the JPEG kept in the errors folder) it takes over,
-    /// because that is the copy this photo now owns: the old path is dead, or
-    /// there would have been nothing to keep.
-    pub fn mark_error(&self, r: &Record) -> Result<()> {
-        let conn = self.conn();
-        let updated = conn.execute(
+  /// Record a failure for `src_path` while keeping whatever an earlier
+  /// successful run learned (hashes, probabilities). A replace would lose the
+  /// output path and orphan the file on disk — but when the caller passes a
+  /// new `out_path` (the JPEG kept in the errors folder) it takes over,
+  /// because that is the copy this photo now owns: the old path is dead, or
+  /// there would have been nothing to keep.
+  pub fn mark_error(&self, r: &Record) -> Result<()> {
+    let conn = self.conn();
+    let updated = conn.execute(
             "UPDATE photos SET status = ?1, size = ?2, mtime_ns = ?3, error = ?4, ingested_at = ?5, \
              out_path = COALESCE(?6, out_path) \
              WHERE src_path = ?7",
@@ -227,426 +229,462 @@ impl Manifest {
                 &r.src_path,
             ],
         )?;
-        drop(conn);
-        if updated == 0 {
-            // Never seen before: insert the failure as a fresh row.
-            self.upsert(r)?;
-        }
-        Ok(())
+    drop(conn);
+    if updated == 0 {
+      // Never seen before: insert the failure as a fresh row.
+      self.upsert(r)?;
     }
+    Ok(())
+  }
 
-    /// Everything the dedup index needs: all known perceptual hashes (for
-    /// near-duplicate comparison) and all known content hashes.
-    pub fn load_hashes(&self) -> Result<HashIndex> {
-        let conn = self.conn();
-        let mut index = HashIndex::default();
-        let mut stmt = conn.prepare(
+  /// Everything the dedup index needs: all known perceptual hashes (for
+  /// near-duplicate comparison) and all known content hashes.
+  pub fn load_hashes(&self) -> Result<HashIndex> {
+    let conn = self.conn();
+    let mut index = HashIndex::default();
+    let mut stmt = conn.prepare(
             "SELECT phash, src_path FROM photos WHERE phash IS NOT NULL AND phash != ''",
         )?;
-        for (hex, path) in stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .flatten()
-        {
-            if let Ok(v) = u64::from_str_radix(&hex, 16) {
-                index.near.push((v, path));
-            }
-        }
-        let mut stmt = conn.prepare(
+    for (hex, path) in stmt
+      .query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+      })?
+      .flatten()
+    {
+      if let Ok(v) = u64::from_str_radix(&hex, 16) {
+        index.near.push((v, path));
+      }
+    }
+    let mut stmt = conn.prepare(
             "SELECT sha256, src_path FROM photos WHERE sha256 IS NOT NULL AND sha256 != ''",
         )?;
-        for (hex, path) in stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .flatten()
-        {
-            index.sha.insert(hex, path);
-        }
-        Ok(index)
+    for (hex, path) in stmt
+      .query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+      })?
+      .flatten()
+    {
+      index.sha.insert(hex, path);
     }
+    Ok(index)
+  }
 
-    /// Mark rows under `root` whose source file vanished as `gone`. Outputs
-    /// are never deleted; this only records reality in the manifest. Excluded
-    /// rows are skipped: that decision is about the contents, so it outlives
-    /// the original.
-    pub fn mark_gone(&self, root: &str, seen: &[String]) -> Result<usize> {
-        let root = root.trim_end_matches('/');
-        let prefix = format!("{root}/");
-        let seen: HashSet<&str> = seen.iter().map(|s| s.as_str()).collect();
-        let conn = self.conn();
-        let mut stmt =
+  /// Mark rows under `root` whose source file vanished as `gone`. Outputs
+  /// are never deleted; this only records reality in the manifest. Excluded
+  /// rows are skipped: that decision is about the contents, so it outlives
+  /// the original.
+  pub fn mark_gone(
+    &self,
+    root: &str,
+    seen: &[String],
+  ) -> Result<usize> {
+    let root = root.trim_end_matches('/');
+    let prefix = format!("{root}/");
+    let seen: HashSet<&str> =
+      seen.iter().map(|s| s.as_str()).collect();
+    let conn = self.conn();
+    let mut stmt =
             conn.prepare("SELECT src_path FROM photos WHERE status != ?1 AND status != ?2")?;
-        let paths: Vec<String> = stmt
-            .query_map(params![STATUS_GONE, STATUS_EXCLUDED], |r| r.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
-        let mut n = 0;
-        for p in paths {
-            if p.starts_with(&prefix) && !seen.contains(p.as_str()) {
-                conn.execute(
-                    "UPDATE photos SET status = ?1 WHERE src_path = ?2",
-                    params![STATUS_GONE, p],
-                )?;
-                n += 1;
-            }
-        }
-        Ok(n)
+    let paths: Vec<String> = stmt
+      .query_map(params![STATUS_GONE, STATUS_EXCLUDED], |r| r.get(0))?
+      .filter_map(|r| r.ok())
+      .collect();
+    let mut n = 0;
+    for p in paths {
+      if p.starts_with(&prefix) && !seen.contains(p.as_str()) {
+        conn.execute(
+          "UPDATE photos SET status = ?1 WHERE src_path = ?2",
+          params![STATUS_GONE, p],
+        )?;
+        n += 1;
+      }
     }
+    Ok(n)
+  }
 
-    pub fn stats(&self) -> Result<Stats> {
-        let conn = self.conn();
-        let by_status = group_counts(
+  pub fn stats(&self) -> Result<Stats> {
+    let conn = self.conn();
+    let by_status = group_counts(
             &conn,
             "SELECT status, COUNT(*) FROM photos GROUP BY status ORDER BY status",
         )?;
-        let by_decision = group_counts(
+    let by_decision = group_counts(
             &conn,
             "SELECT decision, COUNT(*) FROM photos WHERE decision IS NOT NULL GROUP BY decision ORDER BY decision",
         )?;
-        let (placed_source_bytes, placed_out_bytes): (i64, i64) = conn.query_row(
+    let (placed_source_bytes, placed_out_bytes): (i64, i64) = conn.query_row(
             "SELECT COALESCE(SUM(size), 0), COALESCE(SUM(out_bytes), 0) FROM photos WHERE status = ?1",
             params![STATUS_PLACED],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        // Exact duplicates also record `near_of`; only near-duplicates record
-        // the distance to it.
-        let near_flagged: i64 = conn.query_row(
+    // Exact duplicates also record `near_of`; only near-duplicates record
+    // the distance to it.
+    let near_flagged: i64 = conn.query_row(
             "SELECT COUNT(*) FROM photos WHERE near_of IS NOT NULL AND near_dist IS NOT NULL",
             [],
             |r| r.get(0),
         )?;
-        Ok(Stats {
-            by_status,
-            by_decision,
-            placed_source_bytes,
-            placed_out_bytes,
-            near_flagged,
-        })
-    }
+    Ok(Stats {
+      by_status,
+      by_decision,
+      placed_source_bytes,
+      placed_out_bytes,
+      near_flagged,
+    })
+  }
 
-    /// Photos awaiting a human: whatever is actually sitting in the review
-    /// folder. Keyed off the output path rather than the decision, because the
-    /// decision is not the whole story — a `--no-decide` photo has no decision
-    /// yet, and one that was left there and then failed still has its JPEG on
-    /// disk — while the folder is exactly what a human will see when they open
-    /// it. `review_dir` must be spelled the way `run` spells it (canonical).
-    pub fn review_list(
-        &self,
-        review_dir: &Path,
-        limit: usize,
-        filter: DecisionFilter,
-    ) -> Result<Vec<Record>> {
-        let prefix = format!("{}/", review_dir.to_string_lossy().trim_end_matches('/'));
-        let conn = self.conn();
-        // A prefix test, not LIKE: `%` and `_` in a path are not wildcards here.
-        // Rows without an output path fall out on their own (NULL compares false).
-        // The decision filter is interpolated because only `Is` binds a
-        // parameter; the value it binds comes from an allow-list in `main`.
-        let (clause, decision) = match filter {
-            DecisionFilter::Any => ("", None),
-            DecisionFilter::Is(d) => ("AND decision = ?3 ", Some(d)),
-            DecisionFilter::Undecided => ("AND decision IS NULL ", None),
-        };
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {SELECT_COLS} FROM photos \
+  /// Photos awaiting a human: whatever is actually sitting in the review
+  /// folder. Keyed off the output path rather than the decision, because the
+  /// decision is not the whole story — a `--no-decide` photo has no decision
+  /// yet, and one that was left there and then failed still has its JPEG on
+  /// disk — while the folder is exactly what a human will see when they open
+  /// it. `review_dir` must be spelled the way `run` spells it (canonical).
+  pub fn review_list(
+    &self,
+    review_dir: &Path,
+    limit: usize,
+    filter: DecisionFilter,
+  ) -> Result<Vec<Record>> {
+    let prefix = format!(
+      "{}/",
+      review_dir.to_string_lossy().trim_end_matches('/')
+    );
+    let conn = self.conn();
+    // A prefix test, not LIKE: `%` and `_` in a path are not wildcards here.
+    // Rows without an output path fall out on their own (NULL compares false).
+    // The decision filter is interpolated because only `Is` binds a
+    // parameter; the value it binds comes from an allow-list in `main`.
+    let (clause, decision) = match filter {
+      DecisionFilter::Any => ("", None),
+      DecisionFilter::Is(d) => ("AND decision = ?3 ", Some(d)),
+      DecisionFilter::Undecided => ("AND decision IS NULL ", None),
+    };
+    let mut stmt = conn.prepare(&format!(
+      "SELECT {SELECT_COLS} FROM photos \
              WHERE substr(out_path, 1, length(?1)) = ?1 {clause}\
              ORDER BY COALESCE(taken_at, ''), src_path LIMIT ?2"
-        ))?;
-        // `params!` cannot take a variable arity, so the bound-parameter case
-        // is its own arm.
-        let rows: Vec<Record> = match decision {
-            Some(d) => stmt
-                .query_map(params![prefix, limit as i64, d], row_to_record)?
-                .filter_map(|r| r.ok())
-                .collect(),
-            None => stmt
-                .query_map(params![prefix, limit as i64], row_to_record)?
-                .filter_map(|r| r.ok())
-                .collect(),
-        };
-        Ok(rows)
-    }
+    ))?;
+    // `params!` cannot take a variable arity, so the bound-parameter case
+    // is its own arm.
+    let rows: Vec<Record> = match decision {
+      Some(d) => stmt
+        .query_map(params![prefix, limit as i64, d], row_to_record)?
+        .filter_map(|r| r.ok())
+        .collect(),
+      None => stmt
+        .query_map(params![prefix, limit as i64], row_to_record)?
+        .filter_map(|r| r.ok())
+        .collect(),
+    };
+    Ok(rows)
+  }
 }
 
 fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<Record> {
-    Ok(Record {
-        src_path: row.get(0)?,
-        size: row.get(1)?,
-        mtime_ns: row.get(2)?,
-        sha256: row.get(3)?,
-        phash: row.get(4)?,
-        format: row.get(5)?,
-        taken_at: row.get(6)?,
-        status: row.get(7)?,
-        decision: row.get(8)?,
-        p_keep: row.get(9)?,
-        p_sensitive: row.get(10)?,
-        p_blur: row.get(11)?,
-        near_of: row.get(12)?,
-        near_dist: row.get(13)?,
-        out_path: row.get(14)?,
-        out_bytes: row.get(15)?,
-        error: row.get(16)?,
-    })
+  Ok(Record {
+    src_path: row.get(0)?,
+    size: row.get(1)?,
+    mtime_ns: row.get(2)?,
+    sha256: row.get(3)?,
+    phash: row.get(4)?,
+    format: row.get(5)?,
+    taken_at: row.get(6)?,
+    status: row.get(7)?,
+    decision: row.get(8)?,
+    p_keep: row.get(9)?,
+    p_sensitive: row.get(10)?,
+    p_blur: row.get(11)?,
+    near_of: row.get(12)?,
+    near_dist: row.get(13)?,
+    out_path: row.get(14)?,
+    out_bytes: row.get(15)?,
+    error: row.get(16)?,
+  })
 }
 
-fn group_counts(conn: &Connection, sql: &str) -> Result<Vec<(String, i64)>> {
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .filter_map(|r| r.ok())
-        .collect();
-    Ok(rows)
+fn group_counts(
+  conn: &Connection,
+  sql: &str,
+) -> Result<Vec<(String, i64)>> {
+  let mut stmt = conn.prepare(sql)?;
+  let rows = stmt
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .filter_map(|r| r.ok())
+    .collect();
+  Ok(rows)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::decide::Decision;
+  use super::*;
+  use crate::decide::Decision;
 
-    fn mem() -> Manifest {
-        Manifest::open(Path::new(":memory:")).unwrap()
+  fn mem() -> Manifest {
+    Manifest::open(Path::new(":memory:")).unwrap()
+  }
+
+  fn rec(path: &str, status: &str) -> Record {
+    Record {
+      src_path: path.into(),
+      size: 100,
+      mtime_ns: 42,
+      status: status.into(),
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn upsert_get_replace() {
+    let m = mem();
+    assert!(m.get("/a.jpg").unwrap().is_none());
+    m.upsert(&rec("/a.jpg", STATUS_PLACED)).unwrap();
+    let r = m.get("/a.jpg").unwrap().unwrap();
+    assert_eq!(r.status, STATUS_PLACED);
+    m.upsert(&rec("/a.jpg", STATUS_DUP_NEAR)).unwrap();
+    let r = m.get("/a.jpg").unwrap().unwrap();
+    assert_eq!(r.status, STATUS_DUP_NEAR);
+  }
+
+  #[test]
+  fn hashes_roundtrip() {
+    let m = mem();
+    let mut r = rec("/a.jpg", STATUS_PLACED);
+    r.phash = Some("a1b2c3d4e5f60708".into());
+    r.sha256 = Some("deadbeef".into());
+    m.upsert(&r).unwrap();
+    let index = m.load_hashes().unwrap();
+    assert_eq!(
+      index.near,
+      vec![(0xa1b2c3d4e5f60708, "/a.jpg".to_string())]
+    );
+    assert_eq!(
+      index.sha.get("deadbeef").map(String::as_str),
+      Some("/a.jpg")
+    );
+  }
+
+  #[test]
+  fn mark_gone_only_under_root() {
+    let m = mem();
+    m.upsert(&rec("/src/kept.jpg", STATUS_PLACED)).unwrap();
+    m.upsert(&rec("/src/deleted.jpg", STATUS_PLACED)).unwrap();
+    m.upsert(&rec("/other/photo.jpg", STATUS_PLACED)).unwrap();
+    let n =
+      m.mark_gone("/src", &["/src/kept.jpg".to_string()]).unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+      m.get("/src/deleted.jpg").unwrap().unwrap().status,
+      STATUS_GONE
+    );
+    assert_eq!(
+      m.get("/src/kept.jpg").unwrap().unwrap().status,
+      STATUS_PLACED
+    );
+    assert_eq!(
+      m.get("/other/photo.jpg").unwrap().unwrap().status,
+      STATUS_PLACED
+    );
+  }
+
+  #[test]
+  fn stats_and_review() {
+    let m = mem();
+    let mut keep = rec("/a.jpg", STATUS_PLACED);
+    keep.decision = Some("keep".into());
+    keep.out_bytes = 20;
+    keep.out_path =
+      Some("/out/final/20240714-143022_aaaaaaaa.jpg".into());
+    let mut review = rec("/b.jpg", STATUS_PLACED);
+    review.decision = Some(Decision::Review.as_str().into());
+    review.out_bytes = 30;
+    review.p_keep = Some(0.52);
+    review.p_sensitive = Some(0.1);
+    review.p_blur = Some(0.44);
+    review.out_path =
+      Some("/out/review/20240714-143023_bbbbbbbb.jpg".into());
+    // Placed by a --no-decide pass: nothing decided it, so a human has to.
+    m.upsert(&keep).unwrap();
+    m.upsert(&review).unwrap();
+    let mut undecided = rec("/d.jpg", STATUS_PLACED);
+    undecided.out_path =
+      Some("/out/review/20240714-143024_cccccccc.jpg".into());
+    m.upsert(&undecided).unwrap();
+    // An exact duplicate records near_of but no distance; only the
+    // near-duplicate should count as flagged.
+    let mut exact = rec("/c.jpg", STATUS_DUP_EXACT);
+    exact.near_of = Some("/a.jpg".into());
+    let mut near = rec("/e.jpg", STATUS_DUP_NEAR);
+    near.near_of = Some("/a.jpg".into());
+    near.near_dist = Some(3);
+    m.upsert(&exact).unwrap();
+    m.upsert(&near).unwrap();
+    let s = m.stats().unwrap();
+    assert_eq!(
+      s.by_status
+        .iter()
+        .find(|(k, _)| k == STATUS_PLACED)
+        .map(|(_, v)| *v),
+      Some(3)
+    );
+    assert_eq!(s.by_decision.len(), 2);
+    // Source bytes and written bytes are different numbers; do not conflate.
+    assert_eq!(s.placed_source_bytes, 300);
+    assert_eq!(s.placed_out_bytes, 50);
+    assert_eq!(s.near_flagged, 1);
+    let list = m
+      .review_list(Path::new("/out/review"), 10, DecisionFilter::Any)
+      .unwrap();
+    let paths: Vec<&str> =
+      list.iter().map(|r| r.src_path.as_str()).collect();
+    assert_eq!(paths, vec!["/b.jpg", "/d.jpg"]);
+    assert_eq!(list[0].p_keep, Some(0.52));
+  }
+
+  /// The review listing is the folder, not a query on the decision. That is
+  /// the only way it cannot disagree with `ls`: a `--no-decide` photo that
+  /// later errored has no decision at all but its JPEG is still sitting
+  /// there, and a keeper that was moved away is not awaiting anyone.
+  #[test]
+  fn review_list_follows_the_folder() {
+    let m = mem();
+    let mut excluded = rec("/a.jpg", STATUS_PLACED);
+    excluded.decision = Some(Decision::Exclude.as_str().into());
+    excluded.out_path =
+      Some("/out/review/20240714-143022_aaaaaaaa.jpg".into());
+    // A no-decide pass placed it, then a run with a broken model errored on
+    // it. Neither the decision nor `placed` describes this row any more.
+    let mut failed = rec("/b.jpg", STATUS_ERROR);
+    failed.error = Some("http status: 400".into());
+    failed.out_path =
+      Some("/out/review/20240714-143023_bbbbbbbb.jpg".into());
+    // Same prefix, different folder.
+    let mut elsewhere = rec("/c.jpg", STATUS_PLACED);
+    elsewhere.decision = Some(Decision::Review.as_str().into());
+    elsewhere.out_path =
+      Some("/out/reviewer/20240714-143024_cccccccc.jpg".into());
+    // A kept error copy lives in the errors folder, not here.
+    let mut kept = rec("/d.jpg", STATUS_ERROR);
+    kept.out_path =
+      Some("/out/errors/20240714-143025_dddddddd.jpg".into());
+    // Duplicates have no output at all.
+    let dup = rec("/e.jpg", STATUS_DUP_EXACT);
+    for r in [&excluded, &failed, &elsewhere, &kept, &dup] {
+      m.upsert(r).unwrap();
     }
 
-    fn rec(path: &str, status: &str) -> Record {
-        Record {
-            src_path: path.into(),
-            size: 100,
-            mtime_ns: 42,
-            status: status.into(),
-            ..Default::default()
-        }
+    let list = m
+      .review_list(Path::new("/out/review/"), 10, DecisionFilter::Any)
+      .unwrap();
+    let paths: Vec<&str> =
+      list.iter().map(|r| r.src_path.as_str()).collect();
+    assert_eq!(paths, vec!["/a.jpg", "/b.jpg"]);
+    // The limit still applies on top of the prefix.
+    assert_eq!(
+      m.review_list(Path::new("/out/review"), 1, DecisionFilter::Any)
+        .unwrap()
+        .len(),
+      1
+    );
+  }
+
+  /// Filtering by decision is how an operator separates the confident
+  /// exclusions from the ones the model actually asked for help with.
+  #[test]
+  fn review_list_can_narrow_to_one_decision() {
+    let m = mem();
+    let mut excluded = rec("/a.jpg", STATUS_PLACED);
+    excluded.decision = Some(Decision::Exclude.as_str().into());
+    excluded.out_path =
+      Some("/out/review/20240714-143022_aaaaaaaa.jpg".into());
+    let mut unsure = rec("/b.jpg", STATUS_PLACED);
+    unsure.decision = Some(Decision::Review.as_str().into());
+    unsure.out_path =
+      Some("/out/review/20240714-143023_bbbbbbbb.jpg".into());
+    let mut undecided = rec("/c.jpg", STATUS_PLACED);
+    undecided.out_path =
+      Some("/out/review/20240714-143024_cccccccc.jpg".into());
+    for r in [&excluded, &unsure, &undecided] {
+      m.upsert(r).unwrap();
     }
+    let dir = Path::new("/out/review");
+    let srcs = |filter| {
+      m.review_list(dir, 10, filter)
+        .unwrap()
+        .iter()
+        .map(|r| r.src_path.clone())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(srcs(DecisionFilter::Is("exclude")), vec!["/a.jpg"]);
+    assert_eq!(srcs(DecisionFilter::Is("review")), vec!["/b.jpg"]);
+    assert_eq!(srcs(DecisionFilter::Undecided), vec!["/c.jpg"]);
+    assert_eq!(srcs(DecisionFilter::Any).len(), 3);
+    // A decision nothing in the folder has is an empty list, not an error.
+    assert!(srcs(DecisionFilter::Is("keep")).is_empty());
+  }
 
-    #[test]
-    fn upsert_get_replace() {
-        let m = mem();
-        assert!(m.get("/a.jpg").unwrap().is_none());
-        m.upsert(&rec("/a.jpg", STATUS_PLACED)).unwrap();
-        let r = m.get("/a.jpg").unwrap().unwrap();
-        assert_eq!(r.status, STATUS_PLACED);
-        m.upsert(&rec("/a.jpg", STATUS_DUP_NEAR)).unwrap();
-        let r = m.get("/a.jpg").unwrap().unwrap();
-        assert_eq!(r.status, STATUS_DUP_NEAR);
-    }
+  #[test]
+  fn mark_error_keeps_previous_result() {
+    let m = mem();
+    let mut placed = rec("/a.jpg", STATUS_PLACED);
+    placed.sha256 = Some("deadbeef".into());
+    placed.phash = Some("a1b2c3d4e5f60708".into());
+    placed.decision = Some("keep".into());
+    placed.out_path =
+      Some("/out/20240714-143022_a1b2c3d4.jpg".into());
+    placed.out_bytes = 4242;
+    m.upsert(&placed).unwrap();
 
-    #[test]
-    fn hashes_roundtrip() {
-        let m = mem();
-        let mut r = rec("/a.jpg", STATUS_PLACED);
-        r.phash = Some("a1b2c3d4e5f60708".into());
-        r.sha256 = Some("deadbeef".into());
-        m.upsert(&r).unwrap();
-        let index = m.load_hashes().unwrap();
-        assert_eq!(index.near, vec![(0xa1b2c3d4e5f60708, "/a.jpg".to_string())]);
-        assert_eq!(
-            index.sha.get("deadbeef").map(String::as_str),
-            Some("/a.jpg")
-        );
-    }
+    let mut failed = rec("/a.jpg", STATUS_ERROR);
+    failed.size = 999;
+    failed.error = Some("model unreachable".into());
+    m.mark_error(&failed).unwrap();
 
-    #[test]
-    fn mark_gone_only_under_root() {
-        let m = mem();
-        m.upsert(&rec("/src/kept.jpg", STATUS_PLACED)).unwrap();
-        m.upsert(&rec("/src/deleted.jpg", STATUS_PLACED)).unwrap();
-        m.upsert(&rec("/other/photo.jpg", STATUS_PLACED)).unwrap();
-        let n = m.mark_gone("/src", &["/src/kept.jpg".to_string()]).unwrap();
-        assert_eq!(n, 1);
-        assert_eq!(
-            m.get("/src/deleted.jpg").unwrap().unwrap().status,
-            STATUS_GONE
-        );
-        assert_eq!(
-            m.get("/src/kept.jpg").unwrap().unwrap().status,
-            STATUS_PLACED
-        );
-        assert_eq!(
-            m.get("/other/photo.jpg").unwrap().unwrap().status,
-            STATUS_PLACED
-        );
-    }
+    let r = m.get("/a.jpg").unwrap().unwrap();
+    assert_eq!(r.status, STATUS_ERROR);
+    assert_eq!(r.error.as_deref(), Some("model unreachable"));
+    assert_eq!(
+      r.size, 999,
+      "the row should track the file as seen now"
+    );
+    // The earlier output still exists on disk, so the row must still point at it.
+    assert_eq!(r.out_path.as_deref(), placed.out_path.as_deref());
+    assert_eq!(r.out_bytes, 4242);
+    assert_eq!(r.sha256.as_deref(), Some("deadbeef"));
+    assert_eq!(r.phash.as_deref(), Some("a1b2c3d4e5f60708"));
 
-    #[test]
-    fn stats_and_review() {
-        let m = mem();
-        let mut keep = rec("/a.jpg", STATUS_PLACED);
-        keep.decision = Some("keep".into());
-        keep.out_bytes = 20;
-        keep.out_path = Some("/out/final/20240714-143022_aaaaaaaa.jpg".into());
-        let mut review = rec("/b.jpg", STATUS_PLACED);
-        review.decision = Some(Decision::Review.as_str().into());
-        review.out_bytes = 30;
-        review.p_keep = Some(0.52);
-        review.p_sensitive = Some(0.1);
-        review.p_blur = Some(0.44);
-        review.out_path = Some("/out/review/20240714-143023_bbbbbbbb.jpg".into());
-        // Placed by a --no-decide pass: nothing decided it, so a human has to.
-        m.upsert(&keep).unwrap();
-        m.upsert(&review).unwrap();
-        let mut undecided = rec("/d.jpg", STATUS_PLACED);
-        undecided.out_path = Some("/out/review/20240714-143024_cccccccc.jpg".into());
-        m.upsert(&undecided).unwrap();
-        // An exact duplicate records near_of but no distance; only the
-        // near-duplicate should count as flagged.
-        let mut exact = rec("/c.jpg", STATUS_DUP_EXACT);
-        exact.near_of = Some("/a.jpg".into());
-        let mut near = rec("/e.jpg", STATUS_DUP_NEAR);
-        near.near_of = Some("/a.jpg".into());
-        near.near_dist = Some(3);
-        m.upsert(&exact).unwrap();
-        m.upsert(&near).unwrap();
-        let s = m.stats().unwrap();
-        assert_eq!(
-            s.by_status
-                .iter()
-                .find(|(k, _)| k == STATUS_PLACED)
-                .map(|(_, v)| *v),
-            Some(3)
-        );
-        assert_eq!(s.by_decision.len(), 2);
-        // Source bytes and written bytes are different numbers; do not conflate.
-        assert_eq!(s.placed_source_bytes, 300);
-        assert_eq!(s.placed_out_bytes, 50);
-        assert_eq!(s.near_flagged, 1);
-        let list = m
-            .review_list(Path::new("/out/review"), 10, DecisionFilter::Any)
-            .unwrap();
-        let paths: Vec<&str> = list.iter().map(|r| r.src_path.as_str()).collect();
-        assert_eq!(paths, vec!["/b.jpg", "/d.jpg"]);
-        assert_eq!(list[0].p_keep, Some(0.52));
-    }
+    // A kept JPEG in the errors folder takes over. The old output is gone
+    // (that is why this photo was being reprocessed), so the row has to
+    // point at the copy or the next attempt cannot clean it up.
+    let mut failed = rec("/a.jpg", STATUS_ERROR);
+    failed.out_path =
+      Some("/out/errors/20240714-143022_a1b2c3d4.jpg".into());
+    m.mark_error(&failed).unwrap();
+    assert_eq!(
+      m.get("/a.jpg").unwrap().unwrap().out_path.as_deref(),
+      Some("/out/errors/20240714-143022_a1b2c3d4.jpg")
+    );
 
-    /// The review listing is the folder, not a query on the decision. That is
-    /// the only way it cannot disagree with `ls`: a `--no-decide` photo that
-    /// later errored has no decision at all but its JPEG is still sitting
-    /// there, and a keeper that was moved away is not awaiting anyone.
-    #[test]
-    fn review_list_follows_the_folder() {
-        let m = mem();
-        let mut excluded = rec("/a.jpg", STATUS_PLACED);
-        excluded.decision = Some(Decision::Exclude.as_str().into());
-        excluded.out_path = Some("/out/review/20240714-143022_aaaaaaaa.jpg".into());
-        // A no-decide pass placed it, then a run with a broken model errored on
-        // it. Neither the decision nor `placed` describes this row any more.
-        let mut failed = rec("/b.jpg", STATUS_ERROR);
-        failed.error = Some("http status: 400".into());
-        failed.out_path = Some("/out/review/20240714-143023_bbbbbbbb.jpg".into());
-        // Same prefix, different folder.
-        let mut elsewhere = rec("/c.jpg", STATUS_PLACED);
-        elsewhere.decision = Some(Decision::Review.as_str().into());
-        elsewhere.out_path = Some("/out/reviewer/20240714-143024_cccccccc.jpg".into());
-        // A kept error copy lives in the errors folder, not here.
-        let mut kept = rec("/d.jpg", STATUS_ERROR);
-        kept.out_path = Some("/out/errors/20240714-143025_dddddddd.jpg".into());
-        // Duplicates have no output at all.
-        let dup = rec("/e.jpg", STATUS_DUP_EXACT);
-        for r in [&excluded, &failed, &elsewhere, &kept, &dup] {
-            m.upsert(r).unwrap();
-        }
+    // A brand-new path with no row gets the failure inserted instead.
+    m.mark_error(&rec("/brand-new.jpg", STATUS_ERROR)).unwrap();
+    assert_eq!(
+      m.get("/brand-new.jpg").unwrap().unwrap().status,
+      STATUS_ERROR
+    );
+  }
 
-        let list = m
-            .review_list(Path::new("/out/review/"), 10, DecisionFilter::Any)
-            .unwrap();
-        let paths: Vec<&str> = list.iter().map(|r| r.src_path.as_str()).collect();
-        assert_eq!(paths, vec!["/a.jpg", "/b.jpg"]);
-        // The limit still applies on top of the prefix.
-        assert_eq!(
-            m.review_list(Path::new("/out/review"), 1, DecisionFilter::Any)
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    /// Filtering by decision is how an operator separates the confident
-    /// exclusions from the ones the model actually asked for help with.
-    #[test]
-    fn review_list_can_narrow_to_one_decision() {
-        let m = mem();
-        let mut excluded = rec("/a.jpg", STATUS_PLACED);
-        excluded.decision = Some(Decision::Exclude.as_str().into());
-        excluded.out_path = Some("/out/review/20240714-143022_aaaaaaaa.jpg".into());
-        let mut unsure = rec("/b.jpg", STATUS_PLACED);
-        unsure.decision = Some(Decision::Review.as_str().into());
-        unsure.out_path = Some("/out/review/20240714-143023_bbbbbbbb.jpg".into());
-        let mut undecided = rec("/c.jpg", STATUS_PLACED);
-        undecided.out_path = Some("/out/review/20240714-143024_cccccccc.jpg".into());
-        for r in [&excluded, &unsure, &undecided] {
-            m.upsert(r).unwrap();
-        }
-        let dir = Path::new("/out/review");
-        let srcs = |filter| {
-            m.review_list(dir, 10, filter)
-                .unwrap()
-                .iter()
-                .map(|r| r.src_path.clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(srcs(DecisionFilter::Is("exclude")), vec!["/a.jpg"]);
-        assert_eq!(srcs(DecisionFilter::Is("review")), vec!["/b.jpg"]);
-        assert_eq!(srcs(DecisionFilter::Undecided), vec!["/c.jpg"]);
-        assert_eq!(srcs(DecisionFilter::Any).len(), 3);
-        // A decision nothing in the folder has is an empty list, not an error.
-        assert!(srcs(DecisionFilter::Is("keep")).is_empty());
-    }
-
-    #[test]
-    fn mark_error_keeps_previous_result() {
-        let m = mem();
-        let mut placed = rec("/a.jpg", STATUS_PLACED);
-        placed.sha256 = Some("deadbeef".into());
-        placed.phash = Some("a1b2c3d4e5f60708".into());
-        placed.decision = Some("keep".into());
-        placed.out_path = Some("/out/20240714-143022_a1b2c3d4.jpg".into());
-        placed.out_bytes = 4242;
-        m.upsert(&placed).unwrap();
-
-        let mut failed = rec("/a.jpg", STATUS_ERROR);
-        failed.size = 999;
-        failed.error = Some("model unreachable".into());
-        m.mark_error(&failed).unwrap();
-
-        let r = m.get("/a.jpg").unwrap().unwrap();
-        assert_eq!(r.status, STATUS_ERROR);
-        assert_eq!(r.error.as_deref(), Some("model unreachable"));
-        assert_eq!(r.size, 999, "the row should track the file as seen now");
-        // The earlier output still exists on disk, so the row must still point at it.
-        assert_eq!(r.out_path.as_deref(), placed.out_path.as_deref());
-        assert_eq!(r.out_bytes, 4242);
-        assert_eq!(r.sha256.as_deref(), Some("deadbeef"));
-        assert_eq!(r.phash.as_deref(), Some("a1b2c3d4e5f60708"));
-
-        // A kept JPEG in the errors folder takes over. The old output is gone
-        // (that is why this photo was being reprocessed), so the row has to
-        // point at the copy or the next attempt cannot clean it up.
-        let mut failed = rec("/a.jpg", STATUS_ERROR);
-        failed.out_path = Some("/out/errors/20240714-143022_a1b2c3d4.jpg".into());
-        m.mark_error(&failed).unwrap();
-        assert_eq!(
-            m.get("/a.jpg").unwrap().unwrap().out_path.as_deref(),
-            Some("/out/errors/20240714-143022_a1b2c3d4.jpg")
-        );
-
-        // A brand-new path with no row gets the failure inserted instead.
-        m.mark_error(&rec("/brand-new.jpg", STATUS_ERROR)).unwrap();
-        assert_eq!(
-            m.get("/brand-new.jpg").unwrap().unwrap().status,
-            STATUS_ERROR
-        );
-    }
-
-    #[test]
-    fn opens_a_database_written_before_out_bytes() {
-        // Simulate an older manifest: the column is absent until `open` adds it.
-        let dir = std::env::temp_dir().join(format!(
-            "pc-migrate-{}-{}",
-            std::process::id(),
-            naming::now_secs()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("db.sqlite3");
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
+  #[test]
+  fn opens_a_database_written_before_out_bytes() {
+    // Simulate an older manifest: the column is absent until `open` adds it.
+    let dir = std::env::temp_dir().join(format!(
+      "pc-migrate-{}-{}",
+      std::process::id(),
+      naming::now_secs()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("db.sqlite3");
+    {
+      let conn = Connection::open(&path).unwrap();
+      conn.execute_batch(
                 "CREATE TABLE photos (
                    id INTEGER PRIMARY KEY, src_path TEXT NOT NULL UNIQUE,
                    size INTEGER NOT NULL DEFAULT 0, mtime_ns INTEGER NOT NULL DEFAULT 0,
@@ -657,11 +695,11 @@ mod tests {
                  INSERT INTO photos (src_path, status, ingested_at) VALUES ('/old.jpg', 'placed', 0);",
             )
             .unwrap();
-        }
-        let m = Manifest::open(&path).unwrap();
-        let r = m.get("/old.jpg").unwrap().unwrap();
-        assert_eq!(r.out_bytes, 0);
-        drop(m);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
+    let m = Manifest::open(&path).unwrap();
+    let r = m.get("/old.jpg").unwrap().unwrap();
+    assert_eq!(r.out_bytes, 0);
+    drop(m);
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
 }

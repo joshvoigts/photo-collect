@@ -45,252 +45,256 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
-    pub paths: Paths,
-    pub model: Model,
-    pub dedup: Dedup,
-    pub output: Output,
-    pub workers: Workers,
+  pub paths: Paths,
+  pub model: Model,
+  pub dedup: Dedup,
+  pub output: Output,
+  pub workers: Workers,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Paths {
-    /// The roots to pull photos from, scanned recursively and never modified.
-    /// Several are one library: the dedup index is shared, so the same photo
-    /// under two roots is a duplicate like any other copy.
-    ///
-    /// Accepts a bare string, which is how this key was spelled when there
-    /// could only be one root.
-    #[serde(alias = "source", deserialize_with = "one_or_many")]
-    pub sources: Vec<PathBuf>,
-    #[serde(rename = "final")]
-    pub final_dir: Option<PathBuf>,
-    pub review: Option<PathBuf>,
-    /// Where photos that are out of the library live: the model's confident
-    /// exclusions and the ones a human vetoed. The manifest's `decision`
-    /// records which of the two it was. Required, because the tool writes
-    /// here, unlike `errors`.
-    ///
-    /// Accepts the old `reject` key, which named the folder when only a human
-    /// could put things in it.
-    #[serde(alias = "reject")]
-    pub exclude: Option<PathBuf>,
-    /// JPEGs of photos that failed, kept so a human can see what broke. Unlike
-    /// the other paths this one is optional: without it a failure leaves only a
-    /// manifest row.
-    pub errors: Option<PathBuf>,
+  /// The roots to pull photos from, scanned recursively and never modified.
+  /// Several are one library: the dedup index is shared, so the same photo
+  /// under two roots is a duplicate like any other copy.
+  ///
+  /// Accepts a bare string, which is how this key was spelled when there
+  /// could only be one root.
+  #[serde(alias = "source", deserialize_with = "one_or_many")]
+  pub sources: Vec<PathBuf>,
+  #[serde(rename = "final")]
+  pub final_dir: Option<PathBuf>,
+  pub review: Option<PathBuf>,
+  /// Where photos that are out of the library live: the model's confident
+  /// exclusions and the ones a human vetoed. The manifest's `decision`
+  /// records which of the two it was. Required, because the tool writes
+  /// here, unlike `errors`.
+  ///
+  /// Accepts the old `reject` key, which named the folder when only a human
+  /// could put things in it.
+  #[serde(alias = "reject")]
+  pub exclude: Option<PathBuf>,
+  /// JPEGs of photos that failed, kept so a human can see what broke. Unlike
+  /// the other paths this one is optional: without it a failure leaves only a
+  /// manifest row.
+  pub errors: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Model {
-    pub url: Option<String>,
-    /// Sent as the request's `model`. llama-server's OpenAI-compatible layer
-    /// rejects a request that omits it, and never looks at the value.
-    pub name: String,
-    pub review_lo: f64,
-    pub review_hi: f64,
-    pub keep_threshold: f64,
+  pub url: Option<String>,
+  /// Sent as the request's `model`. llama-server's OpenAI-compatible layer
+  /// rejects a request that omits it, and never looks at the value.
+  pub name: String,
+  pub review_lo: f64,
+  pub review_hi: f64,
+  pub keep_threshold: f64,
 }
 
 impl Default for Model {
-    fn default() -> Self {
-        Self {
-            url: None,
-            name: "d1-2B".into(),
-            review_lo: 0.35,
-            review_hi: 0.65,
-            keep_threshold: 0.5,
-        }
+  fn default() -> Self {
+    Self {
+      url: None,
+      name: "d1-2B".into(),
+      review_lo: 0.35,
+      review_hi: 0.65,
+      keep_threshold: 0.5,
     }
+  }
 }
 
 /// What to do with perceptual near-duplicates (bursts, re-encodes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NearPolicy {
-    /// Keep the first photo seen, record the rest in the manifest, write nothing.
-    #[default]
-    Skip,
-    /// Process and place every photo; near-duplicates are flagged in the manifest.
-    Keep,
+  /// Keep the first photo seen, record the rest in the manifest, write nothing.
+  #[default]
+  Skip,
+  /// Process and place every photo; near-duplicates are flagged in the manifest.
+  Keep,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Dedup {
-    pub near: NearPolicy,
-    pub near_threshold: u32,
+  pub near: NearPolicy,
+  pub near_threshold: u32,
 }
 
 impl Default for Dedup {
-    fn default() -> Self {
-        Self {
-            near: NearPolicy::Skip,
-            near_threshold: 6,
-        }
+  fn default() -> Self {
+    Self {
+      near: NearPolicy::Skip,
+      near_threshold: 6,
     }
+  }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Output {
-    pub long_side: u32,
-    pub quality: u8,
-    /// Photos whose long side is below this are not worth keeping: they are
-    /// thumbnails, icons, and web-sized copies. Judged on the original, before
-    /// the resize, so a 4000px photo is never small. 0 keeps every size.
-    pub min_long_side: u32,
+  pub long_side: u32,
+  pub quality: u8,
+  /// Photos whose long side is below this are not worth keeping: they are
+  /// thumbnails, icons, and web-sized copies. Judged on the original, before
+  /// the resize, so a 4000px photo is never small. 0 keeps every size.
+  pub min_long_side: u32,
 }
 
 impl Default for Output {
-    fn default() -> Self {
-        Self {
-            long_side: 2048,
-            quality: 92,
-            min_long_side: 640,
-        }
+  fn default() -> Self {
+    Self {
+      long_side: 2048,
+      quality: 92,
+      min_long_side: 640,
     }
+  }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Workers {
-    pub count: Option<usize>,
+  pub count: Option<usize>,
 }
 
 /// A key that takes either one value or a list of them, so the old
 /// `source = "..."` and the new `sources = [...]` are one field rather than two
 /// that could disagree about which roots exist.
-fn one_or_many<'de, D: Deserializer<'de>>(d: D) -> StdResult<Vec<PathBuf>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany {
-        One(PathBuf),
-        Many(Vec<PathBuf>),
-    }
-    Ok(match OneOrMany::deserialize(d)? {
-        OneOrMany::One(one) => vec![one],
-        OneOrMany::Many(many) => many,
-    })
+fn one_or_many<'de, D: Deserializer<'de>>(
+  d: D,
+) -> StdResult<Vec<PathBuf>, D::Error> {
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum OneOrMany {
+    One(PathBuf),
+    Many(Vec<PathBuf>),
+  }
+  Ok(match OneOrMany::deserialize(d)? {
+    OneOrMany::One(one) => vec![one],
+    OneOrMany::Many(many) => many,
+  })
 }
 
 impl Config {
-    /// Reject nonsense once, here, rather than turning a typo into thousands of
-    /// identical per-file errors: `long_side = 0` yields a zero-sized resize and
-    /// `quality = 0` fails the JPEG encoder, on every single photo.
-    pub fn validate(&self) -> Result<()> {
-        if !(1..=8192).contains(&self.output.long_side) {
-            bail!(
-                "[output] long_side must be between 1 and 8192, got {}",
-                self.output.long_side
-            );
-        }
-        if !(1..=100).contains(&self.output.quality) {
-            bail!(
-                "[output] quality must be between 1 and 100, got {}",
-                self.output.quality
-            );
-        }
-        // Not compared against `long_side`: the floor is about what the original
-        // is, and demanding 2048px originals is a legitimate (if harsh) choice.
-        if self.output.min_long_side > 8192 {
-            bail!(
-                "[output] min_long_side must be 0 (off) to 8192, got {}",
-                self.output.min_long_side
-            );
-        }
-        if self.dedup.near_threshold > 64 {
-            bail!(
+  /// Reject nonsense once, here, rather than turning a typo into thousands of
+  /// identical per-file errors: `long_side = 0` yields a zero-sized resize and
+  /// `quality = 0` fails the JPEG encoder, on every single photo.
+  pub fn validate(&self) -> Result<()> {
+    if !(1..=8192).contains(&self.output.long_side) {
+      bail!(
+        "[output] long_side must be between 1 and 8192, got {}",
+        self.output.long_side
+      );
+    }
+    if !(1..=100).contains(&self.output.quality) {
+      bail!(
+        "[output] quality must be between 1 and 100, got {}",
+        self.output.quality
+      );
+    }
+    // Not compared against `long_side`: the floor is about what the original
+    // is, and demanding 2048px originals is a legitimate (if harsh) choice.
+    if self.output.min_long_side > 8192 {
+      bail!(
+        "[output] min_long_side must be 0 (off) to 8192, got {}",
+        self.output.min_long_side
+      );
+    }
+    if self.dedup.near_threshold > 64 {
+      bail!(
                 "[dedup] near_threshold is a Hamming distance out of 64 bits, got {}",
                 self.dedup.near_threshold
             );
-        }
-        let m = &self.model;
-        // An inverted band silently never fires, so nothing would ever be reviewed.
-        if !(0.0..=1.0).contains(&m.review_lo)
-            || !(0.0..=1.0).contains(&m.review_hi)
-            || m.review_lo > m.review_hi
-        {
-            bail!(
+    }
+    let m = &self.model;
+    // An inverted band silently never fires, so nothing would ever be reviewed.
+    if !(0.0..=1.0).contains(&m.review_lo)
+      || !(0.0..=1.0).contains(&m.review_hi)
+      || m.review_lo > m.review_hi
+    {
+      bail!(
                 "[model] review_lo/review_hi need 0 <= review_lo <= review_hi <= 1, got {} and {}",
                 m.review_lo,
                 m.review_hi
             );
-        }
-        if !(0.0..=1.0).contains(&m.keep_threshold) {
-            bail!(
-                "[model] keep_threshold must be between 0 and 1, got {}",
-                m.keep_threshold
-            );
-        }
-        if let Some(url) = &m.url {
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                bail!("[model] url must start with http:// or https://, got {url}");
-            }
-        }
-        // llama-server answers a request without a model name with a bare 400,
-        // which looks like a broken server rather than a broken config.
-        if m.name.trim().is_empty() {
-            bail!("[model] name must not be empty: llama-server rejects requests without one");
-        }
-        Ok(())
     }
+    if !(0.0..=1.0).contains(&m.keep_threshold) {
+      bail!(
+        "[model] keep_threshold must be between 0 and 1, got {}",
+        m.keep_threshold
+      );
+    }
+    if let Some(url) = &m.url {
+      if !(url.starts_with("http://") || url.starts_with("https://"))
+      {
+        bail!("[model] url must start with http:// or https://, got {url}");
+      }
+    }
+    // llama-server answers a request without a model name with a bare 400,
+    // which looks like a broken server rather than a broken config.
+    if m.name.trim().is_empty() {
+      bail!("[model] name must not be empty: llama-server rejects requests without one");
+    }
+    Ok(())
+  }
 }
 
 /// xdg 3 resolves `HOME` itself (falling back to the same directory as
 /// `std::env::home_dir`), so this cannot fail.
 pub fn xdg_dirs() -> BaseDirectories {
-    BaseDirectories::with_prefix(APP)
+  BaseDirectories::with_prefix(APP)
 }
 
 /// $XDG_CONFIG_HOME/photo-collect/config.toml (or the --config override).
 /// Parent directories are created.
 pub fn config_path(override_path: Option<&Path>) -> Result<PathBuf> {
-    if let Some(p) = override_path {
-        return Ok(p.to_path_buf());
-    }
-    Ok(xdg_dirs().place_config_file(CONFIG_FILE)?)
+  if let Some(p) = override_path {
+    return Ok(p.to_path_buf());
+  }
+  Ok(xdg_dirs().place_config_file(CONFIG_FILE)?)
 }
 
 /// $XDG_STATE_HOME/photo-collect/db.sqlite3 — the manifest.
 /// App-prefixed so a generic "db.sqlite3" cannot collide with other apps.
 pub fn state_path() -> Result<PathBuf> {
-    Ok(xdg_dirs().place_state_file(STATE_FILE)?)
+  Ok(xdg_dirs().place_state_file(STATE_FILE)?)
 }
 
 /// Load the config; a missing file yields defaults.
 pub fn load(path: &Path) -> Result<Config> {
-    if !path.exists() {
-        return Ok(Config::default());
-    }
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+  if !path.exists() {
+    return Ok(Config::default());
+  }
+  let text = std::fs::read_to_string(path)
+    .with_context(|| format!("reading {}", path.display()))?;
+  toml::from_str(&text)
+    .with_context(|| format!("parsing {}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+  use super::*;
 
-    #[test]
-    fn defaults_are_sane() {
-        let c = Config::default();
-        assert_eq!(c.model.name, "d1-2B");
-        assert_eq!(c.model.review_lo, 0.35);
-        assert_eq!(c.model.review_hi, 0.65);
-        assert_eq!(c.model.keep_threshold, 0.5);
-        assert_eq!(c.dedup.near, NearPolicy::Skip);
-        assert_eq!(c.dedup.near_threshold, 6);
-        assert_eq!(c.output.long_side, 2048);
-        assert_eq!(c.output.quality, 92);
-        assert_eq!(c.output.min_long_side, 640);
-    }
+  #[test]
+  fn defaults_are_sane() {
+    let c = Config::default();
+    assert_eq!(c.model.name, "d1-2B");
+    assert_eq!(c.model.review_lo, 0.35);
+    assert_eq!(c.model.review_hi, 0.65);
+    assert_eq!(c.model.keep_threshold, 0.5);
+    assert_eq!(c.dedup.near, NearPolicy::Skip);
+    assert_eq!(c.dedup.near_threshold, 6);
+    assert_eq!(c.output.long_side, 2048);
+    assert_eq!(c.output.quality, 92);
+    assert_eq!(c.output.min_long_side, 640);
+  }
 
-    #[test]
-    fn parses_a_full_config() {
-        let c: Config = toml::from_str(
-            r#"
+  #[test]
+  fn parses_a_full_config() {
+    let c: Config = toml::from_str(
+      r#"
             [paths]
             sources = ["/a", "/a2"]
             final = "/b/final"
@@ -309,73 +313,77 @@ mod tests {
             [workers]
             count = 4
             "#,
-        )
-        .unwrap();
-        assert_eq!(
-            c.paths.sources,
-            vec![PathBuf::from("/a"), PathBuf::from("/a2")]
-        );
-        assert_eq!(c.paths.final_dir.unwrap(), PathBuf::from("/b/final"));
-        assert_eq!(c.paths.review.unwrap(), PathBuf::from("/b/review"));
-        assert_eq!(c.paths.exclude.unwrap(), PathBuf::from("/b/exclude"));
-        assert_eq!(c.paths.errors.unwrap(), PathBuf::from("/b/errors"));
-        assert_eq!(c.model.url.unwrap(), "http://host:8080");
-        assert_eq!(c.model.name, "q8-alias");
-        assert_eq!(c.dedup.near, NearPolicy::Keep);
-        assert_eq!(c.dedup.near_threshold, 10);
-        assert_eq!(c.output.long_side, 1024);
-        assert_eq!(c.output.quality, 85);
-        assert_eq!(c.workers.count, Some(4));
-    }
+    )
+    .unwrap();
+    assert_eq!(
+      c.paths.sources,
+      vec![PathBuf::from("/a"), PathBuf::from("/a2")]
+    );
+    assert_eq!(c.paths.final_dir.unwrap(), PathBuf::from("/b/final"));
+    assert_eq!(c.paths.review.unwrap(), PathBuf::from("/b/review"));
+    assert_eq!(c.paths.exclude.unwrap(), PathBuf::from("/b/exclude"));
+    assert_eq!(c.paths.errors.unwrap(), PathBuf::from("/b/errors"));
+    assert_eq!(c.model.url.unwrap(), "http://host:8080");
+    assert_eq!(c.model.name, "q8-alias");
+    assert_eq!(c.dedup.near, NearPolicy::Keep);
+    assert_eq!(c.dedup.near_threshold, 10);
+    assert_eq!(c.output.long_side, 1024);
+    assert_eq!(c.output.quality, 85);
+    assert_eq!(c.workers.count, Some(4));
+  }
 
-    #[test]
-    fn rejects_unknown_keys() {
-        assert!(toml::from_str::<Config>("[paths]\nsourse = \"/a\"").is_err());
-    }
+  #[test]
+  fn rejects_unknown_keys() {
+    assert!(
+      toml::from_str::<Config>("[paths]\nsourse = \"/a\"").is_err()
+    );
+  }
 
-    /// `reject` was the folder's name while only a human could put a photo in
-    /// it; an existing config should keep working rather than demand an edit.
-    #[test]
-    fn the_old_reject_key_still_names_the_exclude_folder() {
-        let c: Config = toml::from_str("[paths]\nreject = \"/b/reject\"").unwrap();
-        assert_eq!(c.paths.exclude.unwrap(), PathBuf::from("/b/reject"));
-    }
+  /// `reject` was the folder's name while only a human could put a photo in
+  /// it; an existing config should keep working rather than demand an edit.
+  #[test]
+  fn the_old_reject_key_still_names_the_exclude_folder() {
+    let c: Config =
+      toml::from_str("[paths]\nreject = \"/b/reject\"").unwrap();
+    assert_eq!(c.paths.exclude.unwrap(), PathBuf::from("/b/reject"));
+  }
 
-    /// `source` was the key's name while only one root could be given; an
-    /// existing config should keep working rather than demand an edit.
-    #[test]
-    fn the_old_single_source_key_still_names_a_root() {
-        let c: Config = toml::from_str("[paths]\nsource = \"/a\"").unwrap();
-        assert_eq!(c.paths.sources, vec![PathBuf::from("/a")]);
-    }
+  /// `source` was the key's name while only one root could be given; an
+  /// existing config should keep working rather than demand an edit.
+  #[test]
+  fn the_old_single_source_key_still_names_a_root() {
+    let c: Config =
+      toml::from_str("[paths]\nsource = \"/a\"").unwrap();
+    assert_eq!(c.paths.sources, vec![PathBuf::from("/a")]);
+  }
 
-    #[test]
-    fn default_config_parses() {
-        let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
-        assert!(c.paths.sources.is_empty());
-    }
+  #[test]
+  fn default_config_parses() {
+    let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+    assert!(c.paths.sources.is_empty());
+  }
 
-    #[test]
-    fn defaults_validate() {
-        Config::default().validate().unwrap();
-    }
+  #[test]
+  fn defaults_validate() {
+    Config::default().validate().unwrap();
+  }
 
-    #[test]
-    fn nonsense_config_is_rejected_up_front() {
-        let cases = [
-            "[output]\nlong_side = 0",
-            "[output]\nquality = 0",
-            "[output]\nquality = 101",
-            "[dedup]\nnear_threshold = 65",
-            "[model]\nreview_lo = 0.9\nreview_hi = 0.1", // band could never fire
-            "[model]\nkeep_threshold = 2.0",
-            "[model]\nurl = \"192.0.2.50:8080\"",
-            "[model]\nname = \"  \"", // llama-server would answer with a bare 400
-        ];
-        for case in cases {
-            let c: Config = toml::from_str(case).unwrap();
-            let err = c.validate().unwrap_err().to_string();
-            assert!(!err.is_empty(), "expected {case:?} to be rejected");
-        }
+  #[test]
+  fn nonsense_config_is_rejected_up_front() {
+    let cases = [
+      "[output]\nlong_side = 0",
+      "[output]\nquality = 0",
+      "[output]\nquality = 101",
+      "[dedup]\nnear_threshold = 65",
+      "[model]\nreview_lo = 0.9\nreview_hi = 0.1", // band could never fire
+      "[model]\nkeep_threshold = 2.0",
+      "[model]\nurl = \"192.0.2.50:8080\"",
+      "[model]\nname = \"  \"", // llama-server would answer with a bare 400
+    ];
+    for case in cases {
+      let c: Config = toml::from_str(case).unwrap();
+      let err = c.validate().unwrap_err().to_string();
+      assert!(!err.is_empty(), "expected {case:?} to be rejected");
     }
+  }
 }
