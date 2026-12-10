@@ -1,6 +1,6 @@
 # photo-collect — plan
 
-One binary that walks a photo library, turns every new photo into a 2048px JPEG (oriented, EXIF stripped), dedupes by content and perceptual hash, asks d1-2B three yes/no questions over `llama-server`'s `/v1/systemone`, files keepers into a flat folder and everything else into a review folder. Incremental and resumable via a SQLite manifest. Originals are only ever read, never copied or modified, so the destination drive only ever holds the converted JPEGs.
+One binary that walks a photo library, turns every new photo into a 2048px JPEG (oriented, EXIF stripped), dedupes by content and perceptual hash, asks d1-2B three yes/no questions over `llama-server`'s `/v1/systemone`, files keepers into a flat folder, exclusions into an exclude folder, and everything still undecided into a review folder. Incremental and resumable via a SQLite manifest. Originals are only ever read, never copied or modified, so the destination drive only ever holds the converted JPEGs.
 
 Status: scaffolded and compiling; see README for usage. Open items at the bottom.
 
@@ -74,7 +74,9 @@ Response is `P(true)` per question, zero generated tokens, one forward pass. Dec
 
 - any probability in the review band `[0.35, 0.65]` -> **review**
 - else **keep** if `p_keep >= 0.5 and p_sensitive < 0.5 and p_blur < 0.5`, else **exclude**
-- **keep** -> `final/` (the flat folder); **review** and **exclude** -> `review/`
+- **keep** -> `final/` (the flat folder); **exclude** -> `exclude/`; **review** and undecided -> `review/`
+
+`exclude/` is out of the library, whoever decided: the model's confident exclusions and any photo a human vetoes. The `decision` column still says which of the two it was. `review/` therefore holds only open questions, and every reason is derived from the stored probabilities rather than recorded — `photo-collect review` prints `exclude(blur)` from `p_blur`.
 
 Because all three probabilities are stored per photo, re-thresholding after calibration is a manifest query, not a model re-run.
 
@@ -88,7 +90,7 @@ CREATE TABLE photos (
   src_path TEXT NOT NULL UNIQUE,
   size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
   sha256 TEXT, phash TEXT, format TEXT, taken_at TEXT,
-  status TEXT NOT NULL,        -- placed | dup_exact | dup_near | unsupported | error | gone
+  status TEXT NOT NULL,        -- placed | dup_exact | dup_near | unsupported | error | gone | excluded
   decision TEXT,               -- keep | review | exclude
   p_keep REAL, p_sensitive REAL, p_blur REAL,
   near_of TEXT, near_dist INTEGER,
@@ -103,7 +105,7 @@ CREATE TABLE photos (
 
 `xdg` crate. Config: `$XDG_CONFIG_HOME/photo-collect/config.toml` (written by `photo-collect init`, all keys commented with the operator's actual paths). State: `$XDG_STATE_HOME/photo-collect/db.sqlite3`. CLI flags (`--source`, `--final`, `--review`, `--server`, `--model`, `--workers`) override the file. Unknown config keys are rejected so typos surface immediately.
 
-Keys: `[paths] source/final/review`, `[model] url/name/review_lo/review_hi/keep_threshold`, `[dedup] near/near_threshold`, `[output] long_side/quality`, `[workers] count`.
+Keys: `[paths] source/final/review/exclude/errors`, `[model] url/name/review_lo/review_hi/keep_threshold`, `[dedup] near/near_threshold`, `[output] long_side/quality`, `[workers] count`.
 
 ## Crates (all pure Rust, single binary, no system dependencies)
 
@@ -128,10 +130,10 @@ Keys: `[paths] source/final/review`, `[model] url/name/review_lo/review_hi/keep_
 
 ## Resolved decisions
 
-1. Runs on macOS and Linux; source, final, and review folders all configurable via config file and CLI flags.
+1. Runs on macOS and Linux; source, final, review, and exclude folders all configurable via config file and CLI flags.
 2. Near-dup policy: default `skip` (keep first of a burst, record the rest, nothing deleted); `keep` available as config.
 3. Review workflow: manual file moves for MVP; no `promote` command yet.
-4. Layout: `final/` flat keepers + `review/` + SQLite manifest under XDG state.
+4. Layout: `final/` flat keepers + `review/` + `exclude/` + SQLite manifest under XDG state.
 5. No CR3/X-Trans support needed.
 6. HEIC behind a cargo feature — on by default since the library needs it; `--no-default-features` for builds that get distributed.
 7. RAW behind a cargo feature — **off** by default (`--features raw`) using `rawler` (pure Rust, LGPL-2.1, active, the dnglab lineage). Off by default because it is a heavy dependency and copyleft; the default build stays pure Rust, static, and license-clean.

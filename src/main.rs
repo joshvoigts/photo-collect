@@ -41,12 +41,13 @@ enum Cmd {
         /// Flat folder for keepers
         #[arg(long = "final")]
         final_dir: Option<PathBuf>,
-        /// Folder for photos the model excluded or was unsure about
+        /// Folder for photos the model was unsure about, plus undecided ones
         #[arg(long)]
         review: Option<PathBuf>,
-        /// Folder a human moves photos into to reject them
+        /// Folder for photos that are out of the library: the model's
+        /// exclusions, plus any photo you move there yourself
         #[arg(long)]
-        reject: Option<PathBuf>,
+        exclude: Option<PathBuf>,
         /// Folder for converted copies of photos that failed; optional
         #[arg(long)]
         errors: Option<PathBuf>,
@@ -104,7 +105,7 @@ fn main() -> Result<()> {
             source,
             final_dir,
             review,
-            reject,
+            exclude,
             errors,
             server,
             model,
@@ -123,8 +124,8 @@ fn main() -> Result<()> {
             if review.is_some() {
                 cfg.paths.review = review;
             }
-            if reject.is_some() {
-                cfg.paths.reject = reject;
+            if exclude.is_some() {
+                cfg.paths.exclude = exclude;
             }
             if errors.is_some() {
                 cfg.paths.errors = errors;
@@ -242,7 +243,7 @@ fn main() -> Result<()> {
             let m = Manifest::open(&config::state_path()?)?;
             let rows = m.review_list(&review_dir, limit.unwrap_or(50), filter)?;
             if rows.is_empty() {
-                println!("nothing in review ({})", review_dir.display());
+                println!("nothing in {}", review_dir.display());
                 return Ok(());
             }
             for r in &rows {

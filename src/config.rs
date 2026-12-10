@@ -14,8 +14,8 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 [paths]
 # source = "/mnt/share/path/to/photos"   # originals; scanned recursively, never modified
 # final  = "/mnt/usb/photos/final"       # keepers, one flat folder
-# review = "/mnt/usb/photos/review"      # awaiting a human: excluded, uncertain, or undecided
-# reject = "/mnt/usb/photos/reject"      # move a photo here to say no, for good
+# review = "/mnt/usb/photos/review"      # awaiting a human: unsure, or undecided
+# exclude = "/mnt/usb/photos/exclude"    # out of the library: the model's no, or yours
 # errors = "/mnt/usb/photos/errors"      # converted copies of photos that failed; optional
 
 [model]
@@ -55,9 +55,15 @@ pub struct Paths {
     #[serde(rename = "final")]
     pub final_dir: Option<PathBuf>,
     pub review: Option<PathBuf>,
-    /// Where a human moves a photo to say no. Optional: without it, moving
-    /// files between folders has no meaning and only `check` reports.
-    pub reject: Option<PathBuf>,
+    /// Where photos that are out of the library live: the model's confident
+    /// exclusions and the ones a human vetoed. The manifest's `decision`
+    /// records which of the two it was. Required, because the tool writes
+    /// here, unlike `errors`.
+    ///
+    /// Accepts the old `reject` key, which named the folder when only a human
+    /// could put things in it.
+    #[serde(alias = "reject")]
+    pub exclude: Option<PathBuf>,
     /// JPEGs of photos that failed, kept so a human can see what broke. Unlike
     /// the other paths this one is optional: without it a failure leaves only a
     /// manifest row.
@@ -248,7 +254,7 @@ mod tests {
             source = "/a"
             final = "/b/final"
             review = "/b/review"
-            reject = "/b/reject"
+            exclude = "/b/exclude"
             errors = "/b/errors"
             [model]
             url = "http://host:8080"
@@ -267,7 +273,7 @@ mod tests {
         assert_eq!(c.paths.source.unwrap(), PathBuf::from("/a"));
         assert_eq!(c.paths.final_dir.unwrap(), PathBuf::from("/b/final"));
         assert_eq!(c.paths.review.unwrap(), PathBuf::from("/b/review"));
-        assert_eq!(c.paths.reject.unwrap(), PathBuf::from("/b/reject"));
+        assert_eq!(c.paths.exclude.unwrap(), PathBuf::from("/b/exclude"));
         assert_eq!(c.paths.errors.unwrap(), PathBuf::from("/b/errors"));
         assert_eq!(c.model.url.unwrap(), "http://host:8080");
         assert_eq!(c.model.name, "q8-alias");
@@ -281,6 +287,14 @@ mod tests {
     #[test]
     fn rejects_unknown_keys() {
         assert!(toml::from_str::<Config>("[paths]\nsourse = \"/a\"").is_err());
+    }
+
+    /// `reject` was the folder's name while only a human could put a photo in
+    /// it; an existing config should keep working rather than demand an edit.
+    #[test]
+    fn the_old_reject_key_still_names_the_exclude_folder() {
+        let c: Config = toml::from_str("[paths]\nreject = \"/b/reject\"").unwrap();
+        assert_eq!(c.paths.exclude.unwrap(), PathBuf::from("/b/reject"));
     }
 
     #[test]

@@ -3,8 +3,8 @@ use crate::decide::{self, Decision};
 use crate::decode;
 use crate::decode::Format;
 use crate::manifest::{
-    HashIndex, Manifest, Record, STATUS_DUP_EXACT, STATUS_DUP_NEAR, STATUS_ERROR, STATUS_GONE,
-    STATUS_PLACED, STATUS_REJECTED, STATUS_UNSUPPORTED,
+    HashIndex, Manifest, Record, STATUS_DUP_EXACT, STATUS_DUP_NEAR, STATUS_ERROR, STATUS_EXCLUDED,
+    STATUS_GONE, STATUS_PLACED, STATUS_UNSUPPORTED,
 };
 use crate::naming;
 use crate::phash;
@@ -77,6 +77,7 @@ struct Ctx<'a> {
     counters: &'a Counters,
     final_dir: &'a Path,
     review_dir: &'a Path,
+    exclude_dir: &'a Path,
     /// Absent when `[paths].errors` is unset; failures then leave no file.
     errors_dir: Option<&'a Path>,
     /// Output names handed out this run, so two workers cannot both settle on
@@ -92,7 +93,7 @@ struct Ctx<'a> {
 enum Folder {
     Final,
     Review,
-    Reject,
+    Exclude,
 }
 
 /// The gesture a folder move amounts to.
@@ -100,8 +101,8 @@ enum Folder {
 pub enum MoveKind {
     /// Now in `final/`: accepted.
     Accept,
-    /// Now in `reject/`: no, for good.
-    Reject,
+    /// Now in `exclude/`: out of the library, for good.
+    Exclude,
     /// Now in `review/`: back to the human.
     Reopen,
 }
@@ -110,7 +111,7 @@ impl MoveKind {
     pub fn verb(self) -> &'static str {
         match self {
             MoveKind::Accept => "accept",
-            MoveKind::Reject => "reject",
+            MoveKind::Exclude => "exclude",
             MoveKind::Reopen => "reopen",
         }
     }
@@ -160,8 +161,8 @@ impl Audit {
 struct Dirs {
     final_dir: PathBuf,
     review_dir: PathBuf,
-    /// Absent when `[paths].reject` is unset: no folder, no reject gesture.
-    reject_dir: Option<PathBuf>,
+    /// Where excluded photos live, whoever excluded them.
+    exclude_dir: PathBuf,
     /// Absent when `[paths].errors` is unset: failures then leave no file.
     errors_dir: Option<PathBuf>,
 }
@@ -181,10 +182,15 @@ impl Dirs {
             .review
             .as_ref()
             .context("no review directory: set [paths].review or pass --review")?;
+        let exclude_dir = cfg
+            .paths
+            .exclude
+            .as_ref()
+            .context("no exclude directory: set [paths].exclude or pass --exclude")?;
         Ok(Self {
             final_dir: canonical(final_dir),
             review_dir: canonical(review_dir),
-            reject_dir: cfg.paths.reject.as_deref().map(canonical),
+            exclude_dir: canonical(exclude_dir),
             errors_dir: cfg.paths.errors.as_deref().map(canonical),
         })
     }
@@ -201,7 +207,7 @@ impl Dirs {
         Ok(Self {
             final_dir: canonical(&self.final_dir),
             review_dir: canonical(&self.review_dir),
-            reject_dir: self.reject_dir.as_deref().map(canonical),
+            exclude_dir: canonical(&self.exclude_dir),
             errors_dir: self.errors_dir.as_deref().map(canonical),
         })
     }
@@ -209,16 +215,16 @@ impl Dirs {
     fn present(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(self.final_dir.as_path())
             .chain(std::iter::once(self.review_dir.as_path()))
-            .chain(self.reject_dir.as_deref())
+            .chain(std::iter::once(self.exclude_dir.as_path()))
             .chain(self.errors_dir.as_deref())
     }
 
-    /// Where `name` lives now, if anywhere. A rejection outranks a copy left
+    /// Where `name` lives now, if anywhere. An exclusion outranks a copy left
     /// behind in another folder, then acceptance, then the queue.
     fn locate(&self, name: &str) -> Option<(Folder, PathBuf)> {
-        use Folder::{Final, Reject, Review};
+        use Folder::{Exclude, Final, Review};
         let candidates = [
-            (Reject, self.reject_dir.as_deref()),
+            (Exclude, Some(self.exclude_dir.as_path())),
             (Final, Some(self.final_dir.as_path())),
             (Review, Some(self.review_dir.as_path())),
         ];
@@ -250,9 +256,9 @@ fn audit(dirs: &Dirs, manifest: &Manifest) -> Result<Audit> {
         // Every claimed name counts as known, whatever the row's status, so a
         // row that points at `errors/` does not report its own file as stray.
         known.insert(name.clone());
-        // Only placed and rejected rows have a folder-decided state. An error
+        // Only placed and excluded rows have a folder-decided state. An error
         // row's copy is wherever the failure left it, which is already right.
-        if r.status != STATUS_PLACED && r.status != STATUS_REJECTED {
+        if r.status != STATUS_PLACED && r.status != STATUS_EXCLUDED {
             continue;
         }
         let Some((folder, path)) = dirs.locate(&name) else {
@@ -263,7 +269,9 @@ fn audit(dirs: &Dirs, manifest: &Manifest) -> Result<Audit> {
         };
         let out_path = path.to_string_lossy().into_owned();
         let (kind, status, decision) = match folder {
-            Folder::Reject => (MoveKind::Reject, STATUS_REJECTED, r.decision.clone()),
+            // The decision is left alone, so `decision` keeps saying who put
+            // the photo here: `exclude` for the model, anything else for you.
+            Folder::Exclude => (MoveKind::Exclude, STATUS_EXCLUDED, r.decision.clone()),
             Folder::Final => (
                 MoveKind::Accept,
                 STATUS_PLACED,
@@ -272,12 +280,15 @@ fn audit(dirs: &Dirs, manifest: &Manifest) -> Result<Audit> {
             Folder::Review => (
                 MoveKind::Reopen,
                 STATUS_PLACED,
-                // A keeper dragged back here means "look again". Anything else
-                // keeps the call it already had, including "no decision yet".
+                // A keeper dragged back here means "look again"; the row keeps
+                // that opinion. Anything else is a call someone now doubts, so
+                // it goes back to undecided and the next run asks the model
+                // again — which is the whole point of dragging it out of
+                // `exclude/`.
                 if r.decision.as_deref() == Some(Decision::Keep.as_str()) {
                     Some(Decision::Review.as_str().to_string())
                 } else {
-                    r.decision.clone()
+                    None
                 },
             ),
         };
@@ -361,10 +372,10 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
     if opts.dry_run {
         if !report.moves.is_empty() {
             println!(
-                "would apply {} folder moves (accept {} · reject {} · reopen {})",
+                "would apply {} folder moves (accept {} · exclude {} · reopen {})",
                 report.moves.len(),
                 report.count(MoveKind::Accept),
-                report.count(MoveKind::Reject),
+                report.count(MoveKind::Exclude),
                 report.count(MoveKind::Reopen),
             );
         }
@@ -379,9 +390,9 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
         }
         if !report.moves.is_empty() {
             println!(
-                "folders: accept {} · reject {} · reopen {}",
+                "folders: accept {} · exclude {} · reopen {}",
                 report.count(MoveKind::Accept),
-                report.count(MoveKind::Reject),
+                report.count(MoveKind::Exclude),
                 report.count(MoveKind::Reopen),
             );
         }
@@ -494,6 +505,7 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
         let agent = agent.clone();
         let final_dir = dirs.final_dir.clone();
         let review_dir = dirs.review_dir.clone();
+        let exclude_dir = dirs.exclude_dir.clone();
         let errors_dir = dirs.errors_dir.clone();
         handles.push(std::thread::spawn(move || {
             let ctx = Ctx {
@@ -504,6 +516,7 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
                 counters: &counters,
                 final_dir: &final_dir,
                 review_dir: &review_dir,
+                exclude_dir: &exclude_dir,
                 errors_dir: errors_dir.as_deref(),
                 claimed: &claimed,
                 no_decide: opts.no_decide,
@@ -564,7 +577,7 @@ fn needs_processing(row: Option<&Record>, f: &Found, opts: Options) -> bool {
             // again: outputs get moved or deleted by hand, and the manifest has
             // no other way to notice, since "placed" is otherwise terminal.
             STATUS_PLACED => (r.decision.is_none() && !opts.no_decide) || output_missing(r),
-            // Duplicates, unsupported files, and rejected photos stay as they
+            // Duplicates, unsupported files, and excluded photos stay as they
             // are: nothing will place them any differently.
             _ => false,
         },
@@ -810,12 +823,10 @@ fn process_one(
         (Some(d), Some(p))
     };
 
-    let dir = match decision {
-        Some(Decision::Keep) => ctx.final_dir,
-        // Excluded, unsure, and undecided all wait for a human. Undecided means
-        // a --no-decide pass got here; the next run with a model configured
-        // reprocesses it (see `needs_processing`).
-        _ => ctx.review_dir,
+    let dir = match place_for(decision) {
+        Place::Final => ctx.final_dir,
+        Place::Review => ctx.review_dir,
+        Place::Exclude => ctx.exclude_dir,
     };
     let out_path = write_output(dir, previous, &stem, &jpeg, ctx.claimed)?;
     let out_bytes = jpeg.len() as i64;
@@ -855,6 +866,26 @@ fn process_one(
         None => {}
     }
     Ok(Some(out_path))
+}
+
+/// Which folder a decided photo's JPEG goes in. Excluded and unsure both wait
+/// on a human, but in different folders: `exclude/` is out of the library until
+/// someone disagrees, `review/` is the queue of decisions still owed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Final,
+    Review,
+    Exclude,
+}
+
+fn place_for(decision: Option<Decision>) -> Place {
+    match decision {
+        Some(Decision::Keep) => Place::Final,
+        Some(Decision::Exclude) => Place::Exclude,
+        // Unsure, or a --no-decide pass that got this far: the next run with a
+        // model configured reprocesses it (see `needs_processing`).
+        Some(Decision::Review) | None => Place::Review,
+    }
 }
 
 fn encode_jpeg(img: RgbImage, quality: u8) -> Result<Vec<u8>> {
@@ -1047,14 +1078,26 @@ mod tests {
         assert!(!needs_processing(Some(&placed), &found(1, 1), DECIDING));
     }
 
-    /// A rejection is terminal: no pass places the photo again, not a retry and
-    /// not a --no-decide run. That is what makes "no" mean no.
+    /// An exclusion is terminal: no pass places the photo again, not a retry and
+    /// not a --no-decide run. That is what makes "no" mean no, and what makes
+    /// deleting from `exclude/` stick.
     #[test]
-    fn a_rejected_photo_is_never_processed_again() {
-        let rejected = row(STATUS_REJECTED, 1, 1);
+    fn an_excluded_photo_is_never_processed_again() {
+        let excluded = row(STATUS_EXCLUDED, 1, 1);
         for opts in [DECIDING, RETRYING, SKIPPING_DECISIONS] {
-            assert!(!needs_processing(Some(&rejected), &found(1, 1), opts));
+            assert!(!needs_processing(Some(&excluded), &found(1, 1), opts));
         }
+    }
+
+    /// The one routing rule the folders rest on. `exclude/` and `review/` both
+    /// wait on a human, so the difference is not "decided or not" but "someone
+    /// already said no" against "the question is still open".
+    #[test]
+    fn decisions_route_to_three_folders() {
+        assert_eq!(place_for(Some(Decision::Keep)), Place::Final);
+        assert_eq!(place_for(Some(Decision::Exclude)), Place::Exclude);
+        assert_eq!(place_for(Some(Decision::Review)), Place::Review);
+        assert_eq!(place_for(None), Place::Review);
     }
 
     /// Files recorded as unsupported by a build without HEIC should be retried
@@ -1103,11 +1146,13 @@ mod tests {
         let src = TempDir::new("src");
         let fin = TempDir::new("fin");
         let rev = TempDir::new("rev");
+        let exc = TempDir::new("exc");
         let state = TempDir::new("state");
 
         let s = src.0.join("s");
         let f = fin.0.join("f");
         let r = rev.0.join("r");
+        let x = exc.0.join("x");
         std::fs::create_dir_all(&s).unwrap();
 
         make_jpeg(&s.join("a.jpg"), 0);
@@ -1119,7 +1164,7 @@ mod tests {
                 source: Some(s.clone()),
                 final_dir: Some(f.clone()),
                 review: Some(r.clone()),
-                reject: None,
+                exclude: Some(x.clone()),
                 errors: None,
             },
             ..Default::default()
@@ -1230,13 +1275,13 @@ mod tests {
             let src = TempDir::new(&format!("{tag}-src"));
             let fin = TempDir::new(&format!("{tag}-fin"));
             let rev = TempDir::new(&format!("{tag}-rev"));
-            let rej = TempDir::new(&format!("{tag}-rej"));
+            let exc = TempDir::new(&format!("{tag}-exc"));
             let err = TempDir::new(&format!("{tag}-err"));
             let state = TempDir::new(&format!("{tag}-state"));
             let s = src.0.join("s");
             let f = fin.0.join("f");
             let r = rev.0.join("r");
-            let x = rej.0.join("x");
+            let x = exc.0.join("x");
             let e = err.0.join("e");
             for d in [&s, &f, &r, &x, &e] {
                 std::fs::create_dir_all(d).unwrap();
@@ -1249,7 +1294,7 @@ mod tests {
                 x: std::fs::canonicalize(&x).unwrap(),
                 e: std::fs::canonicalize(&e).unwrap(),
                 db: state.0.join("db.sqlite3"),
-                _dirs: (src, fin, rev, rej, err, state),
+                _dirs: (src, fin, rev, exc, err, state),
             }
         }
 
@@ -1259,7 +1304,7 @@ mod tests {
                     source: Some(self.s.clone()),
                     final_dir: Some(self.f.clone()),
                     review: Some(self.r.clone()),
-                    reject: Some(self.x.clone()),
+                    exclude: Some(self.x.clone()),
                     errors: Some(self.e.clone()),
                 },
                 // One worker: the order files are handled in stops depending on
@@ -1479,8 +1524,13 @@ mod tests {
             Some("keep"),
             "final/ means accepted"
         );
-        let rejected = m.get(&key(&fx, "b.jpg")).unwrap().unwrap();
-        assert_eq!(rejected.status, STATUS_REJECTED);
+        let vetoed = m.get(&key(&fx, "b.jpg")).unwrap().unwrap();
+        assert_eq!(vetoed.status, STATUS_EXCLUDED);
+        assert_eq!(
+            vetoed.decision.as_deref(),
+            None,
+            "nothing had decided b, so dropping it into exclude/ is the first call"
+        );
 
         assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 1);
         assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 1);
@@ -1491,7 +1541,7 @@ mod tests {
     }
 
     /// Every folder is a gesture, and the gestures are reversible: a keeper can
-    /// be sent back to the queue, and a rejection can be undone by moving the
+    /// be sent back to the queue, and an exclusion can be undone by moving the
     /// file back where it came from.
     #[test]
     fn folder_moves_are_reversible() {
@@ -1516,23 +1566,32 @@ mod tests {
 
         move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.x);
         run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
-        assert_eq!(m.get(&a).unwrap().unwrap().status, STATUS_REJECTED);
+        let vetoed = m.get(&a).unwrap().unwrap();
+        assert_eq!(vetoed.status, STATUS_EXCLUDED);
+        assert_eq!(
+            vetoed.decision.as_deref(),
+            Some("review"),
+            "out of the library, and the manifest still says who had second thoughts"
+        );
 
         move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.r);
         run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
         let undone = m.get(&a).unwrap().unwrap();
         assert_eq!(undone.status, STATUS_PLACED);
-        assert_eq!(undone.decision.as_deref(), Some("review"));
+        // Back to undecided, so the next run with a model asks about it again
+        // rather than the row sitting in review/ with an opinion nobody shares.
+        assert_eq!(undone.decision.as_deref(), None);
         assert_eq!(std::fs::read_dir(&fx.r).unwrap().count(), 1);
         assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 0);
     }
 
-    /// A rejection is about the contents, so it outlives the JPEG: `reject/`
-    /// can be emptied to reclaim space and the no still stands.
+    /// An exclusion is about the contents, so it outlives the JPEG: `exclude/`
+    /// can be emptied to reclaim space and the no still stands. That is what
+    /// makes deleting from that folder mean "confirmed", not "lost".
     #[test]
-    fn a_deleted_reject_keeps_its_rejection() {
-        let fx = Fixture::new("rejectgone");
+    fn a_deleted_exclusion_keeps_its_exclusion() {
+        let fx = Fixture::new("exclude-gone");
         make_jpeg(&fx.s.join("a.jpg"), 0);
         run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
         move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.x);
@@ -1545,13 +1604,13 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .status,
-            STATUS_REJECTED
+            STATUS_EXCLUDED
         );
 
         std::fs::remove_file(out_path_of(&fx, "a.jpg")).unwrap();
         let again = run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
 
-        assert_eq!(again.todo, 0, "a rejection is terminal, file or no file");
+        assert_eq!(again.todo, 0, "an exclusion is terminal, file or no file");
         assert_eq!(
             Manifest::open(&fx.db)
                 .unwrap()
@@ -1559,7 +1618,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .status,
-            STATUS_REJECTED
+            STATUS_EXCLUDED
         );
         assert!(std::fs::read_dir(&fx.r).unwrap().next().is_none());
         assert!(std::fs::read_dir(&fx.f).unwrap().next().is_none());

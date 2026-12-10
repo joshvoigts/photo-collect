@@ -13,9 +13,10 @@ pub const STATUS_DUP_NEAR: &str = "dup_near";
 pub const STATUS_UNSUPPORTED: &str = "unsupported";
 pub const STATUS_ERROR: &str = "error";
 pub const STATUS_GONE: &str = "gone";
-/// A human said no. Terminal: nothing re-places it, and it survives both the
-/// loss of its JPEG and the loss of the original.
-pub const STATUS_REJECTED: &str = "rejected";
+/// The photo is out of the library, whether the model excluded it or a human
+/// vetoed it — `decision` says which. Terminal: nothing re-places it, and it
+/// survives both the loss of its JPEG and the loss of the original.
+pub const STATUS_EXCLUDED: &str = "excluded";
 
 /// One manifest row. Used for both inserts and reads.
 #[derive(Debug, Clone, Default)]
@@ -133,6 +134,9 @@ impl Manifest {
                 "ALTER TABLE photos ADD COLUMN out_bytes INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
+        // `rejected` was this state's name while only a human could reach it.
+        // The folder and the meaning both widened, so the value follows.
+        conn.execute_batch("UPDATE photos SET status = 'excluded' WHERE status = 'rejected';")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -260,7 +264,7 @@ impl Manifest {
     }
 
     /// Mark rows under `root` whose source file vanished as `gone`. Outputs
-    /// are never deleted; this only records reality in the manifest. Rejected
+    /// are never deleted; this only records reality in the manifest. Excluded
     /// rows are skipped: that decision is about the contents, so it outlives
     /// the original.
     pub fn mark_gone(&self, root: &str, seen: &[String]) -> Result<usize> {
@@ -271,7 +275,7 @@ impl Manifest {
         let mut stmt =
             conn.prepare("SELECT src_path FROM photos WHERE status != ?1 AND status != ?2")?;
         let paths: Vec<String> = stmt
-            .query_map(params![STATUS_GONE, STATUS_REJECTED], |r| r.get(0))?
+            .query_map(params![STATUS_GONE, STATUS_EXCLUDED], |r| r.get(0))?
             .filter_map(|r| r.ok())
             .collect();
         let mut n = 0;
