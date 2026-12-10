@@ -46,6 +46,9 @@ pub fn format_for_ext(path: &Path) -> Option<Format> {
 /// A decoded, oriented, resized image plus whatever EXIF date we found.
 pub struct Decoded {
     pub image: RgbImage,
+    /// The original's dimensions, after orientation and before the resize, so a
+    /// size floor judges the photo that was taken rather than the copy we make.
+    pub size: (u32, u32),
     /// Raw EXIF `DateTimeOriginal`/`DateTime` value, e.g. "2024:07:14 14:30:22".
     pub exif_date: Option<String>,
 }
@@ -59,8 +62,10 @@ pub fn decode(path: &Path, bytes: &[u8], long_side: u32) -> Result<Decoded> {
         Format::Heic => decode_heic(bytes)?,
         Format::Raw => decode_raw(bytes)?,
     };
+    let size = (img.width(), img.height());
     Ok(Decoded {
         image: fit(img, long_side),
+        size,
         exif_date,
     })
 }

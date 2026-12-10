@@ -68,6 +68,8 @@ You never need SQL to correct the tool. Move a JPEG and the folder it ends up in
 
 The tool writes three of these. A model exclusion goes to `exclude/`, and so does a photo you drag there; `decision` is what still tells them apart — `exclude` means the model said no, anything else means you did. `errors/` is the one folder you can put a file in and have nothing decided. The rest are yours.
 
+One exclusion the tool makes without asking anyone: a photo whose long side is under `[output].min_long_side` (default 640, judged on the original before any resize; 0 turns the rule off) is a thumbnail or a web-sized copy, not a photograph worth keeping. It goes to `exclude/` with `status=excluded`, no `decision` at all, and `too small: 600x800` in `error` — the reason shows up next to the file when you list the folder. Being excluded by rule means it is never terminal in the sense of a bad call: move it to `review/` and the next run looks at it again.
+
 Moves are read at the start of the next `ingest`, before it works out what to process, and the model's probabilities are left untouched — `decision` and `p_keep` disagreeing is how you see where you overruled it. The gestures are reversible: `final → review` sends a keeper back to the queue, and `exclude → review` un-decides the row, so the next run asks the model about a photo you disagreed with.
 
 Two rules that follow from this:

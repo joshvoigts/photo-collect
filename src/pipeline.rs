@@ -38,6 +38,8 @@ pub struct Summary {
     pub keep: usize,
     pub review: usize,
     pub exclude: usize,
+    /// Photos excluded by the size floor, before the model was asked.
+    pub too_small: usize,
     pub errors: usize,
     /// Failures that left a JPEG behind in the errors folder.
     pub error_jpegs: usize,
@@ -51,6 +53,7 @@ struct Counters {
     keep: AtomicUsize,
     review: AtomicUsize,
     exclude: AtomicUsize,
+    too_small: AtomicUsize,
     errors: AtomicUsize,
     error_jpegs: AtomicUsize,
 }
@@ -528,10 +531,11 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_multiple_of(100) || n == total {
                     println!(
-                        "[{n}/{total}] placed={} dup_exact={} dup_near={} keep={} review={} exclude={} errors={}",
+                        "[{n}/{total}] placed={} dup_exact={} dup_near={} small={} keep={} review={} exclude={} errors={}",
                         counters.placed.load(Ordering::Relaxed),
                         counters.dup_exact.load(Ordering::Relaxed),
                         counters.dup_near.load(Ordering::Relaxed),
+                        counters.too_small.load(Ordering::Relaxed),
                         counters.keep.load(Ordering::Relaxed),
                         counters.review.load(Ordering::Relaxed),
                         counters.exclude.load(Ordering::Relaxed),
@@ -552,6 +556,7 @@ pub fn run(cfg: &Config, opts: Options, state_path: &Path) -> Result<Summary> {
     summary.keep = counters.keep.load(Ordering::Relaxed);
     summary.review = counters.review.load(Ordering::Relaxed);
     summary.exclude = counters.exclude.load(Ordering::Relaxed);
+    summary.too_small = counters.too_small.load(Ordering::Relaxed);
     summary.errors = counters.errors.load(Ordering::Relaxed);
     summary.error_jpegs = counters.error_jpegs.load(Ordering::Relaxed);
     Ok(summary)
@@ -731,12 +736,22 @@ fn process_one(
     }
 
     let decoded = decode::decode(&f.path, &bytes, ctx.cfg.output.long_side)?;
+    // Judged on the original, before the resize, so shrinking a photo to fit
+    // `long_side` never makes it look small. Panos and tall scans pass: the
+    // long side is the measure of whether there is enough picture left.
+    let (w, h_px) = decoded.size;
+    let too_small = ctx.cfg.output.min_long_side > 0 && w.max(h_px) < ctx.cfg.output.min_long_side;
+
     let img = decoded.image;
     let h = phash::phash(&img);
     let phash_hex = format!("{h:016x}");
 
-    // Near-duplicate check, atomic with inserting ourselves.
-    let near = {
+    // Near-duplicate check, atomic with inserting ourselves. An undersized
+    // photo stays out of the index: a full-size copy of the same shot must not
+    // be filed as a duplicate of something that was never kept.
+    let near = if too_small {
+        None
+    } else {
         let mut idx = ctx.index.lock().unwrap_or_else(|e| e.into_inner());
         let best = idx
             .near
@@ -748,36 +763,38 @@ fn process_one(
         // reprocess would otherwise grow the index by one hash per run.
         idx.near.retain(|(_, other)| other != key);
         idx.near.push((h, key.to_string()));
-        best.filter(|(d, _)| (*d as u64) <= ctx.cfg.dedup.near_threshold as u64)
-    };
-    if let Some((dist, src)) = &near {
-        if ctx.cfg.dedup.near == NearPolicy::Skip {
-            let rec = Record {
-                src_path: key.into(),
-                size: f.size,
-                mtime_ns: f.mtime_ns,
-                sha256: Some(sha),
-                phash: Some(phash_hex),
-                format: Some(format.as_str().into()),
-                taken_at: None,
-                status: STATUS_DUP_NEAR.into(),
-                decision: None,
-                p_keep: None,
-                p_sensitive: None,
-                p_blur: None,
-                near_of: Some(src.clone()),
-                near_dist: Some(*dist as i64),
-                out_path: None,
-                out_bytes: 0,
-                error: None,
-            };
-            ctx.manifest.upsert(&rec)?;
-            ctx.counters.dup_near.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
+        let near = best.filter(|(d, _)| (*d as u64) <= ctx.cfg.dedup.near_threshold as u64);
+        drop(idx);
+        if let Some((dist, src)) = &near {
+            if ctx.cfg.dedup.near == NearPolicy::Skip {
+                let rec = Record {
+                    src_path: key.into(),
+                    size: f.size,
+                    mtime_ns: f.mtime_ns,
+                    sha256: Some(sha),
+                    phash: Some(phash_hex),
+                    format: Some(format.as_str().into()),
+                    taken_at: None,
+                    status: STATUS_DUP_NEAR.into(),
+                    decision: None,
+                    p_keep: None,
+                    p_sensitive: None,
+                    p_blur: None,
+                    near_of: Some(src.clone()),
+                    near_dist: Some(*dist as i64),
+                    out_path: None,
+                    out_bytes: 0,
+                    error: None,
+                };
+                ctx.manifest.upsert(&rec)?;
+                ctx.counters.dup_near.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            // NearPolicy::Keep falls through; the near-duplicate is placed like
+            // any other photo and flagged in its row.
         }
-        // NearPolicy::Keep falls through; the near-duplicate is placed like
-        // any other photo and flagged in its row.
-    }
+        near
+    };
 
     let jpeg = encode_jpeg(img, ctx.cfg.output.quality)?;
 
@@ -791,8 +808,11 @@ fn process_one(
     let stem = naming::output_stem(&stamp, h);
     let taken_at = format!("{}-{}", stamp.0, stamp.1);
 
-    let (decision, probs) = if ctx.no_decide {
-        (None, None)
+    // The decision, and the note when the tool spoke instead of the model.
+    let (decision, probs, note) = if too_small {
+        (None, None, Some(format!("too small: {w}x{h_px}")))
+    } else if ctx.no_decide {
+        (None, None, None)
     } else {
         let url = ctx
             .cfg
@@ -820,13 +840,23 @@ fn process_one(
             ctx.cfg.model.review_hi,
             ctx.cfg.model.keep_threshold,
         );
-        (Some(d), Some(p))
+        (Some(d), Some(p), None)
     };
 
-    let dir = match place_for(decision) {
-        Place::Final => ctx.final_dir,
-        Place::Review => ctx.review_dir,
-        Place::Exclude => ctx.exclude_dir,
+    // A photo below the size floor is excluded by rule rather than by a
+    // decision, which is why `note` exists and `decision` stays empty.
+    let place = if too_small {
+        Place::Exclude
+    } else {
+        place_for(decision)
+    };
+    let (dir, status) = match place {
+        Place::Final => (ctx.final_dir, STATUS_PLACED),
+        Place::Review => (ctx.review_dir, STATUS_PLACED),
+        // Out of the library, so the row is terminal the moment it is written:
+        // an exclusion that comes back when its file is deleted is only half a
+        // decision.
+        Place::Exclude => (ctx.exclude_dir, STATUS_EXCLUDED),
     };
     let out_path = write_output(dir, previous, &stem, &jpeg, ctx.claimed)?;
     let out_bytes = jpeg.len() as i64;
@@ -836,10 +866,13 @@ fn process_one(
         size: f.size,
         mtime_ns: f.mtime_ns,
         sha256: Some(sha),
-        phash: Some(phash_hex),
+        // An undersized photo stores no perceptual hash: the dedup index is
+        // built from every row that has one, and it would then turn away the
+        // full-size copy of the same shot as a duplicate of this.
+        phash: if too_small { None } else { Some(phash_hex) },
         format: Some(format.as_str().into()),
         taken_at: Some(taken_at),
-        status: STATUS_PLACED.into(),
+        status: status.into(),
         decision: decision.map(|d| d.as_str().to_string()),
         p_keep: probs.map(|p| p.keep),
         p_sensitive: probs.map(|p| p.sensitive),
@@ -848,11 +881,14 @@ fn process_one(
         near_dist: near.as_ref().map(|(d, _)| *d as i64),
         out_path: Some(out_path.to_string_lossy().into_owned()),
         out_bytes,
-        error: None,
+        error: note,
     };
     ctx.manifest.upsert(&rec)?;
 
     ctx.counters.placed.fetch_add(1, Ordering::Relaxed);
+    if too_small {
+        ctx.counters.too_small.fetch_add(1, Ordering::Relaxed);
+    }
     match decision {
         Some(Decision::Keep) => {
             ctx.counters.keep.fetch_add(1, Ordering::Relaxed);
@@ -1110,10 +1146,70 @@ mod tests {
         );
     }
 
+    /// A photo under the size floor is out without anyone being asked: no
+    /// probabilities, the size recorded in `error`, and the JPEG in `exclude/`.
+    /// The JPEG matters — it is what a human looks at before emptying the
+    /// folder, and emptying it is what confirms the call.
+    #[test]
+    fn a_photo_under_the_size_floor_is_excluded_without_the_model() {
+        let fx = Fixture::new("small");
+        make_jpeg_sized(&fx.s.join("tiny.jpg"), 0, 40);
+        let mut cfg = fx.config();
+        cfg.output.min_long_side = 64;
+        // A dead server: reaching the model for this photo would be an error, so
+        // a clean exclusion proves the floor ran first.
+        cfg.model.url = Some("http://127.0.0.1:1".into());
+
+        let summary = run(&cfg, DECIDING, &fx.db).unwrap();
+        assert_eq!(summary.too_small, 1);
+        assert_eq!(summary.errors, 0, "the floor ran before the model");
+
+        let r = Manifest::open(&fx.db)
+            .unwrap()
+            .get(&key(&fx, "tiny.jpg"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.status, STATUS_EXCLUDED);
+        assert_eq!(r.decision, None, "a rule is not a decision");
+        assert_eq!(r.error.as_deref(), Some("too small: 40x40"));
+        // No perceptual hash, or the next run's index would turn away the
+        // full-size copy of the same shot as a duplicate.
+        assert_eq!(r.phash, None);
+        let out = PathBuf::from(r.out_path.expect("an output path"));
+        assert_eq!(out.parent(), Some(fx.x.as_path()));
+        assert!(out.exists());
+
+        // Terminal: a second run does not reconsider it.
+        let again = run(&cfg, DECIDING, &fx.db).unwrap();
+        assert_eq!(again.todo, 0);
+        assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 1);
+    }
+
+    /// The same shot at full size must not be written off as a duplicate of the
+    /// thumbnail that was excluded first.
+    #[test]
+    fn an_excluded_thumbnail_does_not_claim_the_copy_at_full_size() {
+        let fx = Fixture::new("tiny-then-big");
+        let mut cfg = fx.config();
+        cfg.output.min_long_side = 64;
+        make_jpeg_sized(&fx.s.join("tiny.jpg"), 0, 40);
+        assert_eq!(run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap().too_small, 1);
+
+        make_jpeg_sized(&fx.s.join("big.jpg"), 0, 96);
+        let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+        assert_eq!(summary.dup_near, 0, "the thumbnail is not a keeper");
+        assert_eq!(summary.placed, 1);
+        assert_eq!(std::fs::read_dir(&fx.r).unwrap().count(), 1);
+    }
+
     /// Write a 96x96 JPEG whose content depends on `mode`, so distinct modes
     /// produce perceptually distinct images.
     fn make_jpeg(path: &Path, mode: u8) {
-        let (w, h) = (96u32, 96u32);
+        make_jpeg_sized(path, mode, 96);
+    }
+
+    fn make_jpeg_sized(path: &Path, mode: u8, side: u32) {
+        let (w, h) = (side, side);
         let img = RgbImage::from_fn(w, h, |x, y| {
             match mode {
                 0 => image::Rgb([((x * 255) / w) as u8, 40, 200]), // horizontal gradient
@@ -1170,6 +1266,7 @@ mod tests {
             ..Default::default()
         };
         cfg.output.long_side = 32; // force a resize from 96px
+        cfg.output.min_long_side = 0; // test images are smaller than any sane floor
         let db = state.0.join("db.sqlite3");
 
         // The dry run must not populate the output dirs.
@@ -1313,6 +1410,8 @@ mod tests {
                 ..Default::default()
             };
             cfg.output.long_side = 32;
+            // Fixtures are 96px square, which is under any real size floor.
+            cfg.output.min_long_side = 0;
             cfg
         }
     }

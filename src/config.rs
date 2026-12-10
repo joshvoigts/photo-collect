@@ -33,6 +33,7 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 [output]
 # long_side = 2048                       # resize so the long side is at most this many pixels
 # quality = 92                           # JPEG quality (90-92 is visually lossless)
+# min_long_side = 640                    # under this many pixels on the long side, exclude it; 0 keeps every size
 
 # [workers]
 # count = 8                              # omitted or 0 = one per CPU
@@ -126,6 +127,10 @@ impl Default for Dedup {
 pub struct Output {
     pub long_side: u32,
     pub quality: u8,
+    /// Photos whose long side is below this are not worth keeping: they are
+    /// thumbnails, icons, and web-sized copies. Judged on the original, before
+    /// the resize, so a 4000px photo is never small. 0 keeps every size.
+    pub min_long_side: u32,
 }
 
 impl Default for Output {
@@ -133,6 +138,7 @@ impl Default for Output {
         Self {
             long_side: 2048,
             quality: 92,
+            min_long_side: 640,
         }
     }
 }
@@ -158,6 +164,14 @@ impl Config {
             bail!(
                 "[output] quality must be between 1 and 100, got {}",
                 self.output.quality
+            );
+        }
+        // Not compared against `long_side`: the floor is about what the original
+        // is, and demanding 2048px originals is a legitimate (if harsh) choice.
+        if self.output.min_long_side > 8192 {
+            bail!(
+                "[output] min_long_side must be 0 (off) to 8192, got {}",
+                self.output.min_long_side
             );
         }
         if self.dedup.near_threshold > 64 {
@@ -244,6 +258,7 @@ mod tests {
         assert_eq!(c.dedup.near_threshold, 6);
         assert_eq!(c.output.long_side, 2048);
         assert_eq!(c.output.quality, 92);
+        assert_eq!(c.output.min_long_side, 640);
     }
 
     #[test]

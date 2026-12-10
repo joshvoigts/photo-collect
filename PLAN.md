@@ -78,6 +78,8 @@ Response is `P(true)` per question, zero generated tokens, one forward pass. Dec
 
 `exclude/` is out of the library, whoever decided: the model's confident exclusions and any photo a human vetoes. The `decision` column still says which of the two it was. `review/` therefore holds only open questions, and every reason is derived from the stored probabilities rather than recorded — `photo-collect review` prints `exclude(blur)` from `p_blur`.
 
+Before the model is asked, a size floor catches thumbnails and web-sized copies: a photo whose long side is under `[output].min_long_side` goes straight to `exclude/` with no `decision` and `too small: WxH` in `error`. Judged on the original, before the resize, so nothing big is ever called small. It also stays out of the perceptual index — a full-size copy of the same shot must not be turned away as a duplicate of a photo that was never kept.
+
 Because all three probabilities are stored per photo, re-thresholding after calibration is a manifest query, not a model re-run.
 
 ## Manifest (SQLite, `rusqlite` bundled)

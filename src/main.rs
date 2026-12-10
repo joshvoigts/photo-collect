@@ -152,7 +152,7 @@ fn main() -> Result<()> {
             if !dry_run {
                 println!(
                     "scanned {} · queued {} · placed {} (keep {} · review {} · exclude {}) · \
-                     dup_exact {} · dup_near {} · errors {} ({} jpegs kept) · gone {}",
+                     dup_exact {} · dup_near {} · small {} · errors {} ({} jpegs kept) · gone {}",
                     s.scanned,
                     s.todo,
                     s.placed,
@@ -161,6 +161,7 @@ fn main() -> Result<()> {
                     s.exclude,
                     s.dup_exact,
                     s.dup_near,
+                    s.too_small,
                     s.errors,
                     s.error_jpegs,
                     s.gone,
@@ -257,14 +258,22 @@ fn main() -> Result<()> {
                             .unwrap_or_else(|| p.to_string())
                     })
                     .unwrap_or_default();
+                // `error` carries why a row got no decision (a size floor, a
+                // failed request), which is otherwise invisible in a folder.
+                let note = r
+                    .error
+                    .as_deref()
+                    .map(|e| format!("  [{e}]"))
+                    .unwrap_or_default();
                 println!(
-                    "{:<28} {:<22} keep={:<5} sensitive={:<5} blur={:<5} <- {}",
+                    "{:<28} {:<22} keep={:<5} sensitive={:<5} blur={:<5} <- {}{}",
                     name,
                     why(r, &cfg.model),
                     opt1(r.p_keep),
                     opt1(r.p_sensitive),
                     opt1(r.p_blur),
                     r.src_path,
+                    note,
                 );
             }
         }
@@ -275,7 +284,13 @@ fn main() -> Result<()> {
 /// The decision and the questions behind it, e.g. `exclude(blur)`.
 fn why(r: &Record, model: &config::Model) -> String {
     let Some(decision) = r.decision.as_deref() else {
-        return "?".into();
+        // No decision and no probabilities means the tool spoke, not the model:
+        // the size floor is the only rule that does that today.
+        return if r.status == manifest::STATUS_EXCLUDED {
+            "excluded".into()
+        } else {
+            "?".into()
+        };
     };
     // Every placed row records all three or none of them.
     let (Some(keep), Some(sensitive), Some(blur)) = (r.p_keep, r.p_sensitive, r.p_blur) else {
