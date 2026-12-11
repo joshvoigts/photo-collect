@@ -82,6 +82,19 @@ pub fn stamp(
   })
 }
 
+/// Whether a stored `taken_at` is exactly what the mtime fallback would have
+/// written for this file — which is how a row says, with no column recording it,
+/// that its timestamp came from the filesystem rather than from EXIF.
+///
+/// The one place that question is asked, because two things derive from the
+/// answer: the offset the library votes on, and which rows a session's span may
+/// be measured across. A photo *with* EXIF whose stamp happens to land on the
+/// same second as its mtime is classed with the fallback and positioned
+/// identically either way; it only loses its vote on the offset.
+pub fn from_fallback(stored: &str, mtime_ns: i64) -> bool {
+  stored == taken_at(&stamp(None, mtime_ns))
+}
+
 /// The one-string spelling the manifest keeps in `photos.taken_at`, and the one
 /// session ids are taken from.
 pub fn taken_at(stamp: &(String, String)) -> String {
@@ -248,6 +261,21 @@ mod tests {
       epoch_from_taken_at("20240714-143022"),
       Some(1_720_967_422)
     );
+  }
+
+  /// Which clock a stored stamp came from — the one test both the offset vote
+  /// and a session's span now rely on.
+  #[test]
+  fn a_row_that_matches_the_fallback_admits_it_has_no_exif() {
+    let ns = 1_720_967_422_000_000_000_i64; // 2024-07-14 14:30:22 UTC
+    assert!(from_fallback("20240714-143022", ns));
+    // The same instant five hours east, off a camera that stamps local time: a
+    // different family, and the grouping treats it as one.
+    assert!(!from_fallback("20240714-193022", ns));
+    // A few seconds of shutter-to-write drift is enough to separate the two,
+    // which is why the offset vote buckets rather than compares exactly.
+    assert!(!from_fallback("20240714-143022", ns + 2_000_000_000));
+    assert!(!from_fallback("sometime in june", ns));
   }
 
   /// A stored stamp is data, not a promise: junk has to come back as `None`

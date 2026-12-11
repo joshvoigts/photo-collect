@@ -62,8 +62,7 @@ impl<'a> Point<'a> {
       taken_at,
       raw: naming::epoch_from_taken_at(taken_at),
       mtime,
-      from_mtime: taken_at
-        == naming::taken_at(&naming::stamp(None, mtime_ns)),
+      from_mtime: naming::from_fallback(taken_at, mtime_ns),
     }
   }
 
@@ -791,6 +790,43 @@ mod tests {
       (next_day.placed, next_day.grouped, next_day.sessions_total),
       (5, 5, 1)
     );
+  }
+
+  /// The span is measured on the clock the id is spelled on. `taken_at` mixes
+  /// two clocks, and with the library's offset to the west the mtime family sits
+  /// *ahead* of the camera's, so a maximum taken across the whole session printed
+  /// a forty-minute evening as a five-hour one.
+  #[test]
+  fn a_mixed_clock_session_prints_the_span_of_its_own_clock() {
+    let m = Manifest::open(Path::new(":memory:")).unwrap();
+    // 18:00–18:40 UTC off a camera five hours behind UTC, so the faces read
+    // 13:00 to 13:40, plus one scanned print at 18:05 UTC whose only clock is
+    // its mtime — and whose name therefore sorts after every camera frame.
+    let b = naming::epoch_from_taken_at("20240615-180000").unwrap();
+    for i in 0..5 {
+      let (s, t, ns) =
+        exif_shot(&format!("/p/c{i}.jpg"), b + i * 600, -5 * HOUR, i);
+      place(&m, &s, &t, ns, None);
+    }
+    let (s, t, ns) = shot("/p/print.jpg", b + 300);
+    place(&m, &s, &t, ns, None);
+
+    let refresh = refresh(&m, &Occasions::default()).unwrap();
+    assert_eq!(refresh.offset, -5 * HOUR);
+
+    let list = m.sessions(None, 30, 0.5).unwrap();
+    let s = &list.sessions[0];
+    assert_eq!((s.id.as_str(), s.photos), ("20240615-130000", 6));
+    assert_eq!(
+      s.last.as_deref(),
+      Some("20240615-134000"),
+      "the evening ends where the camera's own stamps say it ended, not at the \
+       print's UTC name: {:?}",
+      s.last
+    );
+    // The print is still in the session and still named. It is only the span
+    // that refuses to be measured across two clocks, never who belongs.
+    assert!(s.names.iter().any(|n| n == "20240615-180500.jpg"));
   }
 
   /// `since_filter` and `sessions` have to agree about the spelling of a date:

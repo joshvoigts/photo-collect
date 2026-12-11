@@ -98,7 +98,7 @@ Two rules that follow from this:
 
 The `occasion` question asks whether a celebration is *visible* — cake, decorations, a stage. It cannot tell you which photos are from the party, and no question can: that fact is in none of the four hundred frames, it is in the fact that they came off one camera between one lunch and one dinner. So it is derived instead of asked.
 
-An **occasion** is a run of placed photos whose capture times have no gap longer than `[occasions].gap_hours` (default 4) and number at least `[occasions].min_photos` (default 5). Everything else is an ordinary Tuesday and belongs to no session. A session's id is its first photo's own timestamp — `20240615-180000` — spelled exactly the way the JPEGs were named, so an id and the files under it read alike, and the `18:00→21:10` on the line starts where the id says it starts.
+An **occasion** is a run of placed photos whose capture times have no gap longer than `[occasions].gap_hours` (default 4) and number at least `[occasions].min_photos` (default 5). Everything else is an ordinary Tuesday and belongs to no session. A session's id is its first photo's own timestamp — `20240615-180000` — spelled exactly the way the JPEGs were named, so an id and the files under it read alike, and the `18:00→21:10` on the line starts where the id says it starts. That span is read on the id's clock and only the id's clock: a session can hold a photo whose name came off the other one — a scan, a file a restore redated — and that photo is listed by name without stretching the evening.
 
 It lands in one column, `photos.occasion_id`. Not a category (it never appears in the `stats` tally), not a folder, not an album tree — and there is no sessions table either, because `GROUP BY occasion_id` is the listing.
 

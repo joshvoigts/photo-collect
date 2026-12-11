@@ -72,12 +72,14 @@ pub struct Session {
   /// clock and can name a time before the session began.
   pub id: String,
   pub photos: i64,
-  /// The latest `taken_at` in the session; a different date from the id's means
-  /// it ran past midnight.
+  /// The last photo of the session *on the clock the id is spelled in*; a
+  /// different date from the id's means it ran past midnight.
   ///
-  /// Read off each row's own clock, like the filenames are: in a session that
-  /// mixes EXIF with mtime stamps this can sit the library's offset away from
-  /// where the evening really ended, and `--refresh` is what reports that offset.
+  /// One clock and not the whole session on purpose: `taken_at` mixes EXIF local
+  /// with mtime UTC, and a maximum taken across both prints a length that never
+  /// happened. What it cannot fix is a session whose only photo on the id's clock
+  /// is also its first, which prints as an instant — honest about that clock,
+  /// since it has one data point.
   pub last: Option<String>,
   /// Dominant categories over the session's rows, strongest first — the same
   /// tally `stats` reads out of the answers, over fewer rows.
@@ -582,34 +584,42 @@ impl Manifest {
   ) -> Result<SessionList> {
     let conn = self.conn();
     let mut select = conn.prepare(
-            "SELECT occasion_id, COUNT(*), MAX(taken_at) FROM photos \
+            "SELECT occasion_id, COUNT(*) FROM photos \
              WHERE occasion_id IS NOT NULL AND occasion_id >= COALESCE(?1, occasion_id) \
              GROUP BY occasion_id ORDER BY occasion_id DESC LIMIT ?2",
         )?;
-    let heads: Vec<(String, i64, Option<String>)> = select
+    let heads: Vec<(String, i64)> = select
       .query_map(params![since, limit as i64], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        Ok((r.get(0)?, r.get(1)?))
       })?
       .filter_map(|r| r.ok())
       .collect();
 
     let mut details = conn.prepare(
-      "SELECT out_path, answers FROM photos WHERE occasion_id = ?1 \
+      "SELECT taken_at, mtime_ns, out_path, answers FROM photos \
+             WHERE occasion_id = ?1 \
              ORDER BY COALESCE(taken_at, ''), src_path",
     )?;
     let mut sessions = Vec::with_capacity(heads.len());
-    for (id, photos, last) in heads {
-      let rows: Vec<(Option<String>, Option<String>)> = details
-        .query_map(params![&id], |r| Ok((r.get(0)?, r.get(1)?)))?
+    for (id, photos) in heads {
+      let rows: Vec<SessionRow> = details
+        .query_map(params![&id], |r| {
+          Ok(SessionRow {
+            taken_at: r.get(0)?,
+            mtime_ns: r.get(1)?,
+            out_path: r.get(2)?,
+            answers: r.get(3)?,
+          })
+        })?
         .filter_map(|r| r.ok())
         .collect();
       let answers: Vec<String> =
-        rows.iter().filter_map(|(_, a)| a.clone()).collect();
+        rows.iter().filter_map(|r| r.answers.clone()).collect();
       // Filenames, not paths: one session came off one camera into one folder,
       // so the folder is the part the id already says.
       let names = rows
         .iter()
-        .filter_map(|(p, _)| p.as_deref())
+        .filter_map(|r| r.out_path.as_deref())
         .map(|p| {
           Path::new(p)
             .file_name()
@@ -617,6 +627,7 @@ impl Manifest {
             .unwrap_or_else(|| p.to_string())
         })
         .collect();
+      let last = span_end(&id, &rows);
       sessions.push(Session {
         id,
         photos,
@@ -645,6 +656,55 @@ impl Manifest {
       placed,
       grouped,
     })
+  }
+}
+
+/// One row of a session, as the listing reads it: enough to name the photo, to
+/// tally what it is a photo *of*, and to tell which clock stamped it.
+struct SessionRow {
+  taken_at: Option<String>,
+  mtime_ns: i64,
+  out_path: Option<String>,
+  answers: Option<String>,
+}
+
+/// The end of a session's span, measured on the clock the id is spelled on.
+///
+/// `taken_at` mixes two clocks — EXIF stamps are local, the mtime fallback is
+/// UTC — so a plain `MAX(taken_at)` picks whichever family sits further right on
+/// the wall rather than whichever photo went in last. With the library's offset
+/// to the west the mtime family runs ahead of the camera's, and a thirty-minute
+/// evening prints as a five-hour one. The id names one clock, so the span is
+/// taken over the rows that share it, using the same test the grouper votes on.
+///
+/// This cannot stretch a session whose only photo on the id's clock is also its
+/// first: that session prints as an instant, which is the truth about that clock.
+/// The `or` covers a session with nothing at all on the id's clock — which a
+/// refreshed library does not have, the id being one of these rows — where the
+/// answer across both is better than printing a hole.
+fn span_end(id: &str, rows: &[SessionRow]) -> Option<String> {
+  let latest = |from_fallback: bool| {
+    rows
+      .iter()
+      .filter(|r| match r.taken_at.as_deref() {
+        Some(t) => {
+          naming::from_fallback(t, r.mtime_ns) == from_fallback
+        }
+        None => false,
+      })
+      .filter_map(|r| r.taken_at.as_deref())
+      .max()
+      .map(str::to_string)
+  };
+  // Whichever clock the row whose `taken_at` became the id used.
+  let id_is_fallback = rows.iter().any(|r| {
+    r.taken_at.as_deref() == Some(id)
+      && naming::from_fallback(id, r.mtime_ns)
+  });
+  if id_is_fallback {
+    latest(true).or_else(|| latest(false))
+  } else {
+    latest(false).or_else(|| latest(true))
   }
 }
 
