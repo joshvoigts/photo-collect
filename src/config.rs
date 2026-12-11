@@ -1,3 +1,4 @@
+use crate::decide::{self, Criteria};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer};
 use std::path::{Path, PathBuf};
@@ -24,9 +25,20 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 [model]
 # url = "http://192.0.2.50:8080"       # llama-server base URL; a trailing /v1 is tolerated
 # name = "d1-2B"                         # sent as the request's "model"; llama-server rejects a request without one
-# review_lo = 0.35                       # probability band meaning "ask a human"
-# review_hi = 0.65
-# keep_threshold = 0.5
+# exclude_categories = ["blur", "sensitive", "document", "screenshot"]
+#                                         # the only answers that throw a photo out of the library.
+#                                         # Anything else stays, however unrecognised: no question
+#                                         # gets a veto over what counts as worth keeping. Set to []
+#                                         # to exclude nothing by content at all.
+# review_lo = 0.35                       # an excluded answer inside this band goes to review/ for
+# review_hi = 0.65                       # a human; past review_hi it is excluded, under review_lo it
+#                                         # was nothing anyone objected to. Only excluded questions
+#                                         # are read, so a wobbly `nature` never sends you a photo —
+#                                         # except one answered with no number at all, which always
+#                                         # asks a human, since that is a failed request rather than
+#                                         # an answer about this photo.
+# category_min = 0.5                     # the floor at which an answer counts as a category the
+#                                         # photo has (was spelled keep_threshold)
 
 [dedup]
 # near = "skip"                          # "skip": keep the first of a burst, record the rest
@@ -88,9 +100,35 @@ pub struct Model {
   /// Sent as the request's `model`. llama-server's OpenAI-compatible layer
   /// rejects a request that omits it, and never looks at the value.
   pub name: String,
+  /// Which answers throw a photo out of the library. Question ids, and only
+  /// question ids: `[model] exclude_categories = ["blur"]` is a rule about what
+  /// you do not want, not something the model gets to decide. Empty means
+  /// nothing is excluded by content — only the size floor still applies.
+  pub exclude_categories: Vec<String>,
   pub review_lo: f64,
   pub review_hi: f64,
-  pub keep_threshold: f64,
+  /// The probability at which an answer counts as a yes when naming a photo's
+  /// categories: below it, `child` was asked and did not win.
+  ///
+  /// Accepts the old `keep_threshold` spelling. That name described a rule where
+  /// the strongest subject had to clear this bar for the photo to be kept at
+  /// all; exclusion is a list now, so nothing is kept *by* a threshold — the
+  /// number is what survived, doing the job that is left to it.
+  #[serde(alias = "keep_threshold")]
+  pub category_min: f64,
+}
+
+/// The excluded ids and the band a decision is made from. Built here rather than
+/// at each call site so `ingest` and `review` cannot disagree about why a photo
+/// is where it is.
+impl Model {
+  pub fn criteria(&self) -> Criteria {
+    Criteria::new(
+      self.exclude_categories.clone(),
+      self.review_lo,
+      self.review_hi,
+    )
+  }
 }
 
 impl Default for Model {
@@ -98,9 +136,13 @@ impl Default for Model {
     Self {
       url: None,
       name: "d1-2B".into(),
+      exclude_categories: decide::DEFAULT_EXCLUDE
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
       review_lo: 0.35,
       review_hi: 0.65,
-      keep_threshold: 0.5,
+      category_min: 0.5,
     }
   }
 }
@@ -220,11 +262,23 @@ impl Config {
                 m.review_hi
             );
     }
-    if !(0.0..=1.0).contains(&m.keep_threshold) {
+    if !(0.0..=1.0).contains(&m.category_min) {
       bail!(
-        "[model] keep_threshold must be between 0 and 1, got {}",
-        m.keep_threshold
+        "[model] category_min must be between 0 and 1, got {}",
+        m.category_min
       );
+    }
+    // A typo here would be invisible: `blurr` matches no question, so nothing is
+    // excluded and every photo looks like the rule simply never fired.
+    for id in &m.exclude_categories {
+      if !decide::exists(id) {
+        let known: Vec<&str> =
+          decide::QUESTIONS.iter().map(|q| q.id).collect();
+        bail!(
+          "[model] exclude_categories names \"{id}\", which is not a question. Known questions: {}",
+          known.join(", ")
+        );
+      }
     }
     if let Some(url) = &m.url {
       if !(url.starts_with("http://") || url.starts_with("https://"))
@@ -283,7 +337,15 @@ mod tests {
     assert_eq!(c.model.name, "d1-2B");
     assert_eq!(c.model.review_lo, 0.35);
     assert_eq!(c.model.review_hi, 0.65);
-    assert_eq!(c.model.keep_threshold, 0.5);
+    assert_eq!(c.model.category_min, 0.5);
+    assert_eq!(
+      c.model.exclude_categories,
+      decide::DEFAULT_EXCLUDE
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>(),
+      "the default rules out blur, sensitive and the two non-photographs"
+    );
     assert_eq!(c.dedup.near, NearPolicy::Skip);
     assert_eq!(c.dedup.near_threshold, 6);
     assert_eq!(c.output.long_side, 2048);
@@ -376,7 +438,10 @@ mod tests {
       "[output]\nquality = 101",
       "[dedup]\nnear_threshold = 65",
       "[model]\nreview_lo = 0.9\nreview_hi = 0.1", // band could never fire
-      "[model]\nkeep_threshold = 2.0",
+      "[model]\ncategory_min = 2.0",
+      // The typo that would otherwise be invisible: a question that does not
+      // exist excludes nothing, quietly, forever.
+      "[model]\nexclude_categories = [\"blurr\"]",
       "[model]\nurl = \"192.0.2.50:8080\"",
       "[model]\nname = \"  \"", // llama-server would answer with a bare 400
     ];
@@ -385,5 +450,35 @@ mod tests {
       let err = c.validate().unwrap_err().to_string();
       assert!(!err.is_empty(), "expected {case:?} to be rejected");
     }
+  }
+
+  /// An empty list is a legitimate answer, not a missing one: "do not throw out
+  /// anything on the strength of what it is" is a real way to run this.
+  #[test]
+  fn excluding_nothing_by_content_is_allowed() {
+    let c: Config =
+      toml::from_str("[model]\nexclude_categories = []").unwrap();
+    c.validate().unwrap();
+    assert!(c
+      .model
+      .criteria()
+      .strongest(&Default::default())
+      .is_none());
+  }
+
+  /// The old spelling keeps working, because `deny_unknown_fields` would
+  /// otherwise turn every config written before this change into an error at the
+  /// first run after an upgrade.
+  #[test]
+  fn the_old_keep_threshold_still_parses() {
+    let c: Config =
+      toml::from_str("[model]\nkeep_threshold = 0.7").unwrap();
+    assert_eq!(c.model.category_min, 0.7);
+  }
+
+  #[test]
+  fn the_written_config_is_a_valid_config() {
+    let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+    c.validate().unwrap();
   }
 }

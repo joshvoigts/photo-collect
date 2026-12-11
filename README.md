@@ -1,6 +1,6 @@
 # photo-collect
 
-One binary that turns a sprawling photo library into a curated flat folder. It walks one or more source trees, converts every new photo to a 2048px JPEG (oriented, EXIF stripped), deduplicates by content and perceptual hash, asks a local decision model ([d1-2B](https://huggingface.co/LiquidAI/d1-2B) via llama-server's `/v1/systemone`) three yes/no questions, and files keepers into a flat folder, exclusions into an exclude folder, everything it could not call into a review folder, and anything that fails into an errors folder. Originals are only ever read, never copied or modified, so the destination only holds the converted JPEGs.
+One binary that turns a sprawling photo library into a curated flat folder. It walks one or more source trees, converts every new photo to a 2048px JPEG (oriented, EXIF stripped), deduplicates by content and perceptual hash, asks a local decision model ([d1-2B](https://huggingface.co/LiquidAI/d1-2B) via llama-server's `/v1/systemone`) sixteen yes/no questions about what the photo is of, and files keepers into a flat folder, exclusions into an exclude folder, everything it could not call into a review folder, and anything that fails into an errors folder. Those answers are also the library's categories, kept in the manifest as metadata. Originals are only ever read, never copied or modified, so the destination only holds the converted JPEGs.
 
 Runs on macOS and Linux. No runtime system dependencies — SQLite is compiled in. Building needs a C compiler for that bundled SQLite.
 
@@ -31,6 +31,8 @@ errors  = "/mnt/usb/photos/errors"     # converted copies of photos that failed 
 [model]
 url = "http://192.0.2.50:8080"       # llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0 -b 8192 -ub 8192
 name = "d1-2B"                         # sent as the request's "model"; llama-server rejects a request without one
+exclude_categories = ["blur", "sensitive", "document", "screenshot"]
+                                       # the only answers that throw a photo out; [] excludes nothing by content
 ```
 
 Every path can be overridden per-run with `--source`, `--final`, `--review`, `--exclude`, `--errors`, `--server`, `--model`. The base URL is enough for `[model].url`; a pasted trailing `/v1` is accepted rather than doubled into `/v1/v1/systemone`, which 404s every photo.
@@ -42,14 +44,16 @@ Every path can be overridden per-run with `--source`, `--final`, `--review`, `--
 ```sh
 photo-collect ingest --dry-run    # what would be processed?
 photo-collect ingest              # convert, dedupe, decide, place
-photo-collect stats               # manifest counts
+photo-collect stats               # manifest counts, including categories
 photo-collect check               # audit the manifest against the files on disk
-photo-collect review              # what is in the review folder, with the question behind each
+photo-collect review              # what is in the review folder, with the questions behind each
 ```
 
 The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys every source file by `(path, size, mtime)`, so re-running `ingest` only processes what is new or changed. Killing the run and starting it again resumes where it left off, and `.part` files from a killed run are cleared on the next one.
 
 `--no-decide` converts and dedupes without touching the model. Since nothing was decided, the JPEGs land in the **review** folder, never in `final/` — a later `ingest` with `[model].url` set recognises them as still undecided and finishes them. That means a decision pass re-encodes those files, so it is cheaper to have the server running from the start.
+
+`--re-ask` asks the model again about photos it already decided, and overwrites what it said. It exists because the answers are the whole record of why a photo is in the library: change the questions, or retune a threshold against a labeled sample, and a library ingested under the old settings is described by numbers nobody asked for any more. It re-encodes those photos, and it deliberately does not touch exclusions or duplicates — an excluded photo's JPEG may have been deleted on purpose, and re-creating it would undo a decision the folder is keeping. That is worth knowing when you edit `exclude_categories`: taking `document` off the list changes what happens to the *next* receipt, not the four hundred already in `exclude/`, and `stats` will look entirely unimpressed. The way to retrieve those is to move them back to `review/`, which is the gesture below. (`--re-ask` and `--no-decide` together is refused: one flag says ask again, the other says never ask, and letting the second win would rewrite every row in the library with no decision and no answers.)
 
 A file that fails is recorded and skipped (retry those with `--retry-errors`). If it failed after it was already converted — a model error, not a decode error — its JPEG is written to the **errors** folder instead of vanishing, so you can see which photos the run dropped; that copy is removed by the next attempt that places the photo for real. Configuring `[paths].errors` is optional: without it a failure leaves only a manifest row.
 
@@ -72,7 +76,7 @@ The tool writes three of these. A model exclusion goes to `exclude/`, and so doe
 
 One exclusion the tool makes without asking anyone: a photo whose long side is under `[output].min_long_side` (default 640, judged on the original before any resize; 0 turns the rule off) is a thumbnail or a web-sized copy, not a photograph worth keeping. It goes to `exclude/` with `status=excluded`, no `decision` at all, and `too small: 600x800` in `error` — the reason shows up next to the file when you list the folder. Being excluded by rule means it is never terminal in the sense of a bad call: move it to `review/` and the next run looks at it again.
 
-Moves are read at the start of the next `ingest`, before it works out what to process, and the model's probabilities are left untouched — `decision` and `p_keep` disagreeing is how you see where you overruled it. The gestures are reversible: `final → review` sends a keeper back to the queue, and `exclude → review` un-decides the row, so the next run asks the model about a photo you disagreed with.
+Moves are read at the start of the next `ingest`, before it works out what to process, and the model's probabilities are left untouched — a `decision` that disagrees with the answers behind it is how you see where you overruled it. The gestures are reversible: `final → review` sends a keeper back to the queue, and `exclude → review` un-decides the row, so the next run asks the model about a photo you disagreed with.
 
 Two rules that follow from this:
 
@@ -94,9 +98,21 @@ Duplicates are skipped before the model call, so bursts cost zero inference.
 
 ## The decision model
 
-One request per unique photo, three `noul` questions (keep / sensitive / blur), each answered with a calibrated P(true) in a single forward pass. Any probability inside `[review_lo, review_hi]` (default 0.35-0.65) sends the photo to the review folder for a human; otherwise the 0.5 threshold decides. All three probabilities are stored per photo, so tuning thresholds later is a manifest query, not a re-run. Calibrate on a few hundred labeled photos before trusting the defaults — the model ships calibrated in general, not for your library.
+One request per unique photo, sixteen `noul` questions, each answered with a calibrated P(true) and zero generated tokens. Fourteen of them are categories — what the photo is **of** (`portrait`, `child`, `selfie`, `pet`, `nature`, `urban`, `architecture`, `vehicle`, `occasion`, `sports`, `food`, `art`, `screenshot`, `document`) — and two judge the photo itself (`blur`, `sensitive`). Conditions are not categories: nobody browses a library for `blur`, so they are stored as probabilities and never listed as names.
 
-`photo-collect review` names the question behind each decision — `exclude(blur)` is a keeper the model thought was a blurry mistake, `review(blur)` is one where the blur answer landed in the band. The label is derived from the stored probabilities every time it is printed, never recorded, so it cannot go stale if you change a threshold. `--decision exclude|review|keep|undecided` narrows the listing to one of them, which is how you get the confident discards on their own.
+Every question has to be answerable from the frame alone, by someone who has never met the photographer. That is why there is no `travel` (the same beach is a holiday or a Tuesday, and only you know which) and why `occasion` asks about a celebration being *visible* — cake and candles, decorations, a gown, a stage, medals — rather than about the photo having been taken at one. The rest of an occasion is not in any frame: it comes out of capture times clustering, which is derived rather than asked.
+
+**Nothing is excluded for being unrecognised.** Exclusion is a list you configure — `[model] exclude_categories`, defaulting to `blur`, `sensitive`, `document`, `screenshot` — and only the questions on that list are read when a photo is decided. Past `review_hi` the answer is confident and the photo goes to `exclude/`; inside `[review_lo, review_hi]` (default 0.35-0.65) a human looks; under `review_lo` nobody objected and the photo stays. Set the list to `[]` and nothing is ever thrown out on the strength of what a photo *is* — only the `[output] min_long_side` floor still applies. The rest of the answers are metadata: every category at or above `[model] category_min` (default 0.5) is one the photo has, strongest first.
+
+A list rather than a keeper score, deliberately. The categories overlap heavily, so a rule like "the strongest subject wins" makes the decision turn on which of `child`, `occasion` and `food` happened to score highest — and worse, a photo of something the questions have no word for (a sunset over a parking lot, a favourite mug) gets discarded for a gap in *the question set*, which is the one thing a photo should never be blamed for. Which answers are bad is a fact about your library, so it belongs in config rather than in arithmetic. A typo in the list fails at startup naming the known questions, because `blurr` would otherwise exclude nothing, quietly, forever.
+
+Why sixteen yes/no questions rather than one multiple-choice `choice` over the same labels: a `choice`'s options are softmaxed against each other, so a child's birthday party would have to be *either* `child` or `occasion`, and the other nine tenths of the answer would be thrown away. Sixteen independent questions let it be both, and each keeps its own number to threshold.
+
+All sixteen are stored per photo in one `answers` column as JSON, so tuning thresholds later is a manifest query rather than a re-run, and changing the question set is a code change rather than a schema migration — an old row's probabilities for a retired question are simply not read. `photo-collect stats` counts them out over the photos still in the library (`categories: portrait=8123 occasion=951 ...`) — exclusions keep their answers as the record of why they went out, but counting them would make one line describe both the keepers and the pile that isn't, right above a `placed:` line that counts only the keepers — and prints the exclusion list in force, so a run's rules and its results are never two different stories. Calibrate on a few hundred labeled photos before trusting the defaults: the model ships calibrated in general, not for your library, and `review_hi` is where a bad number bites — too low and keepers start landing in `exclude/`.
+
+`photo-collect review` names the questions behind each decision — `exclude(blur)` is a keeper the model thought was a blurry mistake, `exclude(screenshot document)` is a screen capture of a receipt, objected to twice over — prints the number the decision actually turned on (`blur=0.82`, the strongest answer to a question you exclude, since a probability off a question nobody objected to would explain nothing), and lists the categories beside it. All three are derived from the stored answers every time they are printed, never recorded, so none of them can go stale when you change a rule. Occasionally the model answers a question with no number at all; that photo sits in `review` as `review(nature)` with no probability beside it, because there is no probability to print — the request failed on that one question, which is a different fact from a low score, and `nature` is not on the exclusion list so nothing about the photo's content was judged. `--decision exclude|review|keep|undecided` narrows the listing to one of them, which is how you get the confident discards on their own.
+
+Sixteen reads cost more than three did, and llama.cpp sizes the KV prefix cache at 0 for decision models by default (`--cache-ram`), which means each question can re-prefill the image's tokens rather than riding the first question's prefill. Each question is its own prompt — the image plus that question — so what grows is the time, not the context you need from `-c`. If a run is slower than you expected, look at the server's cache before dropping questions.
 
 Connection trouble, 429 and 5xx are retried up to three times per photo; a 4xx is our payload's fault and is not retried. Read and connect timeouts are set, so a stalled server costs a recorded error instead of parking a worker forever.
 
@@ -107,6 +123,13 @@ Two server-side details are worth confirming with one `curl` before a long run, 
 - RAW orientation is read from EXIF and applied here; if a RAW ever comes out double-rotated, rawler is already applying it — remove the `apply_orientation` call in `decode.rs`. RAW support is off by default (`--features raw`); without it, RAW files are discovered but recorded as errors.
 - HEIC rotation (clap/irot/imir) is applied by `zune-heic`; the EXIF date is read separately. Verify on a sample that iPhone photos come out upright exactly once. 10-bit HEIC is not supported (recorded as errors).
 - Review-folder promotion is manual: move the file, the manifest keeps recording the model's original decision. `photo-collect review` lists everything waiting there, including photos converted by `--no-decide`.
-- Timestamps mix two bases: EXIF capture times are local, the file-mtime fallback is UTC. In one folder, photos with and without EXIF sit offset from each other by the timezone. Fixing it properly means shipping timezone data, which is not worth it for v1.
+- Timestamps mix two bases: EXIF capture times are local, the file-mtime fallback is UTC. In one folder, photos with and without EXIF sit offset from each other by the timezone. Fixing it properly means shipping timezone data, which is not worth it for v1 — but anything that buckets photos by capture time has to account for it, and the occasions plan does (see `PLAN.md`).
 - Filenames that are not valid UTF-8 are skipped and reported, not ingested: rows are keyed by path text, and a lossy conversion would let two different files claim the same row.
 - Which photo of a burst "wins" (and gets kept while the rest are recorded as duplicates) is whichever one a worker reached first, not the sharpest or the earliest shot.
+- Rows written by the three-question build keep their decision and lose their probabilities: the `p_keep`/`p_sensitive`/`p_blur` columns are dropped on open, because numbers about questions nobody asks cannot answer "what is this a photo of". Such a photo shows a bare `keep` in `review` and no category in `stats` until `ingest --re-ask` asks it the set the build uses. The same applies to any question that is later renamed or retired: a `pet` row asked when the question was `wildlife` claims no `pet` until it is asked again.
+- That migration runs the first time a new build opens an old manifest, and it is a one-way door: a binary from before it expects those columns and will not open the file afterwards. Copy `db.sqlite3` before the first run of a new build if you want the option of going back. It is cheap — the manifest is one file, and it holds provenance, not photos.
+- Categories are descriptive only. Nothing routes a photo on the strength of being `food` or `urban`, so a wrong category costs you a bad query and never a photo — but it also means `stats` is only as good as the labels, and the labels are a small model's first guess at your life.
+
+## Where the plans live
+
+`PLAN.md` is the current plan: faces, then occasions, then descriptions. `docs/plan-v1.md` is the retired record of the first phase — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. When they disagree, the code is right and the document needs fixing.

@@ -31,9 +31,10 @@ pub struct Record {
   pub taken_at: Option<String>,
   pub status: String,
   pub decision: Option<String>,
-  pub p_keep: Option<f64>,
-  pub p_sensitive: Option<f64>,
-  pub p_blur: Option<f64>,
+  /// P(true) for each question, as JSON: `{"portrait":0.91,"blur":0.02,...}`.
+  /// Written and read by `decide::Answers`, so what a question means lives in
+  /// one file. `None` on a row nothing ever decided.
+  pub answers: Option<String>,
   /// Source path this photo duplicates (exact or near); for near-duplicates,
   /// `near_dist` is the Hamming distance to it.
   pub near_of: Option<String>,
@@ -47,6 +48,8 @@ pub struct Record {
 pub struct Stats {
   pub by_status: Vec<(String, i64)>,
   pub by_decision: Vec<(String, i64)>,
+  /// How many rows call a photo by each category, most common first.
+  pub by_category: Vec<(String, i64)>,
   /// Bytes of the originals behind placed photos.
   pub placed_source_bytes: i64,
   /// Bytes actually written to the output folders.
@@ -66,9 +69,7 @@ CREATE TABLE IF NOT EXISTS photos (
   taken_at    TEXT,
   status      TEXT NOT NULL,
   decision    TEXT,
-  p_keep      REAL,
-  p_sensitive REAL,
-  p_blur      REAL,
+  answers     TEXT,
   near_of     TEXT,
   near_dist   INTEGER,
   out_path    TEXT,
@@ -81,8 +82,7 @@ CREATE INDEX IF NOT EXISTS photos_decision ON photos(decision);
 "#;
 
 const SELECT_COLS: &str = "src_path, size, mtime_ns, sha256, phash, format, taken_at, status, \
-                           decision, p_keep, p_sensitive, p_blur, near_of, near_dist, out_path, \
-                           out_bytes, error";
+                           decision, answers, near_of, near_dist, out_path, out_bytes, error";
 
 /// The dedup index: everything needed to test a new photo against what has
 /// already been ingested.
@@ -134,6 +134,34 @@ impl Manifest {
       conn.execute_batch(
                 "ALTER TABLE photos ADD COLUMN out_bytes INTEGER NOT NULL DEFAULT 0;",
             )?;
+    }
+    // The three-question build stored one REAL per question. Questions are a
+    // map now (see `decide::Answers`), so old databases gain the column and lose
+    // the trio: probabilities for questions nobody asks any more cannot answer
+    // "what is this a photo of", and the `decision` beside them — the thing that
+    // says where the JPEG belongs — is left exactly as it was. Such a row simply
+    // has no categories until it is asked again (`ingest --re-ask`).
+    let has_answers: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = 'answers'",
+            [],
+            |r| r.get(0),
+        )?;
+    if has_answers == 0 {
+      conn.execute_batch(
+        "ALTER TABLE photos ADD COLUMN answers TEXT;",
+      )?;
+    }
+    for retired in ["p_keep", "p_sensitive", "p_blur"] {
+      let present: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = ?1",
+        [retired],
+        |r| r.get(0),
+      )?;
+      if present > 0 {
+        conn.execute_batch(&format!(
+          "ALTER TABLE photos DROP COLUMN {retired};"
+        ))?;
+      }
     }
     // `rejected` was this state's name while only a human could reach it.
     // The folder and the meaning both widened, so the value follows.
@@ -195,13 +223,12 @@ impl Manifest {
     let conn = self.conn();
     conn.execute(
             "INSERT OR REPLACE INTO photos (src_path, size, mtime_ns, sha256, phash, format, taken_at, \
-             status, decision, p_keep, p_sensitive, p_blur, near_of, near_dist, out_path, out_bytes, \
-             error, ingested_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             status, decision, answers, near_of, near_dist, out_path, out_bytes, error, ingested_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 &r.src_path, &r.size, &r.mtime_ns, &r.sha256, &r.phash, &r.format, &r.taken_at,
-                &r.status, &r.decision, &r.p_keep, &r.p_sensitive, &r.p_blur, &r.near_of,
-                &r.near_dist, &r.out_path, &r.out_bytes, &r.error, naming::now_secs(),
+                &r.status, &r.decision, &r.answers, &r.near_of, &r.near_dist, &r.out_path,
+                &r.out_bytes, &r.error, naming::now_secs(),
             ],
         )?;
     Ok(())
@@ -302,7 +329,10 @@ impl Manifest {
     Ok(n)
   }
 
-  pub fn stats(&self) -> Result<Stats> {
+  /// Counts for `photo-collect stats`. `min_category` is the probability at
+  /// which a question counts as a category a photo has, so the breakdown uses
+  /// exactly the floor the rest of the tool uses.
+  pub fn stats(&self, min_category: f64) -> Result<Stats> {
     let conn = self.conn();
     let by_status = group_counts(
             &conn,
@@ -324,9 +354,35 @@ impl Manifest {
             [],
             |r| r.get(0),
         )?;
+    // Categories are not a column of their own: they are read back out of the
+    // answers, so a retired question never leaves a stale label behind and a new
+    // one appears in the breakdown the moment the code asks for it. Rows whose
+    // JSON has nothing in them (`--no-decide`, or a run from before the current
+    // questions) are simply not counted.
+    //
+    // Nor are rows that are out of the library. An excluded photo keeps its
+    // answers — its `decision` and those numbers are the story of why it was
+    // thrown out — and counting them would make `categories:` describe the pile
+    // in `exclude/` beside the keepers, right above a `placed:` line that counts
+    // only what is left. Duplicates never reached the model, so they have no
+    // answers to contribute either.
+    let by_category = {
+      let mut stmt = conn.prepare(
+        "SELECT answers FROM photos \
+         WHERE answers IS NOT NULL AND status NOT IN (?1, ?2)",
+      )?;
+      let rows: Vec<String> = stmt
+        .query_map(params![STATUS_GONE, STATUS_EXCLUDED], |r| {
+          r.get(0)
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+      crate::decide::tally(&rows, min_category)
+    };
     Ok(Stats {
       by_status,
       by_decision,
+      by_category,
       placed_source_bytes,
       placed_out_bytes,
       near_flagged,
@@ -391,14 +447,12 @@ fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<Record> {
     taken_at: row.get(6)?,
     status: row.get(7)?,
     decision: row.get(8)?,
-    p_keep: row.get(9)?,
-    p_sensitive: row.get(10)?,
-    p_blur: row.get(11)?,
-    near_of: row.get(12)?,
-    near_dist: row.get(13)?,
-    out_path: row.get(14)?,
-    out_bytes: row.get(15)?,
-    error: row.get(16)?,
+    answers: row.get(9)?,
+    near_of: row.get(10)?,
+    near_dist: row.get(11)?,
+    out_path: row.get(12)?,
+    out_bytes: row.get(13)?,
+    error: row.get(14)?,
   })
 }
 
@@ -497,9 +551,8 @@ mod tests {
     let mut review = rec("/b.jpg", STATUS_PLACED);
     review.decision = Some(Decision::Review.as_str().into());
     review.out_bytes = 30;
-    review.p_keep = Some(0.52);
-    review.p_sensitive = Some(0.1);
-    review.p_blur = Some(0.44);
+    review.answers =
+      Some(r#"{"portrait":0.52,"blur":0.44,"sensitive":0.1}"#.into());
     review.out_path =
       Some("/out/review/20240714-143023_bbbbbbbb.jpg".into());
     // Placed by a --no-decide pass: nothing decided it, so a human has to.
@@ -518,7 +571,15 @@ mod tests {
     near.near_dist = Some(3);
     m.upsert(&exact).unwrap();
     m.upsert(&near).unwrap();
-    let s = m.stats().unwrap();
+    // An exclusion keeps its answers — they are the story of why it went out —
+    // but it is no longer in the library, so it must not be counted as one of
+    // the library's categories.
+    let mut excluded = rec("/g.jpg", STATUS_EXCLUDED);
+    excluded.decision = Some(Decision::Exclude.as_str().into());
+    excluded.answers =
+      Some(r#"{"screenshot":0.94,"document":0.6}"#.into());
+    m.upsert(&excluded).unwrap();
+    let s = m.stats(0.5).unwrap();
     assert_eq!(
       s.by_status
         .iter()
@@ -526,18 +587,31 @@ mod tests {
         .map(|(_, v)| *v),
       Some(3)
     );
-    assert_eq!(s.by_decision.len(), 2);
+    assert_eq!(s.by_decision.len(), 3);
     // Source bytes and written bytes are different numbers; do not conflate.
     assert_eq!(s.placed_source_bytes, 300);
     assert_eq!(s.placed_out_bytes, 50);
     assert_eq!(s.near_flagged, 1);
+    assert_eq!(
+      s.by_category,
+      vec![("portrait".to_string(), 1)],
+      "the one in-library row with answers, and `blur` is a condition rather \
+       than a category — the excluded screenshot is not counted at all"
+    );
     let list = m
       .review_list(Path::new("/out/review"), 10, DecisionFilter::Any)
       .unwrap();
     let paths: Vec<&str> =
       list.iter().map(|r| r.src_path.as_str()).collect();
     assert_eq!(paths, vec!["/b.jpg", "/d.jpg"]);
-    assert_eq!(list[0].p_keep, Some(0.52));
+    assert_eq!(
+      crate::decide::Answers::from_json(
+        list[0].answers.as_deref().unwrap()
+      )
+      .unwrap()
+      .categories(0.5),
+      ["portrait"]
+    );
   }
 
   /// The review listing is the folder, not a query on the decision. That is
@@ -672,9 +746,12 @@ mod tests {
     );
   }
 
+  /// Two generations of manifest are opened without a rebuild: the one written
+  /// before `out_bytes`, and the three-question one whose probabilities have no
+  /// questions to answer any more.
   #[test]
-  fn opens_a_database_written_before_out_bytes() {
-    // Simulate an older manifest: the column is absent until `open` adds it.
+  fn opens_a_database_written_by_older_builds() {
+    // Simulate an older manifest: the columns are absent until `open` adds them.
     let dir = std::env::temp_dir().join(format!(
       "pc-migrate-{}-{}",
       std::process::id(),
@@ -692,13 +769,39 @@ mod tests {
                    status TEXT NOT NULL, decision TEXT, p_keep REAL, p_sensitive REAL,
                    p_blur REAL, near_of TEXT, near_dist INTEGER, out_path TEXT,
                    error TEXT, ingested_at INTEGER NOT NULL);
-                 INSERT INTO photos (src_path, status, ingested_at) VALUES ('/old.jpg', 'placed', 0);",
+                 INSERT INTO photos (src_path, status, decision, p_keep, p_sensitive, p_blur,
+                                     ingested_at)
+                     VALUES ('/old.jpg', 'placed', 'keep', 0.9, 0.1, 0.05, 0);",
             )
             .unwrap();
     }
     let m = Manifest::open(&path).unwrap();
     let r = m.get("/old.jpg").unwrap().unwrap();
     assert_eq!(r.out_bytes, 0);
+    // The decision says where the JPEG belongs, so it outlives the questions
+    // that produced it. The probabilities do not: they describe a question set
+    // nothing asks, and keeping them would mean a category nobody asked for.
+    assert_eq!(r.decision.as_deref(), Some("keep"));
+    assert_eq!(r.answers, None);
+    let left: Vec<String> = m
+      .stats(0.5)
+      .unwrap()
+      .by_category
+      .into_iter()
+      .map(|(id, _)| id)
+      .collect();
+    assert!(
+      left.is_empty(),
+      "a pre-question row claims no category: {left:?}"
+    );
+    drop(m);
+    // Reopening is the same question twice over: the migration must not try to
+    // add a column that is there or drop one that is not.
+    let m = Manifest::open(&path).unwrap();
+    assert_eq!(
+      m.get("/old.jpg").unwrap().unwrap().decision.as_deref(),
+      Some("keep")
+    );
     drop(m);
     std::fs::remove_dir_all(&dir).unwrap();
   }

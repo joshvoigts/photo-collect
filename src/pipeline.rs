@@ -26,6 +26,11 @@ pub struct Options {
   pub retry_errors: bool,
   pub dry_run: bool,
   pub no_decide: bool,
+  /// Ask the model about photos that were already placed, and overwrite what it
+  /// said. The probabilities are the whole record of why a photo is in the
+  /// library, so this is how a changed question set, or a retuned threshold, is
+  /// applied to a library that was ingested under the old one.
+  pub re_ask: bool,
 }
 
 #[derive(Debug, Default)]
@@ -101,6 +106,9 @@ struct Ctx<'a> {
   /// the same name and overwrite each other.
   claimed: &'a Mutex<HashSet<String>>,
   no_decide: bool,
+  /// What the operator considers a bad photo: the excluded question ids and the
+  /// thresholds. Built once per run, because `classify` and `reasons` must agree.
+  criteria: decide::Criteria,
 }
 
 /// Where a photo's JPEG is. The folder a file is in *is* the human's answer
@@ -409,6 +417,15 @@ pub fn run(
   if !opts.no_decide && cfg.model.url.is_none() {
     bail!("no model server: set [model].url or pass --server, or use --no-decide");
   }
+  // These two flags contradict each other, and `--no-decide` would win in
+  // `process_one`: every placed photo would be re-encoded, moved to `review/`,
+  // and rewritten with no decision and no answers. Refusing costs nothing; the
+  // alternative costs the whole record of why the library looks as it does.
+  if opts.re_ask && opts.no_decide {
+    bail!(
+      "--re-ask asks the model again, --no-decide never asks it: pick one"
+    );
+  }
 
   let manifest = Manifest::open(state_path)?;
   // Settle what the folders say before working out what needs doing.
@@ -616,6 +633,7 @@ pub fn run(
                 errors_dir: errors_dir.as_deref(),
                 claimed: &claimed,
                 no_decide: opts.no_decide,
+                criteria: cfg.model.criteria(),
             };
             loop {
                 let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -679,10 +697,14 @@ fn needs_processing(
       // again: outputs get moved or deleted by hand, and the manifest has
       // no other way to notice, since "placed" is otherwise terminal.
       STATUS_PLACED => {
-        (r.decision.is_none() && !opts.no_decide) || output_missing(r)
+        opts.re_ask
+          || (r.decision.is_none() && !opts.no_decide)
+          || output_missing(r)
       }
       // Duplicates, unsupported files, and excluded photos stay as they
-      // are: nothing will place them any differently.
+      // are: nothing will place them any differently. `--re-ask` deliberately
+      // does not touch exclusions either — an excluded photo's file may have
+      // been deleted on purpose, and re-creating it would undo that.
       _ => false,
     },
   }
@@ -895,9 +917,7 @@ fn process_one(
           taken_at: None,
           status: STATUS_DUP_NEAR.into(),
           decision: None,
-          p_keep: None,
-          p_sensitive: None,
-          p_blur: None,
+          answers: None,
           near_of: Some(src.clone()),
           near_dist: Some(*dist as i64),
           out_path: None,
@@ -927,7 +947,7 @@ fn process_one(
   let taken_at = format!("{}-{}", stamp.0, stamp.1);
 
   // The decision, and the note when the tool spoke instead of the model.
-  let (decision, probs, note) = if too_small {
+  let (decision, answers, note) = if too_small {
     (None, None, Some(format!("too small: {w}x{h_px}")))
   } else if ctx.no_decide {
     (None, None, None)
@@ -938,9 +958,9 @@ fn process_one(
       .url
       .as_deref()
       .context("no model server configured")?;
-    let p =
+    let a =
       match decide::ask(ctx.agent, url, &ctx.cfg.model.name, &jpeg) {
-        Ok(p) => p,
+        Ok(a) => a,
         Err(error) => {
           // The conversion worked and only the decision failed, so keep
           // what we have: a human can open the JPEG the server choked on
@@ -955,13 +975,8 @@ fn process_one(
           return Err(AttemptFailed { error, kept });
         }
       };
-    let d = decide::classify(
-      p,
-      ctx.cfg.model.review_lo,
-      ctx.cfg.model.review_hi,
-      ctx.cfg.model.keep_threshold,
-    );
-    (Some(d), Some(p), None)
+    let d = decide::classify(&a, &ctx.criteria);
+    (Some(d), Some(a), None)
   };
 
   // A photo below the size floor is excluded by rule rather than by a
@@ -996,9 +1011,7 @@ fn process_one(
     taken_at: Some(taken_at),
     status: status.into(),
     decision: decision.map(|d| d.as_str().to_string()),
-    p_keep: probs.map(|p| p.keep),
-    p_sensitive: probs.map(|p| p.sensitive),
-    p_blur: probs.map(|p| p.blur),
+    answers: answers.map(|a| a.to_json()),
     near_of: near.as_ref().map(|(_, s)| s.clone()),
     near_dist: near.as_ref().map(|(d, _)| *d as i64),
     out_path: Some(out_path.to_string_lossy().into_owned()),
@@ -1122,16 +1135,25 @@ mod tests {
     retry_errors: false,
     dry_run: false,
     no_decide: false,
+    re_ask: false,
   };
   const RETRYING: Options = Options {
     retry_errors: true,
     dry_run: false,
     no_decide: false,
+    re_ask: false,
   };
   const SKIPPING_DECISIONS: Options = Options {
     retry_errors: false,
     dry_run: false,
     no_decide: true,
+    re_ask: false,
+  };
+  const RE_ASKING: Options = Options {
+    retry_errors: false,
+    dry_run: false,
+    no_decide: false,
+    re_ask: true,
   };
 
   fn found(size: i64, mtime: i64) -> Found {
@@ -1218,6 +1240,71 @@ mod tests {
     // A decided photo stays decided.
     placed.decision = Some("keep".into());
     assert!(!needs_processing(Some(&placed), &found(1, 1), DECIDING));
+  }
+
+  /// `--re-ask` is how a library ingested under one question set catches up
+  /// with the next one: a photo decided last month is not done, it is only
+  /// decided by the questions that were asked then.
+  #[test]
+  fn re_asking_revisits_placed_photos_but_not_excluded_ones() {
+    let mut placed = row(STATUS_PLACED, 1, 1);
+    placed.decision = Some("keep".into());
+    assert!(!needs_processing(Some(&placed), &found(1, 1), DECIDING));
+    assert!(needs_processing(Some(&placed), &found(1, 1), RE_ASKING));
+
+    // An exclusion is terminal, and its JPEG may have been deleted on purpose:
+    // a re-ask that re-created it would undo a decision the folder records.
+    for s in [STATUS_EXCLUDED, STATUS_DUP_EXACT, STATUS_DUP_NEAR] {
+      assert!(
+        !needs_processing(
+          Some(&row(s, 1, 1)),
+          &found(1, 1),
+          RE_ASKING
+        ),
+        "{s} is not reopened by --re-ask"
+      );
+    }
+  }
+
+  /// `--re-ask --no-decide` is not "re-encode everything without asking": the
+  /// `--no-decide` branch in `process_one` wins, so every placed photo would be
+  /// re-encoded, moved to `review/`, and rewritten with no decision and no
+  /// answers. Refusing the pair at startup costs one line; living with it costs
+  /// the record of why every photo is where it is.
+  #[test]
+  fn re_asking_and_not_deciding_is_refused_before_anything_moves() {
+    let src = TempDir::new("src");
+    let state = TempDir::new("state");
+    let s = src.0.join("s");
+    std::fs::create_dir_all(&s).unwrap();
+    let cfg = Config {
+      paths: Paths {
+        sources: vec![s.clone()],
+        final_dir: Some(s.join("f")),
+        review: Some(s.join("r")),
+        exclude: Some(s.join("x")),
+        errors: None,
+      },
+      ..Default::default()
+    };
+    let db = state.0.join("db.sqlite3");
+    let err = run(
+      &cfg,
+      Options {
+        retry_errors: false,
+        dry_run: false,
+        no_decide: true,
+        re_ask: true,
+      },
+      &db,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("--re-ask"), "{err}");
+    assert!(
+      !db.exists(),
+      "refused before the manifest is opened, not midway through a rewrite"
+    );
   }
 
   /// A placed row whose output is still on disk is done; one whose output has
@@ -1419,6 +1506,7 @@ mod tests {
         retry_errors: false,
         dry_run: true,
         no_decide: true,
+        re_ask: false,
       },
       &db,
     )
@@ -1428,16 +1516,7 @@ mod tests {
     assert_eq!(dry.placed, 0);
     assert!(std::fs::read_dir(&f).unwrap().next().is_none());
 
-    let summary = run(
-      &cfg,
-      Options {
-        retry_errors: false,
-        dry_run: false,
-        no_decide: true,
-      },
-      &db,
-    )
-    .unwrap();
+    let summary = run(&cfg, SKIPPING_DECISIONS, &db).unwrap();
     assert_eq!(summary.scanned, 3);
     assert_eq!(summary.placed, 2, "a (or b) and c should be placed");
     assert_eq!(
@@ -1470,22 +1549,13 @@ mod tests {
     }
 
     // Re-running is a no-op: nothing new to process.
-    let again = run(
-      &cfg,
-      Options {
-        retry_errors: false,
-        dry_run: false,
-        no_decide: true,
-      },
-      &db,
-    )
-    .unwrap();
+    let again = run(&cfg, SKIPPING_DECISIONS, &db).unwrap();
     assert_eq!(again.todo, 0, "second run should find nothing new");
 
     // Manifest reflects the outcome.
     let m = Manifest::open(&db).unwrap();
     assert_eq!(
-      m.stats()
+      m.stats(0.5)
         .unwrap()
         .by_status
         .iter()
@@ -1495,7 +1565,7 @@ mod tests {
       2
     );
     // Written bytes are counted, not the originals behind them.
-    assert!(m.stats().unwrap().placed_out_bytes > 0);
+    assert!(m.stats(0.5).unwrap().placed_out_bytes > 0);
   }
 
   struct Fixture {
@@ -1781,6 +1851,7 @@ mod tests {
         retry_errors: true,
         dry_run: false,
         no_decide: true,
+        re_ask: false,
       },
       &fx.db,
     )

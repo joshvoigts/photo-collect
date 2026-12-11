@@ -11,7 +11,7 @@ mod phash;
 mod pipeline;
 mod walk;
 
-use decide::{Decision, Probabilities};
+use decide::{Answers, Decision};
 use manifest::{DecisionFilter, Manifest, Record};
 
 #[derive(Parser)]
@@ -64,6 +64,11 @@ enum Cmd {
     /// Re-process files that errored on a previous run
     #[arg(long)]
     retry_errors: bool,
+    /// Ask the model again about photos it already decided, and overwrite what
+    /// it said. This is how a new question set, or a retuned threshold, reaches
+    /// a library that was ingested under the old one.
+    #[arg(long)]
+    re_ask: bool,
     /// Report what would be processed without touching anything
     #[arg(long)]
     dry_run: bool,
@@ -75,7 +80,8 @@ enum Cmd {
   Stats,
   /// Audit the manifest against the files on disk
   Check,
-  /// List photos awaiting human review, with the question that decided them
+  /// List photos awaiting human review, with the question that decided them and
+  /// the categories they were given
   Review {
     /// Review folder whose contents to list (default: [paths].review)
     #[arg(long)]
@@ -112,6 +118,7 @@ fn main() -> Result<()> {
       model,
       workers,
       retry_errors,
+      re_ask,
       dry_run,
       no_decide,
     } => {
@@ -146,6 +153,7 @@ fn main() -> Result<()> {
         &cfg,
         pipeline::Options {
           retry_errors,
+          re_ask,
           dry_run,
           no_decide,
         },
@@ -199,8 +207,10 @@ fn main() -> Result<()> {
       std::process::exit(1);
     }
     Cmd::Stats => {
+      let cfg =
+        config::load(&config::config_path(cli.config.as_deref())?)?;
       let m = Manifest::open(&config::state_path()?)?;
-      let s = m.stats()?;
+      let s = m.stats(cfg.model.category_min)?;
       let fmt = |pairs: &[(String, i64)]| {
         pairs
           .iter()
@@ -212,6 +222,28 @@ fn main() -> Result<()> {
       if !s.by_decision.is_empty() {
         println!("decision: {}", fmt(&s.by_decision));
       }
+      // The floor categories are read at, so a category counted here is one the
+      // photo was also called by.
+      if s.by_category.is_empty() {
+        println!(
+          "categories: none yet — nothing here has been asked the current \
+           questions (`ingest --re-ask` asks a library that is already placed)"
+        );
+      } else {
+        println!("categories: {}", fmt(&s.by_category));
+      }
+      // Worth printing because it is the one rule that decides where a photo
+      // lands, and because an empty list is a choice rather than a missing
+      // setting: it should be visible that nothing is excluded by content.
+      println!(
+        "excluded: {}",
+        if cfg.model.exclude_categories.is_empty() {
+          "nothing by content — only the size floor excludes"
+            .to_string()
+        } else {
+          cfg.model.exclude_categories.join(" ")
+        }
+      );
       println!("near-duplicate flagged: {}", s.near_flagged);
       println!(
         "placed: {:.1} MiB of JPEGs, from {:.1} MiB of originals",
@@ -255,6 +287,9 @@ fn main() -> Result<()> {
         println!("nothing in {}", review_dir.display());
         return Ok(());
       }
+      // Built once: the same criteria `ingest` used, so a listing cannot
+      // explain a photo differently from the run that placed it.
+      let criteria = cfg.model.criteria();
       for r in &rows {
         let name = r
           .out_path
@@ -273,16 +308,28 @@ fn main() -> Result<()> {
           .as_deref()
           .map(|e| format!("  [{e}]"))
           .unwrap_or_default();
+        // One read of the stored answers: the number the decision came from and
+        // the names the photo was given both come out of it, so neither can
+        // disagree with the folder the file is sitting in.
+        let answers =
+          r.answers.as_deref().and_then(Answers::from_json);
+        let called = answers
+          .as_ref()
+          .map(|a| a.categories(cfg.model.category_min))
+          .unwrap_or_default();
         println!(
-                    "{:<28} {:<22} keep={:<5} sensitive={:<5} blur={:<5} <- {}{}",
-                    name,
-                    why(r, &cfg.model),
-                    opt1(r.p_keep),
-                    opt1(r.p_sensitive),
-                    opt1(r.p_blur),
-                    r.src_path,
-                    note,
-                );
+          "{:<28} {:<24} {:<16} {:<24} <- {}{}",
+          name,
+          why(r, answers.as_ref(), &criteria),
+          judged(answers.as_ref(), &criteria),
+          if called.is_empty() {
+            "-".into()
+          } else {
+            called.join(",")
+          },
+          r.src_path,
+          note,
+        );
       }
     }
   }
@@ -290,7 +337,11 @@ fn main() -> Result<()> {
 }
 
 /// The decision and the questions behind it, e.g. `exclude(blur)`.
-fn why(r: &Record, model: &config::Model) -> String {
+fn why(
+  r: &Record,
+  answers: Option<&Answers>,
+  criteria: &decide::Criteria,
+) -> String {
   let Some(decision) = r.decision.as_deref() else {
     // No decision and no probabilities means the tool spoke, not the model:
     // the size floor is the only rule that does that today.
@@ -300,10 +351,10 @@ fn why(r: &Record, model: &config::Model) -> String {
       "?".into()
     };
   };
-  // Every placed row records all three or none of them.
-  let (Some(keep), Some(sensitive), Some(blur)) =
-    (r.p_keep, r.p_sensitive, r.p_blur)
-  else {
+  // A row from an older question set has probabilities for questions that no
+  // longer exist. Its decision still says where the JPEG belongs, which is all
+  // we can honestly show it.
+  let Some(a) = answers else {
     return decision.into();
   };
   let d = match decision {
@@ -311,18 +362,7 @@ fn why(r: &Record, model: &config::Model) -> String {
     "review" => Decision::Review,
     _ => Decision::Exclude,
   };
-  let p = Probabilities {
-    keep,
-    sensitive,
-    blur,
-  };
-  let fired = decide::reasons(
-    d,
-    p,
-    model.review_lo,
-    model.review_hi,
-    model.keep_threshold,
-  );
+  let fired = decide::reasons(d, a, criteria);
   if fired.is_empty() {
     decision.into()
   } else {
@@ -330,9 +370,16 @@ fn why(r: &Record, model: &config::Model) -> String {
   }
 }
 
-fn opt1(v: Option<f64>) -> String {
-  match v {
-    Some(x) => format!("{x:.2}"),
+/// The number the decision was made on, spelled out as `blur=0.82`: the
+/// strongest answer to a question the operator actually excludes, which is the
+/// only number that explains where this file came to rest. A bare probability
+/// would not — it would be a number off a question nobody objected to.
+fn judged(
+  a: Option<&Answers>,
+  criteria: &decide::Criteria,
+) -> String {
+  match a.and_then(|a| criteria.strongest(a)) {
+    Some((id, p)) => format!("{id}={p:.2}"),
     None => "-".into(),
   }
 }
