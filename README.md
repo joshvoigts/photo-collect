@@ -2,7 +2,7 @@
 
 One binary that turns a sprawling photo library into a curated flat folder. It walks one or more source trees, converts every new photo to a 2048px JPEG (oriented, EXIF stripped), deduplicates by content and perceptual hash, asks a local decision model ([d1-2B](https://huggingface.co/LiquidAI/d1-2B) via llama-server's `/v1/systemone`) sixteen yes/no questions about what the photo is of, and files keepers into a flat folder, exclusions into an exclude folder, everything it could not call into a review folder, and anything that fails into an errors folder. Those answers are also the library's categories, kept in the manifest as metadata. Originals are only ever read, never copied or modified, so the destination only holds the converted JPEGs.
 
-Runs on macOS and Linux. No runtime system dependencies — SQLite is compiled in. Building needs a C compiler for that bundled SQLite.
+Runs on macOS and Linux. No runtime system dependencies — SQLite is compiled in. Building needs a C compiler for that bundled SQLite. A second model, [lfm-vl](https://docs.liquid.ai/deployment/on-device/llama-cpp/multimodal), is optional and only asked when you pass `--describe`: it writes the alt text that the decision model, which generates no tokens at all, cannot.
 
 ## Build
 
@@ -37,6 +37,11 @@ exclude_categories = ["blur", "sensitive", "document", "screenshot"]
 [occasions]
 gap_hours = 4                          # the longest gap between two photos that is still the same occasion
 min_photos = 5                         # a shorter run gets no session at all
+
+# [describe]
+# url = "http://192.0.2.50:8080"    # a SECOND model: a vision-language model that can write. Deliberately not defaulted to [model].url
+# name = "lfm-vl"                      # sent as the request's "model". One loaded model ignores it; a server that routes on it wants the name it serves
+# workers = 4                          # concurrent captions — raise only to match llama-server's --parallel
 ```
 
 Every path can be overridden per-run with `--source`, `--final`, `--review`, `--exclude`, `--errors`, `--server`, `--model`. The base URL is enough for `[model].url`; a pasted trailing `/v1` is accepted rather than doubled into `/v1/v1/systemone`, which 404s every photo.
@@ -52,6 +57,7 @@ photo-collect stats               # manifest counts, including categories
 photo-collect check               # audit the manifest against the files on disk
 photo-collect review              # what is in the review folder, with the questions behind each
 photo-collect occasions           # the days the capture times already spell
+photo-collect grep sandcastle     # find keepers by the words in their captions
 ```
 
 The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys every source file by `(path, size, mtime)`, so re-running `ingest` only processes what is new or changed. Killing the run and starting it again resumes where it left off, and `.part` files from a killed run are cleared on the next one.
@@ -59,6 +65,8 @@ The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys every 
 `--no-decide` converts and dedupes without touching the model. Since nothing was decided, the JPEGs land in the **review** folder, never in `final/` — a later `ingest` with `[model].url` set recognises them as still undecided and finishes them. That means a decision pass re-encodes those files, so it is cheaper to have the server running from the start.
 
 `--re-ask` asks the model again about photos it already decided, and overwrites what it said. It exists because the answers are the whole record of why a photo is in the library: change the questions, or retune a threshold against a labeled sample, and a library ingested under the old settings is described by numbers nobody asked for any more. It re-encodes those photos, and it deliberately does not touch exclusions or duplicates — an excluded photo's JPEG may have been deleted on purpose, and re-creating it would undo a decision the folder is keeping. That is worth knowing when you edit `exclude_categories`: taking `document` off the list changes what happens to the *next* receipt, not the four hundred already in `exclude/`, and `stats` will look entirely unimpressed. The way to retrieve those is to move them back to `review/`, which is the gesture below. (`--re-ask` and `--no-decide` together is refused: one flag says ask again, the other says never ask, and letting the second win would rewrite every row in the library with no decision and no answers.)
+
+`--describe` is a different model, a different endpoint, and a different order of cost — see [Descriptions](#descriptions-alt-text-for-the-keepers). It runs last, after placement and after the folders are settled, over keepers only, so what gets a sentence is what is actually in `final/` at the end of the run. `--re-describe` implies it and drops the "never described yet" filter. `--dry-run --describe` quotes the queue and generates nothing, which is the one way to size the pass before a server is configured at all.
 
 A file that fails is recorded and skipped (retry those with `--retry-errors`). If it failed after it was already converted — a model error, not a decode error — its JPEG is written to the **errors** folder instead of vanishing, so you can see which photos the run dropped; that copy is removed by the next attempt that places the photo for real. Configuring `[paths].errors` is optional: without it a failure leaves only a manifest row.
 
@@ -128,6 +136,62 @@ Two honest edges. A photo with **no** EXIF is positioned by its mtime and nothin
 
 Naming a session is the last step, and it waits on the description pass too (see `PLAN.md`): a label cannot live on the row, because it would repeat once per photo and drift the moment one was re-labelled.
 
+## Descriptions: alt text for the keepers
+
+Sixteen yes/no questions is a model that reads probabilities off one token — zero generated tokens per photo, and no way to say anything that is not one of those sixteen. A caption needs a different model with a generative head: a vision-language model (`lfm-vl`) served by the *same* `llama-server` binary on its ordinary OpenAI-compatible `/v1/chat/completions`. Two config sections because two models — and `[describe].url` deliberately does not default to `[model].url`, because pointing it at d1-2B would fail every photo in a way that looks like a broken server.
+
+```sh
+llama-server -hf LiquidAI/LFM2.5-VL-1.6B-GGUF:Q4_0 -c 4096 --port 8080 --jinja
+```
+
+The purpose is **accessibility first**: alt text for a screen reader, and a sentence that survives a photo being emailed somewhere its filename cannot follow. Search is a bonus that falls out of having the text, not the reason to generate it.
+
+```sh
+photo-collect ingest --describe      # every keeper that has never been described
+photo-collect ingest --re-describe   # every keeper again, to apply a changed prompt
+photo-collect ingest --dry-run --describe   # how big that job is, with nothing generated
+```
+
+Cost is a different order of magnitude from the decision pass — a decision request generates no tokens and a caption generates tens — so the pass is opt-in, it runs over **keepers only**, and it runs after placement and after the folders have been settled. Captioning the pile that is about to be excluded is pure waste. It is also slow enough to be worth measuring before it is worth pointing at everything, so `ingest --dry-run --describe` quotes the job first:
+
+```
+captions: 29360 keepers queued · 4120 of 33480 have alt text (keepers as recorded; a dry run applies no folder moves, so accepting review photos adds to it)
+```
+
+That needs no model configured — pricing the pass before you have a server is the point — and once it runs, the pass prints `[n/total] described= failed=`, so 200 keepers tells you what the library will cost. A run finishes with the standing count:
+
+```
+captions: 1204 written · 4120 of 33480 keepers have alt text · 61 claim a landmark · 3 failed, retried next run
+```
+
+Two nullable columns from the same on-open migration that brought in `answers` and `occasion_id`, obeying the same rule: **NULL means never asked**. So `photos.alt` is its own resume marker — kill the run, start it again, it picks up where it stopped, working the oldest photos first so a backfill you interrupt has covered your history rather than last weekend — and a backfill reads `out_path`, the 2048px oriented stripped JPEG we already wrote, so it does not need the source tree mounted at all. A generation that fails leaves the photo exactly as it was and adds one to the failure count, which is what makes the next `--describe` try it again rather than treating it as finished. And a *reprocess* — a touched mtime, a `--re-ask`, a JPEG deleted and re-created — does not cost you the caption either: the ingest's `upsert` writes the columns the ingest owns and leaves the two it does not.
+
+**A wrong server costs eight requests, not the library.** If keepers fail and *none* succeed, the pass stops after the eighth and tells you to check `[describe].url` and `[describe].name`. Keying on nothing-having-succeeded rather than on how the request failed is what makes that safe to act on: eight unreadable JPEGs in a thousand is a library, not a dead endpoint, and stopping there would cost the other nine hundred. What it catches is the pairing — a URL pointed at the deciding model, a host that is merely routable, a name a server routing on the field answers 404 to — which spent one photo at a time would be discovered 33000 times over several days, every one of those failures leaving `alt` NULL so the next run queued the whole lot again. Nothing is written when it stops.
+
+**One generation, two claims.** `photos.landmark` is the second line of the same reply — "name a recognisable landmark, or `none`" — so a place costs no extra request. `none` is stored as NULL, which keeps "looked, nothing recognisable" and "never looked" as one value instead of two that can disagree. There is deliberately no `landmarks` *question*: a `noul` question can only be wrong quietly, whereas "Golden Gate Bridge" printed beside a filename is a claim a human can see and reject. It is a hint everywhere downstream and never a fact.
+
+**The prompt refuses to guess.** No names, no brands, no relationships: the model has no way to know who these people are, and no step in this plan gives it one, so a caption has to live with "a woman". The prompt is a `const` in the binary and the sampling is greedy, so the same JPEG produces the same sentence on every run and a prompt change is a diff rather than a config edit someone made quietly. The gate for trusting any of this is a human reading a dozen captions of their own photos for invented detail — a captioner that guesses is worse than no captioner, because the guess is stored as fact and read aloud to someone who cannot see the photo.
+
+**Nothing is decided by a caption.** Folders and the decision model still own placement; no photo changes category, decision, or folder because of what the captioner said. That is what makes the whole step cheap to undo.
+
+`photo-collect stats` grows an `alt text: 4120 of 33480 keepers described, 61 claiming a landmark` line once the pass has started, and stays quiet about it until then — a library that has never been described is not a broken one.
+
+### Finding a photo by what it says
+
+```sh
+photo-collect grep sandcastle dusk
+photo-collect grep "harbour bridge" --limit 200
+```
+
+```
+final/20240802-161203_5c3d2e1f.jpg  A woman and a child build a sandcastle at dusk, the tide a long way out.
+final/20240719-110244_9f8e7d6c.jpg  Two people lean on a railing with a suspension bridge behind them.  [Golden Gate Bridge]
+
+2 matches for "sandcastle dusk" · 4120 of 33480 keepers have alt text · keyword match on words, not meaning
+```
+
+It is called `grep` rather than `search` on purpose, and the last clause of the footer says so again: it matches the words the captioner happened to choose. Every term has to appear (`sandcastle dusk` means a dusk sandcastle, not either), `%` is a character rather than a wildcard, and the landmark is searched alongside the description. Matching *meaning* wants an embedding of `alt` scanned by cosine distance — the same shape as the perceptual-hash index — which wants an embedding source this build does not have. That is the open question in `PLAN.md`; until it is answered the command is not named as though it did the smarter thing.
+
 ## Dedup
 
 - **Exact duplicates** (identical sha256) are always skipped and recorded.
@@ -168,7 +232,9 @@ Two server-side details are worth confirming with one `curl` before a long run, 
 - Rows written by the three-question build keep their decision and lose their probabilities: the `p_keep`/`p_sensitive`/`p_blur` columns are dropped on open, because numbers about questions nobody asks cannot answer "what is this a photo of". Such a photo shows a bare `keep` in `review` and no category in `stats` until `ingest --re-ask` asks it the set the build uses. The same applies to any question that is later renamed or retired: a `pet` row asked when the question was `wildlife` claims no `pet` until it is asked again.
 - That migration runs the first time a new build opens an old manifest, and it is a one-way door: a binary from before it expects those columns and will not open the file afterwards. Copy `db.sqlite3` before the first run of a new build if you want the option of going back. It is cheap — the manifest is one file, and it holds provenance, not photos.
 - Categories are descriptive only. Nothing routes a photo on the strength of being `food` or `urban`, so a wrong category costs you a bad query and never a photo — but it also means `stats` is only as good as the labels, and the labels are a small model's first guess at your life.
+- Captions are the same problem in prose, and `photos.landmark` is the sharpest form of it: a place name in the `grep` output is a claim off a small model, not something the library knows. Nothing routes on either, so a wrong one costs you a bad line in a listing — but alt text is read aloud by a screen reader, which makes an invented detail worse here than anywhere else in the manifest. Read a dozen of your own before trusting the pass, and note that `grep` inherits the captioner's vocabulary: it cannot find a sandcastle that was captioned "a child digging in the sand".
+- `grep` is a keyword scan. It is not called `search` because it does not match meaning, and every term has to appear, so one unlucky word in your query returns nothing rather than almost the right photos. Embeddings over `alt` are the fix and the open question (see `PLAN.md`).
 
 ## Where the plans live
 
-`PLAN.md` is the current plan. Occasions is shipped (step 2: `photos.occasion_id`, `photo-collect occasions`); what is left is descriptions, and naming, which needs descriptions as well as occasions — plus faces, which nothing else waits for and which can go first, last, or not at all. `docs/plan-v1.md` is the retired record of the first phase — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. When they disagree, the code is right and the document needs fixing.
+`PLAN.md` is the current plan. Occasions and descriptions are shipped (steps 2 and 3: `photos.occasion_id`, `photos.alt`, `photos.landmark`, `photo-collect occasions`, `photo-collect grep`); what is left is naming occasions, which needs both of those — plus faces, which nothing else waits for and which can go first, last, or not at all. `docs/plan-v1.md` is the retired record of the first phase — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. When they disagree, the code is right and the document needs fixing.

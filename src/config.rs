@@ -61,6 +61,21 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 # min_photos = 5                         # a shorter run gets no session at all: four shots before
 #                                         # dinner is not an occasion, and a listing of one-photo
 #                                         # sessions is noise.
+
+# [describe]
+# url = "http://192.0.2.50:8080"       # a SECOND model: a vision-language model that can write,
+#                                         # served by the same llama-server binary. Deliberately not
+#                                         # defaulted to [model].url — d1-2B reads probabilities and
+#                                         # has no generative head to answer with, so pointing this
+#                                         # at it produces nothing useful. Required to run ingest
+#                                         # --describe.
+# name = "lfm-vl"                        # sent as the request's "model", which a request without
+#                                         # one is rejected for. A server that loaded one model
+#                                         # ignores the value; one that routes on it 404s a name it
+#                                         # is not serving, so set this to what yours answers to.
+# workers = 4                            # concurrent captions. Raise it only to match llama-server's
+#                                         # --parallel: requests past that queue on the server, and a
+#                                         # queued request still counts against the read timeout.
 "#;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -72,6 +87,7 @@ pub struct Config {
   pub output: Output,
   pub workers: Workers,
   pub occasions: Occasions,
+  pub describe: Describe,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -108,7 +124,8 @@ pub struct Paths {
 pub struct Model {
   pub url: Option<String>,
   /// Sent as the request's `model`. llama-server's OpenAI-compatible layer
-  /// rejects a request that omits it, and never looks at the value.
+  /// rejects a request that omits it; one that loaded a single model ignores the
+  /// value, one that routes on it wants the name it is actually serving.
   pub name: String,
   /// Which answers throw a photo out of the library. Question ids, and only
   /// question ids: `[model] exclude_categories = ["blur"]` is a rule about what
@@ -237,6 +254,47 @@ impl Default for Occasions {
   }
 }
 
+/// The model that writes, as distinct from the one that decides.
+///
+/// `[model]` asks sixteen yes/no questions and reads a probability off one
+/// token: zero generated tokens per photo, and no way to say anything else.
+/// Captions need a vision-language model with a generative head, which is a
+/// different checkpoint on the same `llama-server` binary and a different
+/// endpoint (`/v1/chat/completions`). Two sections because two models, and
+/// because `[describe].url` defaulting to `[model].url` would point every
+/// caption request at a model that cannot write one.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Describe {
+  /// Absent means `--describe` refuses at startup rather than failing once per
+  /// photo.
+  pub url: Option<String>,
+  /// Sent as the request's `model`, like `[model].name`: llama-server's
+  /// OpenAI-compatible layer rejects a request that omits it.
+  ///
+  /// A server that loaded one model answers from that checkpoint whatever the
+  /// field says, so any non-empty value works. A server that *routes* on it —
+  /// llama-server's router mode, or anything else speaking the OpenAI protocol —
+  /// answers 404 to a name it is not serving, and that is one failure per
+  /// keeper. It is a key rather than a constant for that reason.
+  pub name: String,
+  /// Concurrent caption requests. The bottleneck is one server's inference
+  /// slots, not this machine's cores, so it is its own number rather than
+  /// `[workers].count` — and it is deliberately small, because a request that
+  /// is queued on the server still counts against the read timeout.
+  pub workers: usize,
+}
+
+impl Default for Describe {
+  fn default() -> Self {
+    Self {
+      url: None,
+      name: "lfm-vl".into(),
+      workers: 4,
+    }
+  }
+}
+
 /// A key that takes either one value or a list of them, so the old
 /// `source = "..."` and the new `sources = [...]` are one field rather than two
 /// that could disagree about which roots exist.
@@ -346,6 +404,29 @@ impl Config {
         o.min_photos
       );
     }
+    // `[describe].url` being unset is a legitimate state — nothing is described
+    // unless `--describe` is passed — so `run` is what refuses that pairing.
+    // What is checked here is the two things that would fail on every single
+    // photo instead: a URL with the wrong scheme, and a worker count that makes
+    // the pass impossible to start.
+    let d = &self.describe;
+    if let Some(url) = &d.url {
+      if !(url.starts_with("http://") || url.starts_with("https://"))
+      {
+        bail!(
+          "[describe] url must start with http:// or https://, got {url}"
+        );
+      }
+    }
+    if d.name.trim().is_empty() {
+      bail!("[describe] name must not be empty: llama-server rejects requests without one");
+    }
+    if d.workers < 1 || d.workers > 64 {
+      bail!(
+        "[describe] workers must be between 1 and 64, got {}",
+        d.workers
+      );
+    }
     Ok(())
   }
 }
@@ -436,6 +517,10 @@ mod tests {
             [occasions]
             gap_hours = 1.5
             min_photos = 12
+            [describe]
+            url = "http://host:8081"
+            name = "lfm2-vl-1p6b"
+            workers = 2
             "#,
     )
     .unwrap();
@@ -456,6 +541,50 @@ mod tests {
     assert_eq!(c.workers.count, Some(4));
     assert_eq!(c.occasions.gap_hours, 1.5);
     assert_eq!(c.occasions.min_photos, 12);
+    assert_eq!(c.describe.url.unwrap(), "http://host:8081");
+    assert_eq!(c.describe.name, "lfm2-vl-1p6b");
+    assert_eq!(c.describe.workers, 2);
+  }
+
+  /// `[describe]` is the one model section that may be absent: a library with no
+  /// captioner is normal, not broken, and it ingests exactly as it always did.
+  /// `name` still has a value because llama-server rejects a request without
+  /// one, and `url` does not default to `[model].url` because that model cannot
+  /// answer a caption request at all.
+  #[test]
+  fn the_description_model_is_absent_until_it_is_configured() {
+    let c: Config =
+      toml::from_str("[paths]\nsources = [\"/a\"]").unwrap();
+    assert_eq!(c.describe.url, None);
+    assert_eq!(c.describe.name, "lfm-vl");
+    assert_eq!(c.describe.workers, 4);
+    // An unset url is a library that has never been captioned, so `validate`
+    // passes: `run` is what refuses the pairing with `--describe`.
+    assert!(c.validate().is_ok());
+    // A typo in the section fails loudly, because a misspelled `url` would look
+    // exactly like a library nobody has described.
+    assert!(
+      toml::from_str::<Config>("[describe]\nurs = \"x\"").is_err()
+    );
+    // The two numbers that would fail on every photo instead of at startup.
+    assert!(Config {
+      describe: Describe {
+        url: Some("host:8080".into()),
+        ..Default::default()
+      },
+      ..Default::default()
+    }
+    .validate()
+    .is_err());
+    assert!(Config {
+      describe: Describe {
+        workers: 0,
+        ..Default::default()
+      },
+      ..Default::default()
+    }
+    .validate()
+    .is_err());
   }
 
   /// An operator who wants one long occasion a day should be able to say so,

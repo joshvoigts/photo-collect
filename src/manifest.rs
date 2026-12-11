@@ -1,3 +1,4 @@
+use crate::decide::Decision;
 use crate::naming;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
@@ -47,8 +48,8 @@ pub struct Record {
 
 /// A photo's session is deliberately not mirrored on `Record`. It is derived
 /// from `taken_at` by `occasion::refresh` at the end of every run, and `upsert`
-/// is an `INSERT OR REPLACE` — so a row carrying an id through a re-ingest would
-/// be claiming the session of a timestamp it no longer has. Read it back with
+/// clears the column — a row carrying an id through a re-ingest would be claiming
+/// the session of a timestamp it no longer has. Read it back with
 /// `occasion_rows`, write it with `set_occasions`.
 #[derive(Debug, Clone)]
 pub struct OccasionRow {
@@ -103,6 +104,39 @@ pub struct SessionList {
   pub grouped: i64,
 }
 
+/// A keeper waiting for a caption, plus the JPEG to describe. Like
+/// [`OccasionRow`], this is deliberately not mirrored on `Record`: the caption
+/// columns are not the ingest's to write, and a struct built for the pass says
+/// so in one place.
+#[derive(Debug, Clone)]
+pub struct CaptionTarget {
+  pub src_path: String,
+  /// The JPEG we wrote, not the original: it is already resized, oriented and
+  /// EXIF-stripped, which is what lets a backfill run without the source tree.
+  pub out_path: String,
+}
+
+/// One stored caption, as the keyword scan returns it.
+#[derive(Debug, Clone)]
+pub struct CaptionHit {
+  pub out_path: String,
+  pub alt: String,
+  pub landmark: Option<String>,
+}
+
+/// How far the description pass has reached, over keepers only. The denominator
+/// is what makes the number honest: "312 described" beside "8900 keepers" is a
+/// progress report, and on its own it is a boast.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CaptionCounts {
+  pub keepers: i64,
+  pub described: i64,
+  /// Captions that claimed a recognisable place. The smallest of the three, and
+  /// the one to read sceptically: a place name is a small model's guess that a
+  /// human can see and correct.
+  pub landmarks: i64,
+}
+
 pub struct Stats {
   pub by_status: Vec<(String, i64)>,
   pub by_decision: Vec<(String, i64)>,
@@ -134,6 +168,8 @@ CREATE TABLE IF NOT EXISTS photos (
   out_bytes   INTEGER NOT NULL DEFAULT 0,
   error       TEXT,
   occasion_id TEXT,
+  alt         TEXT,
+  landmark    TEXT,
   ingested_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS photos_status ON photos(status);
@@ -240,6 +276,23 @@ impl Manifest {
     conn.execute_batch(
       "CREATE INDEX IF NOT EXISTS photos_occasion ON photos(occasion_id);",
     )?;
+    // The two caption columns arrive the same way — NULL means never asked, so
+    // a database from before the description pass is simply a library nobody has
+    // described yet, and `alt IS NULL` selects every keeper, which is exactly the
+    // backfill `ingest --describe` is meant to run. No index: the caption lookup
+    // is a substring scan no index can serve.
+    for column in ["alt", "landmark"] {
+      let present: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = ?1",
+        [column],
+        |r| r.get(0),
+      )?;
+      if present == 0 {
+        conn.execute_batch(&format!(
+          "ALTER TABLE photos ADD COLUMN {column} TEXT;"
+        ))?;
+      }
+    }
     // `rejected` was this state's name while only a human could reach it.
     // The folder and the meaning both widened, so the value follows.
     conn.execute_batch("UPDATE photos SET status = 'excluded' WHERE status = 'rejected';")?;
@@ -295,13 +348,39 @@ impl Manifest {
     Ok(rows)
   }
 
-  /// Insert or replace the row for `r.src_path`.
+  /// Insert a row, or update every column the ingest owns on the existing one.
+  ///
+  /// `ON CONFLICT DO UPDATE` rather than `INSERT OR REPLACE`, and the list in the
+  /// `SET` is the whole point: it is the set of columns a re-encode is allowed to
+  /// overwrite, and everything else on the row survives being reprocessed.
+  ///
+  /// `occasion_id` is in the list *as NULL*, which is what `INSERT OR REPLACE`
+  /// did before and is still right: this statement just rewrote `taken_at`, the
+  /// one thing the session is derived from, so the id beside it describes a
+  /// timestamp that may no longer exist. Clearing it is honest — "not grouped
+  /// yet" — and the refresh at the end of the same run puts it back. A run that
+  /// dies halfway therefore leaves a missing id rather than a wrong one.
+  ///
+  /// `alt` and `landmark` are absent from the list on purpose, and the
+  /// asymmetry is the reason this statement exists: a session id can be
+  /// recomputed from the row in milliseconds, and a caption cannot be recomputed
+  /// at all short of paying for another generation. So a touched mtime, a
+  /// `--re-ask`, or a JPEG that went missing and was re-created must not throw
+  /// away the sentence the description pass spent real time writing.
   pub fn upsert(&self, r: &Record) -> Result<()> {
     let conn = self.conn();
     conn.execute(
-            "INSERT OR REPLACE INTO photos (src_path, size, mtime_ns, sha256, phash, format, taken_at, \
+            "INSERT INTO photos (src_path, size, mtime_ns, sha256, phash, format, taken_at, \
              status, decision, answers, near_of, near_dist, out_path, out_bytes, error, ingested_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+             ON CONFLICT(src_path) DO UPDATE SET \
+             size = excluded.size, mtime_ns = excluded.mtime_ns, sha256 = excluded.sha256, \
+             phash = excluded.phash, format = excluded.format, taken_at = excluded.taken_at, \
+             status = excluded.status, decision = excluded.decision, answers = excluded.answers, \
+             near_of = excluded.near_of, near_dist = excluded.near_dist, \
+             out_path = excluded.out_path, out_bytes = excluded.out_bytes, \
+             error = excluded.error, ingested_at = excluded.ingested_at, \
+             occasion_id = NULL",
             params![
                 &r.src_path, &r.size, &r.mtime_ns, &r.sha256, &r.phash, &r.format, &r.taken_at,
                 &r.status, &r.decision, &r.answers, &r.near_of, &r.near_dist, &r.out_path,
@@ -657,6 +736,147 @@ impl Manifest {
       grouped,
     })
   }
+
+  /// Keepers waiting for a caption, oldest first — and oldest-first really is
+  /// the order the description pass consumes them, because `describe::run`
+  /// takes from the *front* of the queue. Worth stating outright: a `Vec::pop`
+  /// here would quietly reverse it, and since `alt` is the resume marker, which
+  /// end of a 30000-photo backfill you have when you stop the run is exactly
+  /// what this ordering decides.
+  ///
+  /// Keepers only, and only rows that have an output to describe. A photo in
+  /// `review/` is a question someone has not answered yet — captioning it means
+  /// paying a generation for the pile that is about to be thrown out, which is
+  /// the waste this step is built to avoid. A row with `status = placed` and no
+  /// decision came from `--no-decide` and has had no keeper declared.
+  ///
+  /// `all` is `--re-describe`: it drops the `alt IS NULL` test and revisits
+  /// every keeper, which is how a changed prompt reaches a library that was
+  /// captioned under the old one. Note that the JPEG is what is read, not the
+  /// original — the output is already resized, oriented and stripped, so a
+  /// backfill never needs the source tree.
+  pub fn caption_targets(
+    &self,
+    all: bool,
+  ) -> Result<Vec<CaptionTarget>> {
+    let conn = self.conn();
+    let mut stmt = conn.prepare(
+      "SELECT src_path, out_path FROM photos \
+             WHERE status = ?1 AND decision = ?2 AND out_path IS NOT NULL \
+             AND (?3 OR alt IS NULL) \
+             ORDER BY COALESCE(taken_at, ''), src_path",
+    )?;
+    let rows = stmt.query_map(
+      params![STATUS_PLACED, Decision::Keep.as_str(), all],
+      |r| {
+        Ok(CaptionTarget {
+          src_path: r.get(0)?,
+          out_path: r.get(1)?,
+        })
+      },
+    )?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+  }
+
+  /// Store one caption. Returns false when no row was updated — the photo left
+  /// the library while its caption was being generated, which is worth knowing
+  /// rather than assuming, because it means the generation was spent on nothing.
+  pub fn set_caption(
+    &self,
+    src_path: &str,
+    alt: &str,
+    landmark: Option<&str>,
+  ) -> Result<bool> {
+    let conn = self.conn();
+    let updated = conn.execute(
+      "UPDATE photos SET alt = ?1, landmark = ?2 WHERE src_path = ?3",
+      params![alt, landmark, src_path],
+    )?;
+    Ok(updated > 0)
+  }
+
+  /// How far the description pass has reached: the denominator every caption
+  /// number is quoted against, so "312 described" is never read as "everything".
+  pub fn caption_counts(&self) -> Result<CaptionCounts> {
+    let conn = self.conn();
+    let (keepers, described, landmarks) = conn.query_row(
+      "SELECT COUNT(*), COUNT(alt), COUNT(landmark) FROM photos \
+             WHERE status = ?1 AND decision = ?2",
+      params![STATUS_PLACED, Decision::Keep.as_str()],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(CaptionCounts {
+      keepers,
+      described,
+      landmarks,
+    })
+  }
+
+  /// A keyword scan over the captions: photos whose alt text or landmark contains
+  /// every one of `terms`.
+  ///
+  /// A keyword scan, and named for what it is. Matching on meaning wants an
+  /// embedding of `alt` scanned by cosine distance — the same shape as the
+  /// perceptual-hash index — and that wants an embedding source this build does
+  /// not have yet, so this is the stopgap and it is called `grep` rather than
+  /// `search` so nobody mistakes a word match for a thought.
+  ///
+  /// `instr` and not `LIKE`: `%` and `_` are ordinary characters in a phrase a
+  /// human typed, and `instr` needs no escaping to treat them that way. Both
+  /// sides are lowered with `lower`, which in SQLite means ASCII only, so the
+  /// terms are lowered the same way rather than with Rust's Unicode one.
+  ///
+  /// Every term has to appear (`sandcastle dusk` means a dusk sandcastle, not
+  /// either), which is the stricter reading and the one that fails loudly: an
+  /// `OR` would return the whole beach and look like a working search.
+  pub fn captions(
+    &self,
+    terms: &[String],
+    limit: usize,
+  ) -> Result<(Vec<CaptionHit>, CaptionCounts)> {
+    // One placeholder per term, reused inside each arm of the pair: a numbered
+    // parameter can appear twice in a statement, which is what keeps the arity
+    // countable in the string built below.
+    let mut sql = String::from(
+      "SELECT out_path, alt, landmark FROM photos \
+             WHERE status = ?1 AND decision = ?2 AND alt IS NOT NULL",
+    );
+    for i in 0..terms.len() {
+      sql.push_str(&format!(
+        " AND (instr(lower(alt), ?{p}) > 0 \
+                 OR instr(lower(COALESCE(landmark, '')), ?{p}) > 0)",
+        p = i + 3
+      ));
+    }
+    // The limit is interpolated rather than bound: LIMIT wants an integer and
+    // this is a `usize` off clap, so there is no operator text to inject, and
+    // binding it as text instead would leave the statement relying on SQLite's
+    // idea of when a string is a number.
+    sql.push_str(&format!(
+      " ORDER BY COALESCE(taken_at, '') DESC, src_path LIMIT {limit}"
+    ));
+    let mut args: Vec<String> =
+      vec![STATUS_PLACED.into(), Decision::Keep.as_str().into()];
+    args.extend(terms.iter().map(|t| t.to_ascii_lowercase()));
+    // The guard goes before the counts: `caption_counts` takes the same lock, and
+    // the connection behind it is not re-entrant.
+    let hits = {
+      let conn = self.conn();
+      let mut stmt = conn.prepare(&sql)?;
+      let rows = stmt.query_map(
+        rusqlite::params_from_iter(args.iter()),
+        |r| {
+          Ok(CaptionHit {
+            out_path: r.get(0)?,
+            alt: r.get(1)?,
+            landmark: r.get(2)?,
+          })
+        },
+      )?;
+      rows.filter_map(|r| r.ok()).collect::<Vec<_>>()
+    };
+    Ok((hits, self.caption_counts()?))
+  }
 }
 
 /// One row of a session, as the listing reads it: enough to name the photo, to
@@ -970,6 +1190,288 @@ mod tests {
     assert!(srcs(DecisionFilter::Is("keep")).is_empty());
   }
 
+  /// The description pass works over keepers — what is in `final/` — and over the
+  /// JPEG we wrote rather than the original, so a backfill needs no source tree.
+  /// A photo still in `review/` is a question nobody has answered, and paying a
+  /// generation for the pile that may be thrown out tomorrow is the waste the
+  /// whole step is built to avoid.
+  #[test]
+  fn captions_are_queued_for_keepers_only() {
+    let m = mem();
+    let mut keeper = rec("/k.jpg", STATUS_PLACED);
+    keeper.decision = Some(Decision::Keep.as_str().into());
+    keeper.out_path =
+      Some("/out/final/20240615-180000_aaaaaaaa.jpg".into());
+    let mut unsure = rec("/r.jpg", STATUS_PLACED);
+    unsure.decision = Some(Decision::Review.as_str().into());
+    unsure.out_path =
+      Some("/out/review/20240615-180100_bbbbbbbb.jpg".into());
+    // Placed by `--no-decide`: nobody has declared this one a keeper.
+    let mut undecided = rec("/u.jpg", STATUS_PLACED);
+    undecided.out_path =
+      Some("/out/review/20240615-180200_cccccccc.jpg".into());
+    // A keeper with no output has no JPEG to read.
+    let mut no_output = rec("/n.jpg", STATUS_PLACED);
+    no_output.decision = Some(Decision::Keep.as_str().into());
+    // Out of the library, and never in one.
+    let mut excluded = rec("/e.jpg", STATUS_EXCLUDED);
+    excluded.decision = Some(Decision::Exclude.as_str().into());
+    excluded.out_path =
+      Some("/out/exclude/20240615-180300_dddddddd.jpg".into());
+    let dup = rec("/d.jpg", STATUS_DUP_EXACT);
+    for r in
+      [&keeper, &unsure, &undecided, &no_output, &excluded, &dup]
+    {
+      m.upsert(r).unwrap();
+    }
+    let queued = |all: bool| -> Vec<String> {
+      m.caption_targets(all)
+        .unwrap()
+        .iter()
+        .map(|t| t.src_path.clone())
+        .collect()
+    };
+    assert_eq!(queued(false), vec!["/k.jpg"]);
+    assert_eq!(
+      m.caption_targets(false).unwrap()[0].out_path,
+      "/out/final/20240615-180000_aaaaaaaa.jpg",
+      "the description is generated from the JPEG we wrote"
+    );
+    assert_eq!(queued(true), vec!["/k.jpg"]);
+
+    // The resume marker: a keeper whose `alt` is set is not asked again, and
+    // `--re-describe` is precisely the flag that drops that filter.
+    let mut twice = keeper.clone();
+    twice.src_path = "/k2.jpg".into();
+    twice.out_path =
+      Some("/out/final/20240615-180400_eeeeeeee.jpg".into());
+    m.upsert(&twice).unwrap();
+    m.set_caption(
+      "/k2.jpg",
+      "A bench on a headland over grey water.",
+      None,
+    )
+    .unwrap();
+    assert_eq!(queued(false), vec!["/k.jpg"]);
+    assert_eq!(
+      queued(true).len(),
+      2,
+      "--re-describe revisits what has already been described"
+    );
+    // A row that is not there gets nothing written, and says so: the generation
+    // was spent on a photo that left the library.
+    assert!(
+      !m.set_caption("/gone.jpg", "Nothing.", None).unwrap(),
+      "the caller has to be able to tell a write from a no-op"
+    );
+    let counts = m.caption_counts().unwrap();
+    assert_eq!(
+      (counts.keepers, counts.described, counts.landmarks),
+      (3, 1, 0),
+      "the denominator counts keepers, not every row — including `/n.jpg`, \
+       which has no JPEG to describe and so sits in the denominator and never \
+       in the queue"
+    );
+  }
+
+  /// The order is the contract rather than an accident of the query: the pass
+  /// works through this list from the front, so oldest first means an
+  /// interrupted backfill has covered the past instead of last weekend.
+  #[test]
+  fn the_caption_queue_is_oldest_first() {
+    let m = mem();
+    let keeper = |src: &str, taken: Option<&str>| {
+      let mut r = rec(src, STATUS_PLACED);
+      r.decision = Some(Decision::Keep.as_str().into());
+      r.taken_at = taken.map(|t| t.to_string());
+      r.out_path = Some(format!("/f/{src}.jpg"));
+      m.upsert(&r).unwrap();
+    };
+    keeper("/yesterday.jpg", Some("20240615-180000"));
+    keeper("/today.jpg", Some("20240616-090000"));
+    keeper("/last-year.jpg", Some("20230802-161203"));
+    // `COALESCE(taken_at, '')` sorts an undated photo to the head, so a keeper
+    // with no timestamp is described before the library rather than never.
+    keeper("/undated.jpg", None);
+    let queued: Vec<String> = m
+      .caption_targets(false)
+      .unwrap()
+      .iter()
+      .map(|t| t.src_path.clone())
+      .collect();
+    assert_eq!(
+      queued,
+      vec![
+        "/undated.jpg",
+        "/last-year.jpg",
+        "/yesterday.jpg",
+        "/today.jpg"
+      ],
+      "consumed from the front, so it has to arrive oldest first"
+    );
+  }
+
+  /// A caption costs a generation and a session id costs nothing, so a reprocess
+  /// treats the two differently: `alt` and `landmark` ride through the rewrite,
+  /// `occasion_id` is cleared because the rewrite just changed the `taken_at` the
+  /// session is derived from.
+  #[test]
+  fn a_reprocess_keeps_the_caption_and_drops_the_derived_id() {
+    let m = mem();
+    let mut keeper = rec("/a.jpg", STATUS_PLACED);
+    keeper.decision = Some(Decision::Keep.as_str().into());
+    keeper.taken_at = Some("20240615-180000".into());
+    keeper.out_path =
+      Some("/out/final/20240615-180000_aaaaaaaa.jpg".into());
+    keeper.out_bytes = 4242;
+    m.upsert(&keeper).unwrap();
+    m.set_caption(
+      "/a.jpg",
+      "A boy rides a bicycle down a gravel drive.",
+      Some("the old church tower".into()),
+    )
+    .unwrap();
+    m.set_occasions(&[(
+      "/a.jpg".into(),
+      Some("20240615-180000".into()),
+    )])
+    .unwrap();
+
+    // A fresh whole-row write, which is how every re-encode ends: new sizes, new
+    // output, not one word about the caption.
+    let mut again = keeper.clone();
+    again.size = 999_999;
+    again.out_bytes = 5150;
+    m.upsert(&again).unwrap();
+    let row = m.get("/a.jpg").unwrap().unwrap();
+    assert_eq!(row.size, 999_999, "the ingest owns its own columns");
+    assert_eq!(row.out_bytes, 5150);
+    assert_eq!(
+      m.caption_counts().unwrap().described,
+      1,
+      "the sentence the description pass paid for is still there"
+    );
+    assert_eq!(
+      m.caption_counts().unwrap().landmarks,
+      1,
+      "and so is the claim beside it"
+    );
+    assert_eq!(
+      m.occasion_rows().unwrap()[0].occasion_id,
+      None,
+      "the id describes a timestamp this rewrite replaced"
+    );
+
+    // A failed attempt, then a run that places it again: the caption outlives
+    // both, because neither one can produce a better sentence.
+    m.mark_error(&rec("/a.jpg", STATUS_ERROR)).unwrap();
+    m.upsert(&keeper).unwrap();
+    let (hits, counts) = m.captions(&["bicycle".into()], 10).unwrap();
+    assert_eq!(hits.len(), 1, "still findable by what it says");
+    assert_eq!(
+      hits[0].landmark.as_deref(),
+      Some("the old church tower")
+    );
+    assert_eq!(counts.described, 1);
+  }
+
+  /// A keyword scan, with nothing about it pretending to understand the question:
+  /// every word has to appear, `%` is a character, and both the description and
+  /// the landmark are searched.
+  #[test]
+  fn the_caption_scan_wants_every_word_and_no_wildcards() {
+    let m = mem();
+    let described =
+      |src: &str, taken: &str, alt: &str, landmark: Option<&str>| {
+        let mut r = rec(src, STATUS_PLACED);
+        r.decision = Some(Decision::Keep.as_str().into());
+        r.taken_at = Some(taken.into());
+        r.out_path = Some(format!("/f/{taken}.jpg"));
+        m.upsert(&r).unwrap();
+        m.set_caption(src, alt, landmark).unwrap();
+      };
+    described(
+      "/a.jpg",
+      "20240615-180000",
+      "A woman and a child build a sandcastle at dusk.",
+      None,
+    );
+    described(
+      "/b.jpg",
+      "20240616-110000",
+      "Two gulls over a harbour wall.",
+      Some("Golden Gate Bridge".into()),
+    );
+    // A keeper nothing has described yet, and a caption belonging to a photo that
+    // is no longer in the library.
+    let mut quiet = rec("/c.jpg", STATUS_PLACED);
+    quiet.decision = Some(Decision::Keep.as_str().into());
+    quiet.out_path =
+      Some("/out/final/20240617-090000_cccccccc.jpg".into());
+    m.upsert(&quiet).unwrap();
+    let mut vetoed = rec("/e.jpg", STATUS_EXCLUDED);
+    vetoed.out_path =
+      Some("/out/exclude/20240618-090000_dddddddd.jpg".into());
+    m.upsert(&vetoed).unwrap();
+    m.set_caption("/e.jpg", "A sandcastle, but in the bin.", None)
+      .unwrap();
+
+    let found = |terms: &[&str]| -> Vec<String> {
+      m.captions(
+        &terms.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+        10,
+      )
+      .unwrap()
+      .0
+      .iter()
+      .map(|h| h.out_path.clone())
+      .collect()
+    };
+    let one = "/f/20240615-180000.jpg";
+    assert_eq!(found(&["sandcastle"]), vec![one]);
+    assert_eq!(
+      found(&["sandcastle", "dusk"]),
+      vec![one],
+      "both words are about the same photo"
+    );
+    assert!(
+      found(&["sandcastle", "harbour"]).is_empty(),
+      "one word each across two photos is not a match"
+    );
+    assert_eq!(
+      found(&["SANDCASTLE"]).len(),
+      1,
+      "the query is not case-sensitive"
+    );
+    assert_eq!(
+      found(&["harbour", "bridge"]).len(),
+      1,
+      "the landmark is searched beside the description"
+    );
+    assert!(
+      found(&["%"]).is_empty(),
+      "a percent sign is a character, not a wildcard"
+    );
+    assert!(
+      found(&["sandcastle", "bin"]).is_empty(),
+      "an excluded photo's caption is not the library's"
+    );
+    // Newest first: a scan is a browse, and the photos you took last week are the
+    // ones you are trying to find.
+    assert_eq!(found(&["a"]), vec!["/f/20240616-110000.jpg", one],);
+    // The counts the footer quotes. Three keepers, two with alt text: the third
+    // is in the denominator precisely so the line says how much of the library is
+    // still waiting.
+    let counts = m.captions(&["sandcastle".into()], 10).unwrap().1;
+    assert_eq!(
+      (counts.keepers, counts.described, counts.landmarks),
+      (3, 2, 1)
+    );
+    // `--limit` is honoured, and a page as long as the limit is the signal that
+    // there may be more.
+    assert_eq!(m.captions(&["a".into()], 1).unwrap().0.len(), 1);
+  }
+
   #[test]
   fn mark_error_keeps_previous_result() {
     let m = mem();
@@ -1073,6 +1575,19 @@ mod tests {
     // finds nothing, rather than failing on a missing column.
     assert!(m.occasion_rows().unwrap().is_empty());
     occasion::refresh(&m, &Occasions::default()).unwrap();
+    // So do the caption columns. The old row is a keeper, so it is already a
+    // photo `--describe` would queue — with no output to read, which is the
+    // other half of the filter, and why the queue is empty rather than wrong.
+    let counts = m.caption_counts().unwrap();
+    assert_eq!(
+      (counts.keepers, counts.described, counts.landmarks),
+      (1, 0, 0),
+      "a database from before the description pass is one nothing has described"
+    );
+    assert!(
+      m.caption_targets(true).unwrap().is_empty(),
+      "no JPEG, nothing to caption"
+    );
     drop(m);
     // Reopening is the same question twice over: the migration must not try to
     // add a column that is there or drop one that is not.

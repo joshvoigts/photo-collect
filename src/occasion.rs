@@ -563,10 +563,12 @@ mod tests {
     );
   }
 
-  /// `upsert` is an `INSERT OR REPLACE`, so a reprocessed photo loses its id and
-  /// gets it back from the refresh at the end of the same run. Losing it is the
-  /// point: the one thing that must never happen is a row keeping the session of
-  /// a timestamp it no longer has.
+  /// `upsert` clears `occasion_id` — it just rewrote the `taken_at` the session is
+  /// derived from — so a reprocessed photo loses its id and gets it back from the
+  /// refresh at the end of the same run. Losing it is the point: the one thing
+  /// that must never happen is a row keeping the session of a timestamp it no
+  /// longer has. A caption, which nothing can recompute, survives the same
+  /// rewrite; see `upsert`.
   #[test]
   fn a_reprocessed_photo_loses_its_session_and_wins_it_back() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();

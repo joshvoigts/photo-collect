@@ -1,0 +1,1126 @@
+//! Descriptions: alt text for the keepers, written by a model that can write.
+//!
+//! A different model than the one that decides. `decide` asks sixteen yes/no
+//! questions and reads a calibrated probability off one token — zero generated
+//! tokens, and no way to say anything that is not one of those sixteen. A caption
+//! needs a vision-language model with a generative head (`[describe].url`, e.g.
+//! `lfm-vl`), served by the same `llama-server` binary on its ordinary
+//! OpenAI-compatible `/v1/chat/completions`.
+//!
+//! The purpose is **accessibility first**: alt text for a screen reader, and a
+//! sentence that survives a photo being emailed somewhere its filename cannot
+//! follow. Search over the captions is a bonus that falls out of having them, and
+//! `photo-collect grep` is the keyword stopgap, named for what it is.
+//!
+//! Nothing here decides anything. `alt` and `landmark` are metadata on a row that
+//! is already placed: no photo changes folder, category or decision because of
+//! what a captioner said about it. That is what keeps this step cheap to undo —
+//! and what makes it safe for the caption to be wrong.
+//!
+//! Cost is the reason for the two rules that follow. A decision request generates
+//! no tokens; a caption generates tens, so the pass is opt-in (`--describe`) and
+//! runs over **keepers only**, after triage — captioning the pile about to be
+//! excluded is pure waste. `photos.alt` is the resume marker the same way
+//! `answers` is: NULL means never asked, so the column carries its own progress
+//! and a run that is killed resumes where it stopped.
+
+use crate::config::Describe;
+use crate::decide;
+use crate::manifest::{CaptionCounts, Manifest};
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+use ureq::Agent;
+
+/// The caption prompt, fixed in the binary.
+///
+/// A `const` for the same reason the sixteen questions are code rather than
+/// config: two runs of the same photo have to be comparable, a prompt that drifts
+/// through somebody's config file makes a re-run unreviewable, and the diff is the
+/// place a change belongs.
+///
+/// It refuses three things on purpose — names, brands, relationships — because
+/// the model has no way to know them and no later step gives it one. A caption
+/// that guesses is worse than no caption: the guess is stored as fact and read
+/// aloud to someone who cannot see the photo. So the caption has to live with "a
+/// woman", and naming people stays where it belongs, in the deferred identity
+/// work.
+///
+/// Both answers come out of one generation. A landmark is not a `noul` question
+/// because a name is not a yes/no: a question can only be wrong quietly, whereas
+/// "Golden Gate Bridge" in a field called `landmark` is a claim a human can see
+/// and correct. Costing no extra request is the point of hanging it off the
+/// caption instead of asking separately. It is still a hint, never a fact.
+pub const PROMPT: &str = concat!(
+  "Describe this photo for someone who cannot see it, in one or two sentences \
+   and 15 to 25 words: what is in the frame, not what it means.\n",
+  "Name people as \"a woman\", \"a boy\", \"two people\". Never guess a name, a \
+   brand, or how anyone is related to anyone else, because you have no way of \
+   knowing any of it.\n",
+  "Reply with exactly two lines and no other text:\n",
+  "ALT: <the description>\n",
+  "LANDMARK: <one recognisable landmark in the frame, or none>",
+);
+
+/// Ceiling on what one generation may write into the manifest — the reason for
+/// the number, and what a reply past it does, are in `request`.
+const MAX_TOKENS: u32 = 128;
+
+/// One generated caption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caption {
+  pub alt: String,
+  /// A recognisable place, or `None` for both "looked and nothing was
+  /// recognisable" and "never looked" — one value rather than two that can
+  /// disagree, which is why the prompt's `none` is never stored.
+  pub landmark: Option<String>,
+}
+
+/// Ask the vision-language model about one JPEG. One request, two lines back.
+pub fn caption(
+  agent: &Agent,
+  url: &str,
+  model: &str,
+  jpeg: &[u8],
+) -> Result<Caption> {
+  let body = request(model, jpeg);
+  let resp = decide::post_json(
+    agent,
+    url,
+    "chat/completions",
+    &body,
+    "caption",
+  )?;
+  let reply = content(&resp).ok_or_else(|| {
+    anyhow!(
+      "response has no message content: {}",
+      decide::brief(&resp)
+    )
+  })?;
+  parse(&reply).ok_or_else(|| {
+    anyhow!(
+      "the model returned no description: {}",
+      brief_text(&reply)
+    )
+  })
+}
+
+/// The body sent to `/v1/chat/completions`, built apart from the request so the
+/// shape can be asserted: a wrong part name or an image in the wrong place is a
+/// 400 on every single photo, which is the class of mistake that should not have
+/// to be discovered by a run.
+fn request(model: &str, jpeg: &[u8]) -> Value {
+  use base64::{engine::general_purpose::STANDARD, Engine as _};
+  let b64 = STANDARD.encode(jpeg);
+  json!({
+    // Required by llama-server's OpenAI-compatible layer, like the decision
+    // request's.
+    "model": model,
+    // Greedy. `PROMPT` is a const and the sampling is not random either, so the
+    // same bytes give the same caption: that is what makes `--re-describe`
+    // comparable run to run rather than a fresh roll each time. Liquid's own
+    // guidance for the VL models is temperature 0.1, which is this behaviour with
+    // the dice left in.
+    "temperature": 0.0,
+    // A description is 15 to 25 words and a landmark is three, so this is room
+    // for both with a model that likes full stops — and a ceiling on what one
+    // runaway generation can write into the manifest. Past it the reply is
+    // truncated, fails to parse, and is counted as a failure rather than stored.
+    "max_tokens": MAX_TOKENS,
+    "stream": false,
+    "messages": [{
+      "role": "user",
+      // llama.cpp's multimodal chat format: the image part goes *before* the
+      // text that refers to it.
+      "content": [
+        {
+          "type": "image_url",
+          "image_url": { "url": format!("data:image/jpeg;base64,{b64}") },
+        },
+        { "type": "text", "text": PROMPT },
+      ],
+    }],
+  })
+}
+
+/// The reply's text. Usually a string; some OpenAI-compatible servers hand back
+/// the content parts array instead, and joining them is three lines rather than a
+/// photo that looks like it cannot be captioned.
+fn content(resp: &Value) -> Option<String> {
+  let content = &resp["choices"][0]["message"]["content"];
+  match content {
+    Value::String(s) => Some(s.clone()),
+    Value::Array(parts) => {
+      let text: Vec<&str> =
+        parts.iter().filter_map(|p| p["text"].as_str()).collect();
+      Some(text.join(" "))
+    }
+    _ => None,
+  }
+}
+
+/// A reply quoted into an error message shortened rather than in full, so one
+/// bad photo does not write a paragraph to stderr.
+fn brief_text(text: &str) -> String {
+  let mut shown: String = text.chars().take(200).collect();
+  if shown.chars().count() < text.chars().count() {
+    shown.push('…');
+  }
+  shown
+}
+
+/// Which field a line opens, if any.
+///
+/// Tolerant of the markdown a chat model dresses a label in — `**Alt:**`,
+/// `- landmark:`, a stray backtick — because the alternative is losing a good
+/// caption over formatting. A line that merely happens to contain a colon ("Two
+/// people: a woman and a child") is not a field: only a name the prompt asked for
+/// counts.
+fn field(line: &str) -> Option<(Field, &str)> {
+  let head = line.trim_start_matches([
+    ' ', '\t', '*', '#', '>', '`', '"', '\'', '-', '\u{2022}',
+  ]);
+  let at = head.find(':')?;
+  // The label has to be a label. A 40-character word before the colon is a
+  // sentence with a colon in it.
+  if at > 16 {
+    return None;
+  }
+  match head[..at].trim().to_ascii_lowercase().as_str() {
+    "alt" | "alt text" | "description" => {
+      Some((Field::Alt, &head[at + 1..]))
+    }
+    "landmark" | "landmarks" | "place" => {
+      Some((Field::Landmark, &head[at + 1..]))
+    }
+    _ => None,
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+  Alt,
+  Landmark,
+}
+
+/// The two lines the prompt asked for, out of whatever the model sent.
+///
+/// The safe direction is always the same one: keep the description, drop the
+/// claim. An unlabelled reply never yields a landmark, because inventing a place
+/// name out of a paragraph that never made one is the failure this step cannot
+/// afford — the plan's gate for this model is *reading captions for invented
+/// detail*, and storing invented detail in a column called `landmark` dresses it
+/// up as something the tool knows.
+fn parse(reply: &str) -> Option<Caption> {
+  let mut alt: Vec<&str> = Vec::new();
+  let mut landmark: Option<&str> = None;
+  let mut unlabelled: Vec<&str> = Vec::new();
+  let mut saw_alt = false;
+  for line in reply.lines() {
+    let line = line.trim();
+    if line.is_empty() {
+      continue;
+    }
+    match field(line) {
+      Some((Field::Alt, rest)) => {
+        saw_alt = true;
+        alt.push(rest);
+      }
+      // The first answer stands: a model that second-guesses itself into a second
+      // `LANDMARK:` line is offering a guess on top of a claim.
+      Some((Field::Landmark, rest)) if landmark.is_none() => {
+        landmark = Some(rest)
+      }
+      Some(_) => {}
+      None => {
+        // An unlabelled line after `ALT:` and before `LANDMARK:` is the caption
+        // carrying over another line. Anywhere else it is prose nobody labelled,
+        // which becomes the whole description when there is no `ALT:` at all.
+        if saw_alt && landmark.is_none() {
+          alt.push(line);
+        } else {
+          unlabelled.push(line);
+        }
+      }
+    }
+  }
+  if alt.is_empty() {
+    alt = unlabelled;
+  }
+  let alt = clean(&alt.join(" "))?;
+  let landmark = landmark
+    .and_then(clean)
+    // `none` and its spellings are NULL, so "looked, no claim" and "never
+    // looked" stay one value.
+    .filter(|claim| !no_claim(claim));
+  Caption { alt, landmark }.separated()
+}
+
+impl Caption {
+  /// Split a claim out of a caption when the model put both answers on one line.
+  ///
+  /// The prompt asks for two lines and most models obey; one that does not still
+  /// separates the two halves with the word `LANDMARK`, and leaving that in place
+  /// puts "landmark none" at the end of a sentence a screen reader reads aloud.
+  /// Only reached when there was no `LANDMARK:` line to read, so the labelled case
+  /// never passes through here.
+  fn separated(self) -> Option<Self> {
+    if self.landmark.is_some() {
+      return Some(self);
+    }
+    // `to_ascii_lowercase` maps byte for byte, so the offset it finds is a valid
+    // one in the original — and the nine bytes of the label are ASCII, so cutting
+    // there cannot land inside a character.
+    let lower = self.alt.to_ascii_lowercase();
+    let Some(at) = lower.find("landmark:") else {
+      return Some(self);
+    };
+    // A reply that is nothing but a label is a claim with no description: a
+    // failure, so the photo keeps its NULL and the next run asks again.
+    let head = clean(&self.alt[..at])?;
+    let claim = clean(&self.alt[at + "landmark:".len()..])
+      .filter(|claim| !no_claim(claim));
+    Some(Caption {
+      alt: head,
+      landmark: claim,
+    })
+  }
+}
+
+/// Collapse the whitespace and take off the wrapping a chat model adds: `**`
+/// bold, surrounding quotes, a code fence's backticks.
+fn clean(text: &str) -> Option<String> {
+  let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+  // Bold markers go from *inside* the sentence as well as around it, because alt
+  // text is read aloud: a screen reader says "asterisk asterisk", and a model that
+  // emphatically captions **a woman** is not putting markdown there on purpose. A
+  // lone `*` stays, since that may be a real character someone typed.
+  let one = one.replace("**", "");
+  // Whitespace is in the pattern rather than a separate pass, because the
+  // wrapping nests: `** "**a caption** "` has a space *between* two kinds of
+  // decoration, and trimming the spaces afterwards would leave the quotes on.
+  let bare = one.trim_matches(|c: char| {
+    c.is_whitespace()
+      || matches!(
+        c,
+        '*'
+          | '`'
+          | '"'
+          | '\''
+          | '\u{201c}'
+          | '\u{201d}'
+          | '\u{2018}'
+          | '\u{2019}'
+      )
+  });
+  (!bare.is_empty()).then(|| bare.to_string())
+}
+
+/// Whether a landmark answer is really `none`.
+///
+/// The prompt asks for the word, and a small model declines in whichever way felt
+/// right: `none visible.`, `N/A`, `No landmark.`, `not recognisable`. Every one of
+/// them means NULL, because a stored "none" and a NULL would be two spellings of
+/// the same fact, and the second would need its own filter in every query
+/// downstream.
+///
+/// The first word decides, and that is deliberately narrow: `Notre Dame` begins
+/// with the letters of a decline and is exactly the answer worth keeping.
+fn no_claim(text: &str) -> bool {
+  let lower = text.to_ascii_lowercase();
+  let bare = lower
+    .trim_matches(|c: char| {
+      !(c.is_alphanumeric() || c == ' ' || c == '/')
+    })
+    .trim();
+  let first = bare.split([' ', '/']).next().unwrap_or("");
+  matches!(
+    first,
+    "" | "n"
+      | "na"
+      | "nil"
+      | "no"
+      | "none"
+      | "not"
+      | "nothing"
+      | "unknown"
+  )
+}
+
+/// What a caption pass did.
+#[derive(Debug)]
+pub struct Pass {
+  /// Captions written this run.
+  pub described: usize,
+  /// Photos whose generation failed. Their rows are untouched — `alt` is still
+  /// NULL — so the next `--describe` tries them again, which is the only reason a
+  /// failure here is recoverable rather than permanent.
+  pub failed: usize,
+  /// Captions generated for a photo that left the library while it was being
+  /// described. The write found no row: nothing is wrong, but the GPU time was
+  /// spent on nothing and it is worth one number.
+  pub abandoned: usize,
+  /// Where the library stands when the pass finishes, keepers included.
+  pub counts: CaptionCounts,
+}
+
+impl Pass {
+  /// The line a caption pass prints, in the middle of which the operator decides
+  /// whether to let it run overnight.
+  ///
+  /// `of N keepers` is the part that has to be on the line: "312 described" alone
+  /// reads like a finished library, and at 8900 keepers it is a quarter of the
+  /// way through an afternoon of inference. `failed` is hidden at zero and never
+  /// hidden otherwise, because the failure is provisional and the operator needs
+  /// to know the next run will try again.
+  pub fn line(&self) -> String {
+    let mut parts = vec![
+      format!("captions: {} written", self.described),
+      format!(
+        "{} of {} keepers have alt text",
+        self.counts.described, self.counts.keepers
+      ),
+    ];
+    if self.counts.landmarks > 0 {
+      parts
+        .push(format!("{} claim a landmark", self.counts.landmarks));
+    }
+    if self.failed > 0 {
+      parts.push(format!("{} failed, retried next run", self.failed));
+    }
+    if self.abandoned > 0 {
+      parts.push(format!(
+        "{} left the library mid-pass",
+        self.abandoned
+      ));
+    }
+    parts.join(" · ")
+  }
+}
+
+/// How many keepers may fail before the pass stops, so long as nothing has
+/// succeeded.
+///
+/// The rule asks nothing about *why* a caption failed, which is what makes it
+/// safe to act on: a captioner that is genuinely up does not fail on eight
+/// different JPEGs while succeeding on none of them. When it does, the fault is
+/// the pairing rather than the photos — a `[describe].url` pointing at nothing,
+/// a host that is merely routable, or a `[describe].name` that a server routing
+/// on the field answers 404 to. Spent one photo at a time that is days of
+/// inference producing nothing, and every one of those failures leaves `alt`
+/// NULL, so the next run queues the entire library again.
+const ABORT_AFTER: usize = 8;
+
+/// Whether the pass has proved the endpoint useless rather than merely unlucky.
+fn give_up(described: usize, failed: usize) -> bool {
+  described == 0 && failed >= ABORT_AFTER
+}
+
+/// Describe every keeper that has never been described — or, with `all`, every
+/// keeper at all, which is `--re-describe` and the way a changed prompt reaches a
+/// library captioned under the old one.
+///
+/// The rows are already placed and already in a folder by the time this runs, and
+/// it writes two columns and nothing else. Placement stays the folders' business.
+///
+/// It gives up after `ABORT_AFTER` failures with no successes: a wrong server is
+/// worth eight requests and an error, not the library.
+pub fn run(
+  manifest: &Manifest,
+  cfg: &Describe,
+  all: bool,
+) -> Result<Pass> {
+  let url = cfg.url.as_deref().context(
+    "no description model: set [describe].url, or drop --describe",
+  )?;
+  let targets = manifest.caption_targets(all)?;
+  let counts = manifest.caption_counts()?;
+  if targets.is_empty() {
+    return Ok(Pass {
+      described: 0,
+      failed: 0,
+      abandoned: 0,
+      counts,
+    });
+  }
+
+  let agent = Agent::new_with_config(
+    Agent::config_builder()
+      .http_status_as_error(false)
+      .timeout_connect(Some(Duration::from_secs(15)))
+      .timeout_send_body(Some(Duration::from_secs(120)))
+      // Longer than the decision pass's: a caption is a generation, and with
+      // `[describe].workers` requests sharing one inference slot a request can
+      // wait behind its neighbours before it starts. A zero-token read does not
+      // need this much patience; a queue of them does.
+      .timeout_recv_response(Some(Duration::from_secs(900)))
+      .timeout_recv_body(Some(Duration::from_secs(900)))
+      .build(),
+  );
+
+  let described = AtomicUsize::new(0);
+  let failed = AtomicUsize::new(0);
+  let abandoned = AtomicUsize::new(0);
+  let done = AtomicUsize::new(0);
+  // Set by the first worker that proves the endpoint useless (see `give_up`), so
+  // the others stop pulling instead of grinding through a queue whose fate is
+  // already decided. Requests already in flight still finish.
+  let stop = AtomicBool::new(false);
+  let total = targets.len();
+  // Workers pull the next photo off a shared queue, as in `pipeline`: a caption
+  // varies more in cost than a decision request does, so static chunking would
+  // leave one thread finishing a minute after the rest went idle. A `VecDeque`
+  // taken from the *front* rather than `pipeline`'s `Vec` popped from the back,
+  // because the queue arrives oldest first and popping would caption the library
+  // backwards.
+  let queue = Mutex::new(VecDeque::from(targets));
+
+  // Scoped, so the workers borrow the manifest, the agent and the counters
+  // instead of each needing its own `Arc`: this pass outlives none of them, and
+  // four shared pointers would be ceremony for a scope the function already ends
+  // inside. Nothing is `move`d — every worker takes a shared borrow of the same
+  // queue, agent and counters, which is what `thread::scope` allows and plain
+  // `thread::spawn` would not.
+  let url = url.to_string();
+  let model = cfg.name.clone();
+  let workers = cfg.workers.min(total);
+  std::thread::scope(|scope| {
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+      handles.push(scope.spawn(|| loop {
+        if stop.load(Ordering::Relaxed) {
+          break;
+        }
+        let next =
+          queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let Some(target) = next else { break };
+        match describe_one(&agent, &url, &model, &target.out_path) {
+          Ok(shot) => {
+            match manifest.set_caption(
+              &target.src_path,
+              &shot.alt,
+              shot.landmark.as_deref(),
+            ) {
+              Ok(true) => {
+                described.fetch_add(1, Ordering::Relaxed);
+              }
+              // The row went away mid-generation: nothing is broken, but the
+              // caption was written for a photo that is no longer here.
+              Ok(false) => {
+                abandoned.fetch_add(1, Ordering::Relaxed);
+              }
+              Err(e) => {
+                failed.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                  "could not store the caption for {}: {e:#}",
+                  target.src_path
+                );
+              }
+            }
+          }
+          Err(error) => {
+            failed.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+              "could not describe {}: {error:#}",
+              target.out_path
+            );
+          }
+        }
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        let stopping = give_up(
+          described.load(Ordering::Relaxed),
+          failed.load(Ordering::Relaxed),
+        );
+        // A worker that gives up prints its own line whatever the stride is, so
+        // the reason for stopping lands under a count that already shows it.
+        if stopping || n.is_multiple_of(25) || n == total {
+          println!(
+            "[{n}/{total}] described={} failed={}",
+            described.load(Ordering::Relaxed),
+            failed.load(Ordering::Relaxed),
+          );
+        }
+        if stopping {
+          stop.store(true, Ordering::Relaxed);
+          break;
+        }
+      }));
+    }
+    for h in handles {
+      if h.join().is_err() {
+        bail!("a caption worker thread panicked");
+      }
+    }
+    Ok(())
+  })?;
+
+  let described = described.load(Ordering::Relaxed);
+  let failed = failed.load(Ordering::Relaxed);
+  // Re-checked against the final counters: a request already in flight when the
+  // stop went up may have succeeded, and then the endpoint works and the pass
+  // merely got out of its own way. Nothing is claimed here that the numbers
+  // above don't support.
+  if give_up(described, failed) {
+    bail!(
+      "nothing could be described: {failed} keepers failed and none \
+       succeeded. Check [describe].url ({url}) — it has to be a \
+       vision-language model that can write, not the [model].url that only \
+       decides — and [describe].name, which has to be a name that server \
+       will answer to. Each reason is printed above; the library is \
+       unchanged and the pass resumes from here."
+    );
+  }
+
+  let counts = manifest.caption_counts()?;
+  Ok(Pass {
+    described,
+    failed,
+    abandoned: abandoned.load(Ordering::Relaxed),
+    counts,
+  })
+}
+
+/// Read the JPEG we wrote and get it described. The output, not the original: it
+/// is already resized, oriented and EXIF-stripped, which is what makes a backfill
+/// over a library whose source drive is asleep a plain read of the destination.
+fn describe_one(
+  agent: &Agent,
+  url: &str,
+  model: &str,
+  out_path: &str,
+) -> Result<Caption> {
+  let path = Path::new(out_path);
+  let jpeg = std::fs::read(path)
+    .with_context(|| format!("reading {}", path.display()))?;
+  caption(agent, url, model, &jpeg)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::decide::Decision;
+  use crate::manifest::{Record, STATUS_PLACED};
+  use std::io::ErrorKind;
+  use std::net::{TcpListener, TcpStream};
+
+  /// The prompt is the whole safety argument for storing a sentence about
+  /// someone's family, so the three refusals are asserted, not assumed.
+  #[test]
+  fn the_prompt_refuses_guessing_and_asks_for_two_lines() {
+    for want in [
+      "15 to 25 words",
+      "Never guess a name",
+      "brand",
+      "related",
+      "ALT:",
+      "LANDMARK:",
+      "none",
+    ] {
+      assert!(
+        PROMPT.contains(want),
+        "the prompt has to say {want:?}: {PROMPT}"
+      );
+    }
+    // What is in the frame, not what it means: the difference between alt text
+    // and an interpretation someone cannot verify.
+    assert!(PROMPT.contains("what is in the frame"));
+  }
+
+  /// The format the prompt asks for, which is the case every other rule below is
+  /// a fallback from.
+  #[test]
+  fn two_labelled_lines_are_the_easy_case() {
+    let shot = parse(
+      "ALT: Two people lean on a railing with grey water behind them.\n\
+       LANDMARK: Golden Gate Bridge",
+    )
+    .unwrap();
+    assert_eq!(
+      shot.alt,
+      "Two people lean on a railing with grey water behind them."
+    );
+    assert_eq!(shot.landmark.as_deref(), Some("Golden Gate Bridge"));
+  }
+
+  /// A chat model that dresses the labels in markdown still gets its caption,
+  /// because losing a generation over `**` is a stupid way to lose a generation.
+  #[test]
+  fn markdown_around_the_labels_is_not_part_of_the_answer() {
+    let shot = parse(
+      "**ALT:** \"**A woman** holds a cake with three candles.\"\n\
+       - landmark: `Eiffel Tower`",
+    )
+    .unwrap();
+    assert_eq!(
+      shot.alt, "A woman holds a cake with three candles.",
+      "no quotes, no bold"
+    );
+    assert_eq!(shot.landmark.as_deref(), Some("Eiffel Tower"));
+  }
+
+  /// `none` and the ways a model spells declining are all NULL, so "looked, no
+  /// claim" is one value and not two that can disagree.
+  #[test]
+  fn every_way_of_declining_a_landmark_is_no_landmark() {
+    for declined in [
+      "none",
+      "None.",
+      "none visible",
+      "No landmark visible.",
+      "not recognisable",
+      "N/A",
+      "-",
+      "",
+    ] {
+      let shot = parse(&format!(
+        "ALT: A table with two plates on it.\nLANDMARK: {declined}"
+      ))
+      .unwrap_or_else(|| panic!("no caption for {declined:?}"));
+      assert_eq!(shot.alt, "A table with two plates on it.");
+      assert_eq!(
+        shot.landmark, None,
+        "{declined:?} claims nothing, so nothing is stored"
+      );
+    }
+  }
+
+  /// A place name is only ever stored when the model put it in the field that
+  /// says it is a place name. Prose is prose, and prose about a beach does not
+  /// become a landmark.
+  #[test]
+  fn an_unlabelled_reply_is_a_caption_and_never_a_claim() {
+    let shot = parse(
+      "A woman and a child build a sandcastle at dusk. \
+       The sky is orange and the tide is out.",
+    )
+    .unwrap();
+    assert_eq!(
+      shot.alt,
+      "A woman and a child build a sandcastle at dusk. \
+       The sky is orange and the tide is out."
+    );
+    assert_eq!(
+      shot.landmark, None,
+      "one line of prose cannot be read as a place name"
+    );
+  }
+
+  /// Two lines with no labels at all: the first is the description, and the
+  /// second is *not* promoted to a landmark — that guess is exactly the invented
+  /// detail this step is supposed to refuse to store.
+  #[test]
+  fn an_unlabelled_second_line_stays_part_of_the_prose() {
+    let shot = parse(
+      "Two people stand on a boardwalk.\n\
+       Their shadows run long across the planks.",
+    )
+    .unwrap();
+    assert_eq!(shot.landmark, None);
+    assert_eq!(
+      shot.alt,
+      "Two people stand on a boardwalk. Their shadows run long across the planks."
+    );
+  }
+
+  /// A description that carries over a line is one description, joined.
+  #[test]
+  fn a_caption_that_wraps_is_still_one_caption() {
+    let shot = parse(
+      "ALT: A kitchen table covered in flour and dough,\n\
+       with a rolling pin resting on a floured cloth.\n\
+       LANDMARK: none",
+    )
+    .unwrap();
+    assert_eq!(
+      shot.alt,
+      "A kitchen table covered in flour and dough, with a rolling pin \
+       resting on a floured cloth."
+    );
+    assert_eq!(shot.landmark, None);
+  }
+
+  /// A colon in a sentence is not a label, or every caption would be truncated
+  /// at its first colon.
+  #[test]
+  fn a_colon_inside_a_sentence_is_not_a_label() {
+    let shot = parse(
+      "A view from the pier: two gulls, a harbour, and low evening light.",
+    )
+    .unwrap();
+    assert_eq!(
+      shot.alt,
+      "A view from the pier: two gulls, a harbour, and low evening light."
+    );
+    assert_eq!(shot.landmark, None);
+  }
+
+  /// `Notre Dame` begins with the letters of a decline. Dropping it would be a
+  /// worse error than storing a `none` nobody meant: the landmark is a hint a
+  /// human reads, and this one is right.
+  #[test]
+  fn a_place_whose_name_starts_like_a_decline_is_still_a_place() {
+    for claimed in ["Notre Dame Cathedral", "Nonsuch Palace gardens"]
+    {
+      let shot = parse(&format!(
+        "ALT: A crowd photographs a stone facade.\nLANDMARK: {claimed}"
+      ))
+      .unwrap();
+      assert_eq!(shot.landmark.as_deref(), Some(claimed));
+    }
+  }
+
+  /// A model that answers the same field twice keeps its first answer rather
+  /// than blending two attempts into a sentence neither of them said.
+  #[test]
+  fn a_repeated_label_keeps_the_first_answer() {
+    let shot = parse(
+      "ALT: A boy rides a bicycle down a gravel drive.\n\
+       LANDMARK: none\n\
+       LANDMARK: the church tower",
+    )
+    .unwrap();
+    assert_eq!(
+      shot.alt,
+      "A boy rides a bicycle down a gravel drive."
+    );
+    assert_eq!(shot.landmark, None);
+  }
+
+  /// A reply with nothing in it is a failure, and a failure leaves the photo's
+  /// NULL alone so the next run tries again.
+  #[test]
+  fn nothing_at_all_is_no_caption() {
+    assert_eq!(parse(""), None);
+    assert_eq!(parse("   \n  \n"), None);
+    assert_eq!(parse("\"\""), None);
+    // `ALT:` with nothing after it is not a description of anything.
+    assert_eq!(parse("ALT:\nLANDMARK: none"), None);
+  }
+
+  /// A model that ignored the two-line instruction still separated the two
+  /// answers with the label, and the label cannot be left in a sentence a screen
+  /// reader reads out.
+  #[test]
+  fn a_claim_left_on_the_same_line_as_the_caption_is_split_out() {
+    let shot = parse(
+      "ALT: A stone tower leans over a square. \
+       LANDMARK: Leaning Tower of Pisa",
+    )
+    .unwrap();
+    assert_eq!(shot.alt, "A stone tower leans over a square.");
+    assert_eq!(
+      shot.landmark.as_deref(),
+      Some("Leaning Tower of Pisa")
+    );
+    // `none` on the same line is still no claim, and still no words left behind
+    // in the alt text.
+    let shot =
+      parse("ALT: A stone tower leans over a square. landmark: none")
+        .unwrap();
+    assert_eq!(shot.alt, "A stone tower leans over a square.");
+    assert_eq!(shot.landmark, None);
+    // A reply that is only a label is a claim with no description: a failure, so
+    // the photo keeps its NULL rather than storing half an answer.
+    assert_eq!(parse("ALT: LANDMARK: none"), None);
+    // An ordinary reply never reaches the split.
+    let shot =
+      parse("ALT: A stone tower leans over a square.").unwrap();
+    assert_eq!(shot.alt, "A stone tower leans over a square.");
+    assert_eq!(shot.landmark, None);
+  }
+
+  #[test]
+  fn a_reply_is_quoted_short_into_the_error() {
+    let long = "x".repeat(400);
+    let shown = brief_text(&long);
+    assert_eq!(shown.chars().count(), 201);
+    assert!(shown.ends_with('…'));
+    assert_eq!(brief_text("short"), "short");
+  }
+
+  /// The reply's text is sometimes an array of parts rather than a string, and
+  /// both are a server answering correctly.
+  #[test]
+  fn the_content_part_or_the_content_array_are_both_an_answer() {
+    let plain =
+      json!({"choices": [{"message": {"content": "A dog."}}]});
+    assert_eq!(content(&plain).as_deref(), Some("A dog."));
+    let parts = json!({"choices": [{"message": {"content": [
+        {"type": "text", "text": "A dog."},
+        {"type": "text", "text": "It is wet."},
+    ]}}]});
+    assert_eq!(content(&parts).as_deref(), Some("A dog. It is wet."));
+    let empty = json!({"choices": [{"message": {}}]});
+    assert_eq!(content(&empty), None);
+  }
+
+  /// What the request has to get right for llama.cpp's multimodal endpoint, and
+  /// what it has to get wrong for every photo in the run to fail: the image
+  /// travels as a data URL, and it goes before the text that refers to it.
+  #[test]
+  fn the_request_puts_the_image_before_the_question() {
+    let body = request("lfm-vl", b"abc");
+    assert_eq!(body["model"], "lfm-vl");
+    let parts = body["messages"][0]["content"]
+      .as_array()
+      .expect("typed content parts")
+      .clone();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["type"], "image_url");
+    let want =
+      format!("data:image/jpeg;base64,{}", base64_encode(b"abc"));
+    let got = parts[0]["image_url"]["url"]
+      .as_str()
+      .expect("a data url the server can decode");
+    // The JPEG itself, inline: a path is not something a server on another box
+    // can read.
+    assert_eq!(got, want);
+    assert_eq!(parts[1]["type"], "text");
+    assert_eq!(parts[1]["text"], PROMPT);
+    // Greedy, and bounded: both of these are what make a caption comparable
+    // between runs instead of a fresh roll each time.
+    assert_eq!(body["temperature"], 0.0);
+    assert_eq!(body["max_tokens"], MAX_TOKENS);
+    assert_eq!(body["stream"], false);
+  }
+
+  fn base64_encode(bytes: &[u8]) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    STANDARD.encode(bytes)
+  }
+
+  /// The line the operator reads to decide whether to let the pass run
+  /// overnight, so the denominator is part of the contract.
+  #[test]
+  fn the_pass_reports_where_the_library_stands() {
+    let pass = |described, failed, abandoned, counts| Pass {
+      described,
+      failed,
+      abandoned,
+      counts,
+    };
+    let line = pass(
+      1204,
+      0,
+      0,
+      CaptionCounts {
+        keepers: 33480,
+        described: 4120,
+        landmarks: 61,
+      },
+    )
+    .line();
+    assert!(line.contains("1204 written"), "{line}");
+    assert!(line.contains("4120 of 33480"), "{line}");
+    assert!(line.contains("61 claim a landmark"), "{line}");
+    assert!(
+      !line.contains("failed"),
+      "a quiet run does not grow a zero: {line}"
+    );
+    // A failure is provisional — the photo is retried — but never invisible.
+    let line = pass(
+      0,
+      3,
+      2,
+      CaptionCounts {
+        keepers: 12,
+        described: 9,
+        landmarks: 0,
+      },
+    )
+    .line();
+    assert!(line.contains("3 failed"), "{line}");
+    assert!(line.contains("2 left the library"), "{line}");
+    assert!(
+      !line.contains("claim a landmark"),
+      "no claim, no clause: {line}"
+    );
+  }
+
+  /// The stop is keyed on *nothing having succeeded* on purpose: eight bad
+  /// photos out of a thousand is a library with a few unreadable JPEGs, not a
+  /// dead endpoint, and bailing there would cost the other nine hundred.
+  #[test]
+  fn the_pass_gives_up_only_when_nothing_has_worked() {
+    assert!(
+      !give_up(0, ABORT_AFTER - 1),
+      "one short of the threshold"
+    );
+    assert!(give_up(0, ABORT_AFTER));
+    assert!(
+      !give_up(1, ABORT_AFTER),
+      "one success means it is working"
+    );
+  }
+
+  /// The declared body size, from the headers, or 0 if there is none to read.
+  fn content_length(head: &str) -> usize {
+    head
+      .lines()
+      .find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name
+          .trim()
+          .eq_ignore_ascii_case("content-length")
+          .then(|| value.trim().parse::<usize>().ok())?
+      })
+      .unwrap_or(0)
+  }
+
+  /// Read the request, then answer 400 with the sentence a server gives when it
+  /// does not recognise the `model` in it.
+  ///
+  /// The request is read to the end before anything is answered: closing early
+  /// turns a considered 400 into a transport error, and the point of this test
+  /// is the pass reacting to a status the server chose. Chunked bodies are
+  /// handled too rather than assumed away, because the shape of what ureq sends
+  /// is not this file's business.
+  fn refuse(mut stream: TcpStream) {
+    use std::io::{Read, Write};
+    // The listener is non-blocking so its poll loop can exit; an accepted
+    // socket inheriting that would make the reads below fail early instead of
+    // waiting for the rest of the request.
+    let _ = stream.set_nonblocking(false);
+    // A read that never completes would wedge the suite behind the scoped join,
+    // and a socket across a test boundary has no business being trusted to
+    // finish. A timeout just answers the request anyway.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut got = vec![0u8; 128 * 1024];
+    let mut len = 0;
+    loop {
+      match stream.read(&mut got[len..]) {
+        Ok(0) => break,
+        Ok(n) => {
+          len += n;
+          let text = String::from_utf8_lossy(&got[..len]);
+          let Some(at) = text.find("\r\n\r\n") else {
+            continue;
+          };
+          let complete = if text[..at]
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+          {
+            text.ends_with("0\r\n\r\n")
+          } else {
+            len >= at + 4 + content_length(&text[..at])
+          };
+          if complete {
+            break;
+          }
+        }
+        Err(_) => break,
+      }
+    }
+    let body = r#"{"error":{"message":"model not found"}}"#;
+    let _ = stream.write_all(
+      format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+      )
+      .as_bytes(),
+    );
+    let _ = stream.flush();
+  }
+
+  /// The expensive failure this step can have is every keeper failing: a
+  /// `[describe].url` that points at the deciding model, or a `model` name a
+  /// server routing on the field answers 404 to. At 30000 keepers that is days
+  /// of inference for nothing, and each failure leaves `alt` NULL so the next
+  /// run queues the lot again. So this drives the real pass against a server
+  /// that refuses everything, and counts what it was asked: the *pool* has to
+  /// stop, which only the shared flag makes happen — a worker breaking out on
+  /// its own would leave the others walking the queue.
+  #[test]
+  fn a_server_that_refuses_everything_stops_the_pass() {
+    // Bound before anything is written, so a host that will not let a test
+    // listen leaves nothing behind. Under a sandbox that forbids `bind` this
+    // comes back EACCES, and there is nothing to assert about a pool that
+    // cannot be handed a server — but the fact is printed rather than hidden,
+    // because a silently skipped test is how a skipped test starts lying.
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+      eprintln!(
+        "skipped: this host will not let a test bind a local port, so the \
+         pool cannot be driven against a server"
+      );
+      return;
+    };
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+
+    let m = Manifest::open(Path::new(":memory:")).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+      "pc-describe-abort-{}-{}",
+      std::process::id(),
+      crate::naming::now_secs()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    const TARGETS: usize = 24;
+    for i in 0..TARGETS {
+      // Real files: `describe_one` reads the JPEG before it asks the server, so
+      // a missing one would fail for a reason this test is not about.
+      std::fs::write(
+        dir.join(format!("{i}.jpg")),
+        b"\xff\xd8\xff\xd9",
+      )
+      .unwrap();
+      m.upsert(&Record {
+        src_path: format!("/s/{i}.jpg"),
+        status: STATUS_PLACED.into(),
+        decision: Some(Decision::Keep.as_str().into()),
+        out_path: Some(
+          dir.join(format!("{i}.jpg")).to_string_lossy().into_owned(),
+        ),
+        ..Default::default()
+      })
+      .unwrap();
+    }
+
+    let served = AtomicUsize::new(0);
+    let finish = AtomicBool::new(false);
+
+    let err = std::thread::scope(|scope| {
+      scope.spawn(|| loop {
+        match listener.accept() {
+          Ok((stream, _)) => {
+            served.fetch_add(1, Ordering::Relaxed);
+            refuse(stream);
+          }
+          Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            std::thread::sleep(Duration::from_millis(1));
+          }
+          Err(_) => break,
+        }
+        if finish.load(Ordering::Relaxed) {
+          break;
+        }
+      });
+      let cfg = Describe {
+        url: Some(url),
+        workers: 2,
+        ..Default::default()
+      };
+      let err = run(&m, &cfg, false).unwrap_err().to_string();
+      finish.store(true, Ordering::Relaxed);
+      err
+    });
+
+    assert!(err.contains("[describe].url"), "{err}");
+    assert!(err.contains("none succeeded"), "{err}");
+    let asked = served.load(Ordering::Relaxed);
+    assert!(
+      asked < TARGETS,
+      "the pool stopped rather than working through the queue: {asked} of \
+       {TARGETS} keepers were sent"
+    );
+    // Nothing was written, so the next `--describe` starts from here rather
+    // than having to be told to try again.
+    assert_eq!(m.caption_counts().unwrap().described, 0);
+    assert_eq!(m.caption_targets(false).unwrap().len(), TARGETS);
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+}

@@ -303,9 +303,9 @@ fn parse_answers(resp: &Value) -> Result<Answers> {
   Ok(out)
 }
 
-/// A response carries an answer per question, so it is quoted into an error
-/// message shortened rather than in full.
-fn brief(value: &Value) -> String {
+/// A response is quoted into an error message shortened rather than in full: both
+/// models reply with JSON a per-photo error would otherwise dump whole.
+pub(crate) fn brief(value: &Value) -> String {
   let text = value.to_string();
   let mut shown: String = text.chars().take(300).collect();
   if shown.chars().count() < text.chars().count() {
@@ -513,9 +513,9 @@ fn retryable(status: Option<u16>) -> bool {
   }
 }
 
-fn retry_now(err: &str, attempt: u32) {
+fn retry_now(err: &str, attempt: u32, what: &str) {
   eprintln!(
-    "model request failed (attempt {attempt}/{ATTEMPTS}): {err}; retrying"
+    "{what} request failed (attempt {attempt}/{ATTEMPTS}): {err}; retrying"
   );
   std::thread::sleep(Duration::from_secs(u64::from(attempt)));
 }
@@ -558,16 +558,54 @@ fn post(
   resp.body_mut().read_json::<Value>().map_err(transport)
 }
 
-/// `[model].url` is the server's base URL, but pasting llama-server's
-/// OpenAI-compatible `/v1` prefix along with it is an easy mistake and a costly
-/// one: every photo in the run comes back 404, because the path we build is
-/// `{base}/v1/systemone`. Accepting both spellings costs three lines.
-fn systemone_endpoint(url: &str) -> String {
+/// `[model].url` and `[describe].url` are the server's base URL, but pasting
+/// llama-server's OpenAI-compatible `/v1` prefix along with it is an easy mistake
+/// and a costly one: every photo in the run comes back 404, because the path
+/// built here is `{base}/v1/{path}`. Accepting both spellings costs three lines,
+/// and both endpoints (`systemone` for the decision model, `chat/completions` for
+/// the one that writes) go through it, so neither can forget to.
+pub(crate) fn endpoint(url: &str, path: &str) -> String {
   let mut base = url.trim_end_matches('/');
   while let Some(stripped) = base.strip_suffix("/v1") {
     base = stripped;
   }
-  format!("{base}/v1/systemone")
+  format!("{base}/v1/{path}")
+}
+
+/// POST one JSON body and read one JSON reply, with the retry policy: trouble
+/// (no answer at all), 429 and 5xx are tried up to `ATTEMPTS` times, a 4xx is our
+/// payload's fault and will fail identically, so the operator hears about it once
+/// per photo instead of three times.
+///
+/// Shared by both models on purpose. The retry rule is a fact about HTTP and a
+/// stalled inference box, not a fact about decision-making versus captioning, and
+/// the two runs are otherwise slow enough that a divergent policy would go unseen
+/// for a library's worth of photos. `what` labels the retry line, so "model
+/// request failed" and "caption request failed" stay tellable apart in a log that
+/// interleaves them.
+pub(crate) fn post_json(
+  agent: &ureq::Agent,
+  url: &str,
+  path: &str,
+  body: &Value,
+  what: &str,
+) -> Result<Value> {
+  let endpoint = endpoint(url, path);
+  let mut attempt = 1u32;
+  loop {
+    match post(agent, &endpoint, body) {
+      Ok(v) => return Ok(v),
+      Err(f) if attempt < ATTEMPTS && f.worth_retrying => {
+        retry_now(&f.message, attempt, what);
+        attempt += 1;
+      }
+      Err(f) => {
+        return Err(
+          anyhow!(f.message).context(format!("POST {endpoint}")),
+        )
+      }
+    }
+  }
 }
 
 /// Ask the decision model about one JPEG. One request, one read per question,
@@ -590,22 +628,7 @@ pub fn ask(
     "images": [format!("data:image/jpeg;base64,{b64}")],
     "questions": questions(),
   });
-  let endpoint = systemone_endpoint(url);
-  let mut attempt = 1u32;
-  let resp: Value = loop {
-    match post(agent, &endpoint, &body) {
-      Ok(v) => break v,
-      Err(f) if attempt < ATTEMPTS && f.worth_retrying => {
-        retry_now(&f.message, attempt);
-        attempt += 1;
-      }
-      Err(f) => {
-        return Err(
-          anyhow!(f.message).context(format!("POST {endpoint}")),
-        )
-      }
-    }
-  };
+  let resp = post_json(agent, url, "systemone", &body, "model")?;
   parse_answers(&resp)
 }
 
@@ -967,12 +990,18 @@ mod tests {
   #[test]
   fn endpoint_accepts_a_base_url_or_a_v1_url() {
     assert_eq!(
-      systemone_endpoint("http://192.0.2.50:8080"),
+      endpoint("http://192.0.2.50:8080", "systemone"),
       "http://192.0.2.50:8080/v1/systemone"
     );
     assert_eq!(
-      systemone_endpoint("http://localhost:8080/v1/"),
+      endpoint("http://localhost:8080/v1/", "systemone"),
       "http://localhost:8080/v1/systemone"
+    );
+    // The captioner is a second endpoint on the same base, and the trailing
+    // `/v1` mistake is made per URL the operator pastes, not per endpoint.
+    assert_eq!(
+      endpoint("http://localhost:8080/v1", "chat/completions"),
+      "http://localhost:8080/v1/chat/completions"
     );
   }
 

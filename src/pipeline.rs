@@ -2,6 +2,7 @@ use crate::config::{Config, NearPolicy};
 use crate::decide::{self, Decision};
 use crate::decode;
 use crate::decode::Format;
+use crate::describe;
 use crate::manifest::{
   HashIndex, Manifest, Record, STATUS_DUP_EXACT, STATUS_DUP_NEAR,
   STATUS_ERROR, STATUS_EXCLUDED, STATUS_GONE, STATUS_PLACED,
@@ -32,6 +33,27 @@ pub struct Options {
   /// library, so this is how a changed question set, or a retuned threshold, is
   /// applied to a library that was ingested under the old one.
   pub re_ask: bool,
+  /// Whether to write alt text over the keepers after placement.
+  pub captions: Captions,
+}
+
+/// Which keepers a run describes, if any.
+///
+/// One field rather than a `--describe` bool and a `--re-describe` bool, because
+/// the second only means "the first, without the `never asked yet` filter": as two
+/// flags they would have four combinations and three of them are the same thing,
+/// and the fourth — `--re-describe` alone — would read as a mistake rather than as
+/// the backfill it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Captions {
+  /// The default: this run writes no captions.
+  Off,
+  /// Keepers whose `photos.alt` is NULL. The column is its own resume marker, so
+  /// this is both the overnight pass and the one that continues it.
+  Missing,
+  /// Every keeper: `--re-describe`, which is how a changed prompt reaches a
+  /// library captioned under the old one.
+  All,
 }
 
 #[derive(Debug, Default)]
@@ -427,6 +449,26 @@ pub fn run(
       "--re-ask asks the model again, --no-decide never asks it: pick one"
     );
   }
+  // `[describe].url` being unset is a perfectly normal library — nothing is
+  // captioned unless it is asked for — so `validate` does not require it. This
+  // does, because `--describe` was: asking for the pass and not having the model
+  // that writes it is the one configuration where every keeper fails. Better one
+  // startup error naming the key than thirty thousand identical ones, and better
+  // before the ingest has re-encoded anything than after.
+  //
+  // `--dry-run` is exempt because the guard's own reasoning does not apply to it:
+  // a dry run makes no requests and so cannot fail once per keeper, and quoting
+  // what the pass would cost is the one thing an operator wants *before* they
+  // have a server configured.
+  if !opts.dry_run
+    && opts.captions != Captions::Off
+    && cfg.describe.url.is_none()
+  {
+    bail!(
+      "--describe needs a vision-language model: set [describe].url \
+       (it is a different model from [model].url, which cannot write)"
+    );
+  }
 
   let manifest = Manifest::open(state_path)?;
   // Settle what the folders say before working out what needs doing.
@@ -557,11 +599,16 @@ pub fn run(
       summary.todo,
       skipped_note(summary.skipped_roots)
     );
+    preview_captions(&manifest, opts.captions)?;
     return Ok(summary);
   }
   if todo.is_empty() {
     println!("nothing to do{}", skipped_note(summary.skipped_roots));
     settle_occasions(&manifest, cfg)?;
+    // A run with nothing to *process* is the common way a caption pass gets
+    // started — the library is already ingested, and tonight's job is the
+    // captions — so this path runs it too, the same way it refreshes occasions.
+    describe_keepers(&manifest, cfg, opts.captions)?;
     return Ok(summary);
   }
 
@@ -673,7 +720,65 @@ pub fn run(
   summary.errors = counters.errors.load(Ordering::Relaxed);
   summary.error_jpegs = counters.error_jpegs.load(Ordering::Relaxed);
   settle_occasions(&manifest, cfg)?;
+  // Captions last: they are the slow pass by a wide margin, they read the JPEGs
+  // the workers just placed, and a run that has not finished deciding should not
+  // spend the night describing photos that the decision (or a human moving the
+  // file tomorrow) is about to throw out.
+  describe_keepers(&manifest, cfg, opts.captions)?;
   Ok(summary)
+}
+
+/// What `--describe` would spend, quoted without spending it.
+///
+/// The caption pass is the only part of a run measured in hours, and it is
+/// opt-in because nobody can say in advance what it will cost, which is a poor
+/// reason to have to choose blind. Two reads against an already-open manifest:
+/// no inference, no writes.
+///
+/// The queue is keepers as the manifest has them *now*. A dry run applies no
+/// folder moves, so accepting the review pile would add to this number — hence
+/// "as recorded" rather than a promise about the run that follows.
+fn preview_captions(
+  manifest: &Manifest,
+  captions: Captions,
+) -> Result<()> {
+  if captions == Captions::Off {
+    return Ok(());
+  }
+  let queued =
+    manifest.caption_targets(captions == Captions::All)?.len();
+  let counts = manifest.caption_counts()?;
+  println!(
+    "captions: {queued} keepers queued · {} of {} have alt text (keepers as \
+     recorded; a dry run applies no folder moves, so accepting review photos \
+     adds to it)",
+    counts.described, counts.keepers
+  );
+  Ok(())
+}
+
+/// Write alt text over the keepers, if this run was asked to.
+///
+/// After placement and after the folders have been settled, so what gets a
+/// caption is what is actually in `final/` right now — including keepers placed
+/// by this very run, and excluding anything a hand move just demoted. It writes
+/// `alt` and `landmark` on rows that are already where they will stay; placement
+/// is not in this pass's remit, and never will be.
+fn describe_keepers(
+  manifest: &Manifest,
+  cfg: &Config,
+  captions: Captions,
+) -> Result<()> {
+  if captions == Captions::Off {
+    return Ok(());
+  }
+  let pass = describe::run(
+    manifest,
+    &cfg.describe,
+    captions == Captions::All,
+  )?;
+  println!("{}", pass.line());
+  Ok(())
 }
 
 /// Settle the occasions on the way out of every run that could have changed the
@@ -1165,24 +1270,43 @@ mod tests {
     dry_run: false,
     no_decide: false,
     re_ask: false,
+    captions: Captions::Off,
   };
   const RETRYING: Options = Options {
     retry_errors: true,
     dry_run: false,
     no_decide: false,
     re_ask: false,
+    captions: Captions::Off,
   };
   const SKIPPING_DECISIONS: Options = Options {
     retry_errors: false,
     dry_run: false,
     no_decide: true,
     re_ask: false,
+    captions: Captions::Off,
   };
   const RE_ASKING: Options = Options {
     retry_errors: false,
     dry_run: false,
     no_decide: false,
     re_ask: true,
+    captions: Captions::Off,
+  };
+  /// A run asked for the overnight pass. The fixtures never have a
+  /// `[describe].url`, so what these tests exercise is the pass being *off* —
+  /// `run` refuses the combination long before it reaches the pass.
+  const DESCRIBING: Options = Options {
+    retry_errors: false,
+    dry_run: false,
+    no_decide: true,
+    re_ask: false,
+    captions: Captions::Missing,
+  };
+  /// `--describe --dry-run`: asked what it would cost, not asked to pay.
+  const PRICING_DESCRIBING: Options = Options {
+    dry_run: true,
+    ..DESCRIBING
   };
 
   fn found(size: i64, mtime: i64) -> Found {
@@ -1324,6 +1448,7 @@ mod tests {
         dry_run: false,
         no_decide: true,
         re_ask: true,
+        captions: Captions::Off,
       },
       &db,
     )
@@ -1375,6 +1500,119 @@ mod tests {
       (list.placed, list.grouped, list.sessions.len()),
       (1, 0, 0),
       "the vetoed photo left its session, and one photo is not an occasion"
+    );
+  }
+
+  /// `--describe` needs the model that writes, which is not the one that decides:
+  /// d1-2B reads a probability off one token and has no generative head to answer
+  /// with. Refused at startup, before a single photo is touched, because the
+  /// alternative is one failure per keeper at the end of a long run.
+  #[test]
+  fn describing_without_a_description_model_is_refused_up_front() {
+    let fx = Fixture::new("no-describe-model");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let cfg = fx.config(); // `[describe].url` unset, as it is by default
+    let err = run(&cfg, DESCRIBING, &fx.db).unwrap_err().to_string();
+    assert!(err.contains("[describe].url"), "{err}");
+    assert!(
+      !fx.db.exists(),
+      "refused before the manifest is opened, not after the work"
+    );
+    // The same config without the flag is an ordinary run: a library is not
+    // captioned unless someone asks, and does not need a second model to be
+    // ingestable at all.
+    assert_eq!(
+      run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap().placed,
+      1
+    );
+  }
+
+  /// The dry run is how you find out what the overnight pass will cost, so it
+  /// has to ask nothing of a model that is not there: no queue worked, no
+  /// request sent, no row written. The url below points at a port with nothing
+  /// behind it on purpose — in a real run that is fatal, and here it must be
+  /// invisible.
+  #[test]
+  fn a_dry_run_prices_the_caption_pass_without_running_it() {
+    let fx = Fixture::new("describe-dry-run");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let cfg = fx.config();
+    run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    move_to(&out_path_of(&fx, "a.jpg"), &fx.f);
+    run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    // There is one keeper with no caption now, so the pass has real work to
+    // skip rather than an empty queue to appear to skip.
+    let mut cfg = cfg.clone();
+    cfg.describe.url = Some("http://127.0.0.1:1".into());
+
+    assert_eq!(
+      run(&cfg, PRICING_DESCRIBING, &fx.db).unwrap().todo,
+      0
+    );
+    let m = Manifest::open(&fx.db).unwrap();
+    let counts = m.caption_counts().unwrap();
+    assert_eq!(
+      (counts.keepers, counts.described),
+      (1, 0),
+      "the keeper was quoted, not captioned"
+    );
+    drop(m);
+
+    // Not even a missing model is an error when nothing will be run: the guard
+    // exists to spare a library one failure per keeper, and a dry run makes
+    // none. Pricing a job before a server exists is the point.
+    run(&fx.config(), PRICING_DESCRIBING, &fx.db).unwrap();
+  }
+
+  /// The reason `upsert` writes a list of columns instead of replacing the row,
+  /// end to end: a keeper that has paid for a caption, then gets re-encoded
+  /// because its source file changed. The caption rides through the rewrite. Which
+  /// folder the photo belongs in is a different question, and a much cheaper one.
+  #[test]
+  fn a_re_encoded_keeper_keeps_its_caption() {
+    let fx = Fixture::new("caption-survives");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let cfg = fx.config();
+    run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    // Accept it the way a human does — the JPEG moves to `final/`, and the next
+    // run reads the folder and calls it a keeper.
+    move_to(&out_path_of(&fx, "a.jpg"), &fx.f);
+    run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    let m = Manifest::open(&fx.db).unwrap();
+    assert_eq!(
+      m.caption_counts().unwrap().keepers,
+      1,
+      "the folder move is what made it a keeper"
+    );
+    m.set_caption(
+      &key(&fx, "a.jpg"),
+      "A gradient fades from blue to a deep grey.",
+      None,
+    )
+    .unwrap();
+    drop(m);
+
+    // The source changes, so the row is live again.
+    make_jpeg(&fx.s.join("a.jpg"), 1);
+    let again = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    assert_eq!(again.todo, 1, "a changed file is reprocessed");
+    assert_eq!(again.placed, 1);
+
+    // Nothing decided it this time, so it waits in the queue again — accept it
+    // once more and the caption is exactly where it was.
+    move_to(&out_path_of(&fx, "a.jpg"), &fx.f);
+    run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    let m = Manifest::open(&fx.db).unwrap();
+    assert_eq!(
+      m.caption_counts().unwrap().described,
+      1,
+      "a re-encode does not cost the generation all over again"
+    );
+    let (hits, _) = m.captions(&["gradient".into()], 10).unwrap();
+    assert_eq!(
+      hits.len(),
+      1,
+      "and it is still findable by what it says"
     );
   }
 
@@ -1582,6 +1820,7 @@ mod tests {
         dry_run: true,
         no_decide: true,
         re_ask: false,
+        captions: Captions::Off,
       },
       &db,
     )
@@ -1927,6 +2166,7 @@ mod tests {
         dry_run: false,
         no_decide: true,
         re_ask: false,
+        captions: Captions::Off,
       },
       &fx.db,
     )

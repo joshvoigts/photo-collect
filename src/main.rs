@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 mod config;
 mod decide;
 mod decode;
+mod describe;
 mod manifest;
 mod naming;
 mod occasion;
@@ -14,6 +15,7 @@ mod walk;
 
 use decide::{Answers, Decision};
 use manifest::{DecisionFilter, Manifest, Record};
+use pipeline::Captions;
 
 #[derive(Parser)]
 #[command(
@@ -70,6 +72,17 @@ enum Cmd {
     /// a library that was ingested under the old one.
     #[arg(long)]
     re_ask: bool,
+    /// Write alt text for the keepers afterwards, with the description model
+    /// (`[describe].url`). Keepers only, and only the ones never described: the
+    /// `alt` column is its own resume marker, so this is both the first pass over
+    /// a library and the one that continues it after a kill.
+    #[arg(long)]
+    describe: bool,
+    /// Describe every keeper, including ones already described. This is how a
+    /// changed prompt reaches a library captioned under the old one; it re-pays
+    /// for every caption, so it wants a reason.
+    #[arg(long)]
+    re_describe: bool,
     /// Report what would be processed without touching anything
     #[arg(long)]
     dry_run: bool,
@@ -109,6 +122,17 @@ enum Cmd {
     #[arg(long)]
     limit: Option<usize>,
   },
+  /// Find photos by the words in their captions — a keyword match over the alt
+  /// text and the landmark, not a search over meaning
+  Grep {
+    /// Words that must all appear in a photo's caption or landmark.
+    /// Quote the phrase if you want it matched as typed.
+    #[arg(required = true)]
+    terms: Vec<String>,
+    /// Maximum number of rows (default 50, newest first)
+    #[arg(long)]
+    limit: Option<usize>,
+  },
 }
 
 fn main() -> Result<()> {
@@ -135,6 +159,8 @@ fn main() -> Result<()> {
       workers,
       retry_errors,
       re_ask,
+      describe,
+      re_describe,
       dry_run,
       no_decide,
     } => {
@@ -165,11 +191,22 @@ fn main() -> Result<()> {
         cfg.workers.count = workers;
       }
       let state = config::state_path()?;
+      // `--re-describe` implies `--describe`: alone it cannot mean anything else,
+      // and requiring both flags would only mean that the one left out decides
+      // whether a whole library is re-captioned or not.
+      let captions = if re_describe {
+        Captions::All
+      } else if describe {
+        Captions::Missing
+      } else {
+        Captions::Off
+      };
       let s = pipeline::run(
         &cfg,
         pipeline::Options {
           retry_errors,
           re_ask,
+          captions,
           dry_run,
           no_decide,
         },
@@ -266,6 +303,16 @@ fn main() -> Result<()> {
         s.placed_out_bytes as f64 / (1024.0 * 1024.0),
         s.placed_source_bytes as f64 / (1024.0 * 1024.0),
       );
+      // Only once the pass has started. Before `--describe` has ever run, `0 of
+      // 33480` would read like a broken run rather than like a step nobody has
+      // taken yet, and `--describe` is opt-in because of what it costs.
+      let captions = m.caption_counts()?;
+      if captions.described > 0 {
+        println!(
+          "alt text: {} of {} keepers described, {} claiming a landmark",
+          captions.described, captions.keepers, captions.landmarks
+        );
+      }
     }
     Cmd::Review {
       review,
@@ -434,6 +481,83 @@ fn main() -> Result<()> {
         occasion::fmt_gap(cfg.occasions.gap_hours),
         cfg.occasions.min_photos,
         if list.sessions.len() == limit {
+          format!(" · newest {limit}, --limit for more")
+        } else {
+          String::new()
+        }
+      );
+    }
+    Cmd::Grep { terms, limit } => {
+      let m = Manifest::open(&config::state_path()?)?;
+      let limit = limit.unwrap_or(50);
+      // A caption is stored with its runs of whitespace collapsed, so a phrase
+      // typed with two spaces in it would match nothing ever written. Collapse
+      // the query the same way, and drop the terms that collapse to nothing so
+      // `grep "  "` asks for everything rather than pretending to ask.
+      let terms: Vec<String> = terms
+        .iter()
+        .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|t| !t.is_empty())
+        .collect();
+      if terms.is_empty() {
+        bail!("give grep at least one word to look for");
+      }
+      let (hits, counts) = m.captions(&terms, limit)?;
+      // Echoed back so a scan that found nothing can be told apart from a scan
+      // nobody ran: the words typed are the whole query.
+      let query = terms.join(" ");
+      if counts.described == 0 {
+        println!(
+          "nothing to match: none of the {} keepers has alt text yet",
+          counts.keepers
+        );
+        println!(
+          "`photo-collect ingest --describe` writes it, with the model in \
+           [describe].url"
+        );
+        return Ok(());
+      }
+      for hit in &hits {
+        let file = Path::new(&hit.out_path);
+        // The folder the row points at, spelled as the row spells it: `final/`
+        // or `review/` is the part that turns a match into a file you can open,
+        // and the filename alone cannot say which one it is in.
+        let folder = file
+          .parent()
+          .and_then(|p| p.file_name())
+          .map(|n| n.to_string_lossy().into_owned())
+          .unwrap_or_default();
+        let name = file
+          .file_name()
+          .map(|n| n.to_string_lossy().into_owned())
+          .unwrap_or_default();
+        // Brackets because it is a claim off a small model, not a fact the
+        // library knows: the caption pass is exactly where a place gets a name,
+        // and names are the thing small models invent.
+        let landmark = hit
+          .landmark
+          .as_deref()
+          .map(|l| format!("  [{l}]"))
+          .unwrap_or_default();
+        println!("{folder}/{name}  {}{landmark}", hit.alt);
+      }
+      // The last clause is the honest one and it stays in the output: this
+      // matches the words the captioner happened to choose. Matching meaning
+      // wants an embedding of `alt` scanned by cosine distance, which is the
+      // shape of the perceptual-hash index and wants an embedding source this
+      // build does not have.
+      //
+      // The number is what this page found, not what the library holds: a scan
+      // capped at `--limit` cannot know the total without a second query, and a
+      // footer that said "50 matched" next to a truncated page would be a guess
+      // dressed as a count. `newest {limit}` is the part that says so.
+      println!(
+        "\n{} matches for \"{query}\" · {} of {} keepers have alt text · \
+         keyword match on words, not meaning{}",
+        hits.len(),
+        counts.described,
+        counts.keepers,
+        if hits.len() == limit {
           format!(" · newest {limit}, --limit for more")
         } else {
           String::new()
