@@ -11,6 +11,7 @@ use crate::manifest::{
 use crate::naming;
 use crate::occasion;
 use crate::phash;
+use crate::provenance;
 use crate::walk::{self, Found};
 use anyhow::{bail, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
@@ -1077,6 +1078,31 @@ fn process_one(
   let stem = naming::output_stem(&stamp, h);
   let taken_at = naming::taken_at(&stamp);
 
+  // What the JPEG will say about where it came from. Everything in it is in hand
+  // here; `answers` arrives with the decision below and `alt` and `dup` in later
+  // passes, which is the whole reason the packet is spliced on the way to disk
+  // instead of handed to the encoder — these same bytes are the request body.
+  let mut prov = provenance::Provenance {
+    fmt: Some(format.as_str().into()),
+    size: Some(f.size),
+    mtime_ns: Some(f.mtime_ns),
+    sha256: Some(sha.clone()),
+    // An undersized photo says nothing about its perceptual hash for the same
+    // reason its row does not: it is not in the dedup index, and a file claiming
+    // a hash the manifest denies is a `check` finding waiting to happen.
+    phash: if too_small {
+      None
+    } else {
+      Some(phash_hex.clone())
+    },
+    taken: Some(taken_at.clone()),
+    // Step 2 gives the identity its form — `[output] identity`, and the salt that
+    // `dir=` is digested with. Until it lands, a file carries content-only
+    // identity, which is the safe direction to be in: the reader keys on which
+    // lines are present, so a file stamped today is never misread tomorrow.
+    ..Default::default()
+  };
+
   // The decision, and the note when the tool spoke instead of the model.
   let (decision, answers, note) = if too_small {
     (None, None, Some(format!("too small: {w}x{h_px}")))
@@ -1097,10 +1123,17 @@ fn process_one(
           // what we have: a human can open the JPEG the server choked on
           // instead of looking at an error string. A photo that already
           // has an output has something to look at, so no second copy.
+          // It is stamped like any other file: an errored photo's identity and
+          // hashes come back out of it, and only the error text is lost.
           let kept = match (ctx.errors_dir, previous) {
-            (Some(dir), None) => {
-              write_output(dir, None, &stem, &jpeg, ctx.claimed).ok()
-            }
+            (Some(dir), None) => write_output(
+              dir,
+              None,
+              &stem,
+              &stamped(&jpeg, &prov, &f.path),
+              ctx.claimed,
+            )
+            .ok(),
             _ => None,
           };
           return Err(AttemptFailed { error, kept });
@@ -1109,6 +1142,9 @@ fn process_one(
     let d = decide::classify(&a, &ctx.criteria);
     (Some(d), Some(a), None)
   };
+  // The second of the two moments a payload is written: the answers did not exist
+  // when the JPEG did.
+  prov.answers = answers.as_ref().map(|a| a.to_json());
 
   // A photo below the size floor is excluded by rule rather than by a
   // decision, which is why `note` exists and `decision` stays empty.
@@ -1125,9 +1161,10 @@ fn process_one(
     // decision.
     Place::Exclude => (ctx.exclude_dir, STATUS_EXCLUDED),
   };
+  let on_disk = stamped(&jpeg, &prov, &f.path);
   let out_path =
-    write_output(dir, previous, &stem, &jpeg, ctx.claimed)?;
-  let out_bytes = jpeg.len() as i64;
+    write_output(dir, previous, &stem, &on_disk, ctx.claimed)?;
+  let out_bytes = on_disk.len() as i64;
 
   let rec = Record {
     src_path: key.into(),
@@ -1195,6 +1232,48 @@ fn encode_jpeg(img: RgbImage, quality: u8) -> Result<Vec<u8>> {
   let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
   enc.encode_image(&img).context("JPEG encoding")?;
   Ok(buf)
+}
+
+/// The bytes for disk: `jpeg` with `prov` spliced in as an EXIF packet.
+///
+/// Nothing here is allowed to cost a photo. A payload with too much in it has
+/// fields dropped and says which; a packet that cannot be built at all, or a file
+/// the splicer cannot read, leaves the photo unstamped and says that instead. Both
+/// are worth an stderr line and neither is worth an `error` row, because an error
+/// out of the stamping path would make provenance decide placement — the one thing
+/// this tool promises it never does.
+fn stamped(
+  jpeg: &[u8],
+  prov: &provenance::Provenance,
+  src: &Path,
+) -> Vec<u8> {
+  let block = match prov.to_exif() {
+    Ok(block) => block,
+    Err(error) => {
+      eprintln!(
+        "no provenance in {}: {error:#}; writing the photo unstamped",
+        src.display()
+      );
+      return jpeg.to_vec();
+    }
+  };
+  if !block.dropped.is_empty() {
+    eprintln!(
+      "provenance for {} left out {}",
+      src.display(),
+      provenance::omitted(&block.dropped)
+    );
+  }
+  match provenance::splice_app1(jpeg, &block.tiff) {
+    Ok(stamped) => stamped,
+    Err(error) => {
+      eprintln!(
+        "could not stamp {}: {error:#}; writing the photo unstamped",
+        src.display()
+      );
+      jpeg.to_vec()
+    }
+  }
 }
 
 /// Write `jpeg` into `dir` under a name nothing else owns and return its path.
@@ -2460,5 +2539,81 @@ mod tests {
       "a killed run's leftovers are cleared"
     );
     assert!(keeper.exists(), "finished output is untouched");
+  }
+
+  /// The point of step 1, end to end: the JPEG a run leaves in a folder says the
+  /// same thing about its source as the row does, so the manifest is a copy of what
+  /// the files say rather than the only place the facts live.
+  #[test]
+  fn a_placed_jpeg_carries_the_provenance_the_row_claims() {
+    let fx = Fixture::new("stamped");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    let row = Manifest::open(&fx.db)
+      .unwrap()
+      .get(&key(&fx, "a.jpg"))
+      .unwrap()
+      .unwrap();
+    let on_disk = std::fs::read(out_path_of(&fx, "a.jpg")).unwrap();
+    let prov = provenance::from_exif(&on_disk)
+      .unwrap()
+      .expect("the output carries a packet");
+    assert_eq!(prov.sha256.as_deref(), row.sha256.as_deref());
+    assert_eq!(prov.phash.as_deref(), row.phash.as_deref());
+    assert_eq!(prov.taken.as_deref(), row.taken_at.as_deref());
+    assert_eq!(prov.size, Some(row.size));
+    assert_eq!(prov.mtime_ns, Some(row.mtime_ns));
+    assert_eq!(prov.fmt.as_deref(), Some("jpeg"));
+    // Nothing decided this photo, so the file carries no answer — which is a
+    // legitimate keeper and not a broken one.
+    assert_eq!(prov.answers, None);
+    // The source path is not in the file yet: that is the identity form's to add,
+    // and reading it back keys on which lines are present, so it can.
+    assert_eq!(prov.identity, provenance::Identity::Content);
+  }
+
+  /// Both places a JPEG is written get stamped, including the copy left in the
+  /// errors folder. That one matters most: it is the file that still exists after a
+  /// failed run, so its identity and hashes have to come back out of it.
+  #[test]
+  fn the_errors_folder_copy_is_stamped_too() {
+    let fx = Fixture::new("stamped-errors");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let mut cfg = fx.config();
+    // A server that is not there: the conversion succeeds and only the decision
+    // fails, which is the case that keeps a JPEG behind.
+    cfg.model.url = Some("http://127.0.0.1:1".into());
+
+    let summary = run(&cfg, DECIDING, &fx.db).unwrap();
+    assert_eq!((summary.errors, summary.error_jpegs), (1, 1));
+
+    let row = Manifest::open(&fx.db)
+      .unwrap()
+      .get(&key(&fx, "a.jpg"))
+      .unwrap()
+      .unwrap();
+    assert_eq!(row.status, STATUS_ERROR);
+    let kept =
+      std::fs::read(row.out_path.expect("a JPEG of what failed"))
+        .unwrap();
+    let prov = provenance::from_exif(&kept)
+      .unwrap()
+      .expect("stamped like any other file");
+    // The row records the failure and little else, so on this file the JPEG is
+    // the richer record: it still knows the source's sha256, which is what makes
+    // the next run recognise the photo without reading it again.
+    let mut hasher = Sha256::new();
+    hasher.update(&std::fs::read(fx.s.join("a.jpg")).unwrap());
+    let source = hex(&hasher.finalize());
+    assert_eq!(prov.sha256.as_deref(), Some(source.as_str()));
+    assert!(
+      prov.phash.is_some(),
+      "and the hash that catches the next copy"
+    );
+    assert_eq!(
+      prov.answers, None,
+      "nothing was decided, so nothing was said"
+    );
   }
 }

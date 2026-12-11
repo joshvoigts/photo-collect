@@ -11,6 +11,7 @@ mod naming;
 mod occasion;
 mod phash;
 mod pipeline;
+mod provenance;
 mod walk;
 
 use decide::{Answers, Decision};

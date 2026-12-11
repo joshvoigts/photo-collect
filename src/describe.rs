@@ -27,6 +27,7 @@
 use crate::config::Describe;
 use crate::decide;
 use crate::manifest::{CaptionCounts, Manifest};
+use crate::provenance;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -87,7 +88,7 @@ pub fn caption(
   model: &str,
   jpeg: &[u8],
 ) -> Result<Caption> {
-  let body = request(model, jpeg);
+  let body = request(model, jpeg)?;
   let resp = decide::post_json(
     agent,
     url,
@@ -113,10 +114,19 @@ pub fn caption(
 /// shape can be asserted: a wrong part name or an image in the wrong place is a
 /// 400 on every single photo, which is the class of mistake that should not have
 /// to be discovered by a run.
-fn request(model: &str, jpeg: &[u8]) -> Value {
+///
+/// Provenance comes off here, on the way out. The caption pass is the one that
+/// reads its bytes off `out_path` rather than out of the encoder, and a stamped
+/// file is exactly what is sitting there — so without this the rule the plan opens
+/// with would leak through `--describe` the first time captions ran, and worse,
+/// `ImageDescription` would hold the *previous* caption and hand the model its own
+/// old answer to copy.
+fn request(model: &str, jpeg: &[u8]) -> Result<Value> {
   use base64::{engine::general_purpose::STANDARD, Engine as _};
-  let b64 = STANDARD.encode(jpeg);
-  json!({
+  let jpeg = provenance::strip_app1(jpeg)
+    .context("stripping provenance from the caption request")?;
+  let b64 = STANDARD.encode(&*jpeg);
+  Ok(json!({
     // Required by llama-server's OpenAI-compatible layer, like the decision
     // request's.
     "model": model,
@@ -144,7 +154,7 @@ fn request(model: &str, jpeg: &[u8]) -> Value {
         { "type": "text", "text": PROMPT },
       ],
     }],
-  })
+  }))
 }
 
 /// The reply's text. Usually a string; some OpenAI-compatible servers hand back
@@ -576,8 +586,10 @@ pub(crate) fn agent() -> Agent {
 /// keeper at all, which is `--re-describe` and the way a changed prompt reaches a
 /// library captioned under the old one.
 ///
-/// The rows are already placed and already in a folder by the time this runs, and
-/// it writes two columns and nothing else. Placement stays the folders' business.
+/// The rows are already placed and already in a folder by the time this runs, and it
+/// writes two columns plus the caption into the JPEG itself — the only pass in the
+/// tool that revisits a finished file. Placement stays the folders' business: nothing
+/// changes folder because of what a caption said.
 ///
 /// It gives up after `ABORT_AFTER` failures with no successes: a wrong server is
 /// worth eight requests and an error, not the library.
@@ -603,31 +615,37 @@ pub fn run(
   let agent = agent();
 
   // The pool's whole job, one keeper at a time: read the JPEG we wrote, ask for
-  // a caption, put it on the row. Failures are reported here rather than
-  // returned, because one unreadable photo is not a reason to stop the pass —
-  // only `give_up` is.
+  // a caption, put it in the file, put it on the row. Failures are reported here
+  // rather than returned, because one unreadable photo is not a reason to stop the
+  // pass — only `give_up` is. The file is written inside `describe_one`, ahead of
+  // the column, so a failure between the two re-pays a generation rather than
+  // losing a caption.
   let url = url.to_string();
   let model = cfg.name.clone();
   let workers = cfg.workers.min(targets.len());
   let drained = drain(targets, workers, |target| {
     match describe_one(&agent, &url, &model, &target.out_path) {
-      Ok(shot) => match manifest.set_caption(
-        &target.src_path,
-        &shot.alt,
-        shot.landmark.as_deref(),
-      ) {
-        Ok(true) => Outcome::Described,
-        // The row went away mid-generation: nothing is broken, but the caption
-        // was written for a photo that is no longer here.
-        Ok(false) => Outcome::Abandoned,
-        Err(e) => {
-          eprintln!(
-            "could not store the caption for {}: {e:#}",
-            target.src_path
-          );
-          Outcome::Failed
+      Ok((shot, rest)) => {
+        note_packet(&target.out_path, &rest);
+        match manifest.set_caption(
+          &target.src_path,
+          &shot.alt,
+          shot.landmark.as_deref(),
+        ) {
+          Ok(true) => Outcome::Described,
+          // The row went away mid-generation: nothing is broken, but the caption
+          // was written for a photo that is no longer here. It is in the JPEG too
+          // now, which is the better of the two places to have left it.
+          Ok(false) => Outcome::Abandoned,
+          Err(e) => {
+            eprintln!(
+              "could not store the caption for {}: {e:#}",
+              target.src_path
+            );
+            Outcome::Failed
+          }
         }
-      },
+      }
       Err(error) => {
         eprintln!(
           "could not describe {}: {error:#}",
@@ -663,19 +681,72 @@ pub fn run(
   })
 }
 
-/// Read the JPEG we wrote and get it described. The output, not the original: it
-/// is already resized, oriented and EXIF-stripped, which is what makes a backfill
-/// over a library whose source drive is asleep a plain read of the destination.
+/// Read the JPEG we wrote, get it described, and put the caption into the file.
+///
+/// The output, not the original: it is already resized and oriented, which is what
+/// makes a backfill over a library whose source drive is asleep a plain read of the
+/// destination.
+///
+/// Those bytes are stamped, so two things follow, and they are the reason this
+/// function does more than ask a question. The packet has to come *off* before the
+/// request — which is `request`'s job, not this one, because the invariant belongs
+/// to the thing that builds a request rather than to whoever happened to read a
+/// file — and the caption has to go back *in*, merged with what the file already
+/// said, or the most expensive fact in the library lives in one database nobody can
+/// read without the tool.
+///
+/// The file lands before the caller writes the `alt` column, and that order is the
+/// point: a run killed in between costs one re-paid generation on the next pass,
+/// where the opposite order loses a caption forever and quietly, because the column
+/// would already say the photo had been described. It is the same instinct as
+/// `try_process` discarding an old output only once the new one has landed.
 fn describe_one(
   agent: &Agent,
   url: &str,
   model: &str,
   out_path: &str,
-) -> Result<Caption> {
+) -> Result<(Caption, provenance::Restamped)> {
   let path = Path::new(out_path);
   let jpeg = std::fs::read(path)
     .with_context(|| format!("reading {}", path.display()))?;
-  caption(agent, url, model, &jpeg)
+  let shot = caption(agent, url, model, &jpeg)?;
+  let alt = shot.alt.clone();
+  let (stamped, rest) =
+    provenance::restamp(&jpeg, |prov| prov.alt = Some(alt))
+      .context("merging the caption into the packet already there")?;
+  write_back(path, &stamped)?;
+  Ok((shot, rest))
+}
+
+/// Replace a keeper with the restamped bytes, by way of a `.part` file so a run
+/// killed mid-write leaves the old JPEG standing rather than a truncated one that
+/// looks described. The same pattern as `pipeline::write_output`, for the case
+/// where the name is already chosen and only the bytes change.
+fn write_back(path: &Path, jpeg: &[u8]) -> Result<()> {
+  let tmp = path.with_extension("jpg.part");
+  std::fs::write(&tmp, jpeg)
+    .with_context(|| format!("writing {}", tmp.display()))?;
+  std::fs::rename(&tmp, path)
+    .with_context(|| format!("replacing {}", path.display()))
+}
+
+/// The one line per keeper worth telling the operator about, and only when there is
+/// something to tell: a file that had no packet to merge into, or fields the caption
+/// crowded out of it. Silent otherwise, because the ordinary keeper produces neither
+/// and 30000 lines of nothing is not a report.
+fn note_packet(out_path: &str, rest: &provenance::Restamped) {
+  if !rest.merged {
+    eprintln!(
+      "no provenance in {out_path}: wrote a packet holding only the \
+       caption, which a re-encode from the source fills in"
+    );
+  }
+  if !rest.dropped.is_empty() {
+    eprintln!(
+      "the caption for {out_path} left out {}",
+      provenance::omitted(&rest.dropped)
+    );
+  }
 }
 
 #[cfg(test)]
@@ -683,7 +754,9 @@ mod tests {
   use super::*;
   use crate::decide::Decision;
   use crate::manifest::{Record, STATUS_PLACED};
-  use std::io::ErrorKind;
+  use crate::provenance::Identity;
+  use exif::{In, Reader, Tag, Value as ExifValue};
+  use std::io::{Cursor, ErrorKind};
   use std::net::{TcpListener, TcpStream};
 
   /// The prompt is the whole safety argument for storing a sentence about
@@ -942,7 +1015,8 @@ mod tests {
   /// travels as a data URL, and it goes before the text that refers to it.
   #[test]
   fn the_request_puts_the_image_before_the_question() {
-    let body = request("lfm-vl", b"abc");
+    let jpeg = crate::provenance::fake_jpeg();
+    let body = request("lfm-vl", &jpeg).unwrap();
     assert_eq!(body["model"], "lfm-vl");
     let parts = body["messages"][0]["content"]
       .as_array()
@@ -951,7 +1025,7 @@ mod tests {
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0]["type"], "image_url");
     let want =
-      format!("data:image/jpeg;base64,{}", base64_encode(b"abc"));
+      format!("data:image/jpeg;base64,{}", base64_encode(&jpeg));
     let got = parts[0]["image_url"]["url"]
       .as_str()
       .expect("a data url the server can decode");
@@ -967,9 +1041,51 @@ mod tests {
     assert_eq!(body["stream"], false);
   }
 
+  /// The half of the invariant `--describe` would have broken two steps after it
+  /// was written: the captioner reads its bytes off `out_path`, and `out_path` is a
+  /// stamped file. So what reaches the model has to be the photo — not where it
+  /// came from, and not the caption it wrote last time, which now lives in
+  /// `ImageDescription` for a screen reader.
+  #[test]
+  fn the_caption_request_carries_no_provenance() {
+    let prov = provenance::Provenance {
+      sha256: Some("a".repeat(64)),
+      alt: Some("Two people lean on a railing.".into()),
+      identity: Identity::Plain(
+        "/photos/source-c/DSC_0412.CR3".into(),
+      ),
+      ..Default::default()
+    };
+    let unstamped = provenance::fake_jpeg();
+    let block = prov.to_exif().unwrap();
+    let stamped =
+      provenance::splice_app1(&unstamped, &block.tiff).unwrap();
+
+    let body = request("lfm-vl", &stamped).unwrap();
+    let url = body["messages"][0]["content"][0]["image_url"]["url"]
+      .as_str()
+      .expect("a data url");
+    let sent = base64_decode(
+      url.strip_prefix("data:image/jpeg;base64,").unwrap(),
+    );
+    assert_eq!(sent, unstamped, "the photo, and only the photo");
+    let marker = b"Exif\0\0";
+    assert!(
+      !sent.windows(marker.len()).any(|w| w == marker),
+      "and no packet in what leaves the machine"
+    );
+  }
+
   fn base64_encode(bytes: &[u8]) -> String {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     STANDARD.encode(bytes)
+  }
+
+  fn base64_decode(text: &str) -> Vec<u8> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    STANDARD
+      .decode(text)
+      .expect("base64 the server could decode")
   }
 
   /// The line the operator reads to decide whether to let the pass run
@@ -1141,14 +1257,47 @@ mod tests {
 
   /// Read the request, then answer 400 with the sentence a server gives when it
   /// does not recognise the `model` in it.
-  ///
-  /// The request is read to the end before anything is answered: closing early
-  /// turns a considered 400 into a transport error, and the point of this test
-  /// is the pass reacting to a status the server chose. Chunked bodies are
-  /// handled too rather than assumed away, because the shape of what ureq sends
-  /// is not this file's business.
-  fn refuse(mut stream: TcpStream) {
-    use std::io::{Read, Write};
+  fn refuse(stream: TcpStream) {
+    read_request(stream.try_clone().unwrap());
+    reply(
+      stream,
+      "400 Bad Request",
+      r#"{"error":{"message":"model not found"}}"#,
+    );
+  }
+
+  /// Answer 200 with one caption. Nothing else about the reply matters to `parse`,
+  /// which is why it is a bare sentence with no `alt:` label on it.
+  fn answer_caption(stream: TcpStream, caption: &str) {
+    read_request(stream.try_clone().unwrap());
+    let body = format!(
+      r#"{{"choices":[{{"message":{{"content":"{caption}"}}}}]}}"#
+    );
+    reply(stream, "200 OK", &body);
+  }
+
+  /// Send one JSON reply and hang up, which is what makes the client see a status
+  /// the server chose rather than a transport error.
+  fn reply(mut stream: TcpStream, status: &str, body: &str) {
+    use std::io::Write;
+    let _ = stream.write_all(
+      format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+      )
+      .as_bytes(),
+    );
+    let _ = stream.flush();
+  }
+
+  /// Read a request to the end before anything is answered: closing early turns a
+  /// considered reply into a transport error, and the point of these tests is the
+  /// pass reacting to a status the server chose. Chunked bodies are handled too
+  /// rather than assumed away, because the shape of what ureq sends is not this
+  /// file's business.
+  fn read_request(mut stream: TcpStream) {
+    use std::io::Read;
     // The listener is non-blocking so its poll loop can exit; an accepted
     // socket inheriting that would make the reads below fail early instead of
     // waiting for the rest of the request.
@@ -1183,16 +1332,6 @@ mod tests {
         Err(_) => break,
       }
     }
-    let body = r#"{"error":{"message":"model not found"}}"#;
-    let _ = stream.write_all(
-      format!(
-        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-      )
-      .as_bytes(),
-    );
-    let _ = stream.flush();
   }
 
   /// The expensive failure this step can have is every keeper failing: a
@@ -1298,6 +1437,133 @@ mod tests {
     // than having to be told to try again.
     assert_eq!(m.caption_counts().unwrap().described, 0);
     assert_eq!(m.caption_targets(false).unwrap().len(), TARGETS);
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// The reason the captioner reads `out_path` in the first place: the caption is
+  /// meant to end up *in* the JPEG, merged with whatever the file already claimed,
+  /// and written there *before* the column that says the photo was described — so a
+  /// run killed in between costs one re-paid generation rather than a caption nobody
+  /// knows was lost.
+  ///
+  /// The real `run`, on a real socket, because what is under test is the order of
+  /// two writes through a worker and not a codec. It skips where `bind` is refused,
+  /// and prints that it did.
+  #[test]
+  fn a_caption_lands_in_the_jpeg_and_keeps_what_it_already_said() {
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+      eprintln!(
+        "skipped: this host will not let a test bind a local port, so the \
+         caption pass cannot be driven against a server"
+      );
+      return;
+    };
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+
+    const CAPTION: &str = "Two people lean on a railing.";
+    let dir = std::env::temp_dir().join(format!(
+      "pc-describe-stamp-{}-{}",
+      std::process::id(),
+      crate::naming::now_secs()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("0.jpg");
+
+    // A keeper stamped the way ingest stamps one, so the merge has something to
+    // merge into — and the two facts a caption pass must never lose are right there
+    // in it.
+    let before = provenance::Provenance {
+      sha256: Some("c".repeat(64)),
+      phash: Some("a1b2c3d4e5f60718".into()),
+      taken: Some("20240714-143022".into()),
+      ..Default::default()
+    };
+    let pixels = provenance::fake_jpeg();
+    let stamped = provenance::splice_app1(
+      &pixels,
+      &before.to_exif().unwrap().tiff,
+    )
+    .unwrap();
+    std::fs::write(&out, &stamped).unwrap();
+
+    let m = Manifest::open(Path::new(":memory:")).unwrap();
+    m.upsert(&Record {
+      src_path: "/s/0.jpg".into(),
+      status: STATUS_PLACED.into(),
+      decision: Some(Decision::Keep.as_str().into()),
+      out_path: Some(out.to_string_lossy().into_owned()),
+      ..Default::default()
+    })
+    .unwrap();
+
+    let finish = AtomicBool::new(false);
+    let pass = std::thread::scope(|scope| {
+      scope.spawn(|| loop {
+        match listener.accept() {
+          Ok((stream, _)) => answer_caption(stream, CAPTION),
+          Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            std::thread::sleep(Duration::from_millis(1));
+          }
+          Err(_) => break,
+        }
+        if finish.load(Ordering::Relaxed) {
+          break;
+        }
+      });
+      let cfg = Describe {
+        url: Some(url),
+        workers: 1,
+        ..Default::default()
+      };
+      let pass = run(&m, &cfg, false);
+      finish.store(true, Ordering::Relaxed);
+      pass
+    })
+    .unwrap();
+    assert_eq!(pass.described, 1);
+
+    // The caption is in the file, and it arrived without evicting anything.
+    let on_disk = std::fs::read(&out).unwrap();
+    let after = provenance::from_exif(&on_disk)
+      .unwrap()
+      .expect("still stamped, after the caption pass");
+    assert_eq!(after.alt.as_deref(), Some(CAPTION));
+    assert_eq!(
+      after.sha256, before.sha256,
+      "the source's sha survived"
+    );
+    assert_eq!(after.phash, before.phash);
+    assert_eq!(after.taken, before.taken);
+
+    // And in the tag a screen reader actually looks at, not just in our own blob.
+    let parsed = Reader::new()
+      .read_from_container(&mut Cursor::new(&on_disk))
+      .unwrap();
+    let described = parsed
+      .get_field(Tag::ImageDescription, In::PRIMARY)
+      .expect("the caption in IFD0");
+    let ExifValue::Ascii(parts) = &described.value else {
+      panic!("`ImageDescription` is ASCII, or the writer changed");
+    };
+    let text = String::from_utf8_lossy(
+      parts.first().expect("one ASCII value"),
+    );
+    assert_eq!(text, CAPTION);
+
+    // The photo is the photo that went in: stripping our packet off the restamped
+    // file lands exactly on the unstamped bytes, so a caption pass recompresses
+    // nothing, which is the whole reason revisiting a keeper is allowed at all.
+    assert_eq!(
+      &*provenance::strip_app1(&on_disk).unwrap(),
+      &pixels[..]
+    );
+
+    assert_eq!(
+      m.caption_counts().unwrap().described,
+      1,
+      "the column follows the file, never the other way round"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
   }
 }

@@ -616,9 +616,26 @@ pub fn ask(
   model: &str,
   jpeg: &[u8],
 ) -> Result<Answers> {
+  let body = body(model, jpeg)?;
+  let resp = post_json(agent, url, "systemone", &body, "model")?;
+  parse_answers(&resp)
+}
+
+/// The body sent to `/v1/systemone`, built apart from the request so its shape can
+/// be asserted — a wrong part name is a 400 on every single photo.
+///
+/// It is also where provenance comes off. `[model].url` is an arbitrary http(s) URL
+/// and a source path is the least shareable thing this tool writes, so the
+/// stripping lives here rather than at every call site: a caller cannot forget a
+/// step that does not exist. The bytes `encode_jpeg` hands `ask` were never stamped
+/// — the packet goes in on the way to disk — so today this is a no-op, and it is
+/// what keeps that true the week the encoder learns to carry metadata.
+fn body(model: &str, jpeg: &[u8]) -> Result<Value> {
   use base64::{engine::general_purpose::STANDARD, Engine as _};
-  let b64 = STANDARD.encode(jpeg);
-  let body = json!({
+  let jpeg = crate::provenance::strip_app1(jpeg)
+    .context("stripping provenance from the decision request")?;
+  let b64 = STANDARD.encode(&*jpeg);
+  Ok(json!({
     // Required by llama-server's OpenAI-compatible layer, which rejects a
     // request without it even though the value is never used.
     "model": model,
@@ -627,9 +644,7 @@ pub fn ask(
     "state": null,
     "images": [format!("data:image/jpeg;base64,{b64}")],
     "questions": questions(),
-  });
-  let resp = post_json(agent, url, "systemone", &body, "model")?;
-  parse_answers(&resp)
+  }))
 }
 
 #[cfg(test)]
@@ -1012,5 +1027,48 @@ mod tests {
     assert!(retryable(Some(503)));
     assert!(!retryable(Some(400)));
     assert!(!retryable(Some(404)));
+  }
+
+  /// The preamble's invariant reduced to one assertion, and the only thing
+  /// standing between a config change and thirty thousand source paths leaving the
+  /// machine: the bytes that go into the request are the bytes the encoder produced,
+  /// with no EXIF packet in them. `provenance::strip_app1` is what keeps that true,
+  /// and it runs here because a request builder is the last place a caller cannot
+  /// skip it.
+  #[test]
+  fn the_decision_request_carries_no_provenance() {
+    use crate::provenance::{self, Identity};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let unstamped = provenance::fake_jpeg();
+    let prov = provenance::Provenance {
+      sha256: Some("a".repeat(64)),
+      taken: Some("20240714-143022".into()),
+      identity: Identity::Plain(
+        "/photos/source-c/DSC_0412.CR3".into(),
+      ),
+      ..Default::default()
+    };
+    let block = prov.to_exif().unwrap();
+    let stamped =
+      provenance::splice_app1(&unstamped, &block.tiff).unwrap();
+    assert_ne!(stamped, unstamped, "it does have a packet");
+
+    let body = body("d1-2B", &stamped).unwrap();
+    let data = body["images"][0]
+      .as_str()
+      .expect("one image")
+      .strip_prefix("data:image/jpeg;base64,")
+      .expect("a data url")
+      .to_string();
+    let sent = STANDARD.decode(data).unwrap();
+    assert_eq!(
+      sent, unstamped,
+      "exactly the bytes today's request carries"
+    );
+    let marker = b"Exif\0\0";
+    assert!(
+      !sent.windows(marker.len()).any(|w| w == marker),
+      "and nothing else's, either"
+    );
   }
 }

@@ -1,6 +1,6 @@
 # photo-collect
 
-One binary that turns a sprawling photo library into a curated flat folder. It walks one or more source trees, converts every new photo to a 2048px JPEG (oriented, EXIF stripped), deduplicates by content and perceptual hash, asks a local decision model ([d1-2B](https://huggingface.co/LiquidAI/d1-2B) via llama-server's `/v1/systemone`) sixteen yes/no questions about what the photo is of, and files keepers into a flat folder, exclusions into an exclude folder, everything it could not call into a review folder, and anything that fails into an errors folder. Those answers are also the library's categories, kept in the manifest as metadata. Originals are only ever read, never copied or modified, so the destination only holds the converted JPEGs.
+One binary that turns a sprawling photo library into a curated flat folder. It walks one or more source trees, converts every new photo to a 2048px JPEG (oriented, with the source's metadata replaced by provenance), deduplicates by content and perceptual hash, asks a local decision model ([d1-2B](https://huggingface.co/LiquidAI/d1-2B) via llama-server's `/v1/systemone`) sixteen yes/no questions about what the photo is of, and files keepers into a flat folder, exclusions into an exclude folder, everything it could not call into a review folder, and anything that fails into an errors folder. Those answers are also the library's categories, kept in the manifest as metadata. Originals are only ever read, never copied or modified, so the destination only holds the converted JPEGs.
 
 Runs on macOS and Linux. No runtime system dependencies — SQLite is compiled in. Building needs a C compiler for that bundled SQLite. A second model, [lfm-vl](https://docs.liquid.ai/deployment/on-device/llama-cpp/multimodal), is optional and only asked when you pass `--describe`: it writes the alt text that the decision model, which generates no tokens at all, cannot.
 
@@ -101,7 +101,28 @@ Two rules that follow from this:
 
 ## How photos are named
 
-`20240714-143022_a1b2c3d4.jpg` — EXIF capture date (file mtime as fallback), plus the first 32 bits of the perceptual hash. Names sort chronologically, and the hash suffix is a visible dedup handle. Two near-identical photos taken in the same second can want the same name, so a taken name becomes `-2`, `-3`, and so on rather than overwriting. Full provenance (original path, format, hashes, probabilities, decision) lives in the manifest.
+`20240714-143022_a1b2c3d4.jpg` — EXIF capture date (file mtime as fallback), plus the first 32 bits of the perceptual hash. Names sort chronologically, and the hash suffix is a visible dedup handle. Two near-identical photos taken in the same second can want the same name, so a taken name becomes `-2`, `-3`, and so on rather than overwriting.
+
+## What a JPEG says about itself
+
+Every output carries an EXIF packet describing the photo it came from, so a keeper is readable by something that has never heard of this tool:
+
+| tag | what |
+|---|---|
+| `DateTimeOriginal`, `DateTimeDigitized` | the capture time the filename is spelled from — the reason a keeper emailed out of `final/` shows the date it was *taken* rather than the date it was copied |
+| `ImageDescription` | the caption, once `--describe` has written one |
+| `Software` | `photo-collect` and the version of the binary that wrote the file |
+| `UserComment` | a line-oriented `key=value` packet: `pc=1`, `fmt=`, `size=`, `mtime=`, `sha=` (sha256 of the source), `phash=` (all sixteen digits, not the eight in the name), `taken=`, and `ans=` (the model's probabilities as JSON) when a decision was asked for |
+
+`exiftool -UserComment final/20240714-143022_a1b2c3d4.jpg` prints it, and anything that reads EXIF sees the dates and the caption. The packet is *spliced into* the finished JPEG instead of handed to the encoder, so stamping touches no pixel data: re-stamping a file is not re-compressing it, and the perceptual hash of a stamped photo is exactly the hash of the unstamped one. That is what lets `--describe` write a caption into a keeper it already wrote — the only pass that revisits a finished file today, merging its caption into the packet rather than replacing it, so the hashes already in there survive the visit.
+
+Three things worth knowing about it.
+
+**The models are never sent any of it.** The packet goes in on the way to disk. `[model].url` can name a machine that is not yours, so the bytes POSTed for a decision — and the bytes `--describe` reads back off `out_path` — are the JPEG with no EXIF segment in them at all.
+
+**Nothing about the camera survives.** The encoder starts from raw pixels, so no makernote, camera serial, lens data or GPS reaches an output, and nothing in a file is a claim about the device that took the photo. What is embedded is what this tool measured.
+
+**The manifest still holds more.** Occasion names, the `landmark` hint, the record of what was excluded, and where the source file sat live in `db.sqlite3` and not yet in the JPEGs — the packet has room for the source's identity and the form it should take is deliberately unsettled, since that is the one field a library cannot change after the fact without rewriting every file. So the manifest is not disposable today. It is on its way to being a copy of what the files say rather than the only place the facts live, and until that is finished `photo-collect check` is the command that compares the two.
 
 ## Occasions: the days the capture times already spell
 

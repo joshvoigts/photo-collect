@@ -158,6 +158,25 @@ pub fn epoch_from_taken_at(s: &str) -> Option<i64> {
   epoch_from_stamp(date, time)
 }
 
+/// `taken_at` in the spelling EXIF uses for its date tags: `2024:07:14 14:30:22`.
+///
+/// The inverse of `normalize_exif`, and validated by `epoch_from_stamp` rather
+/// than by a second set of bounds written here: a stamp that would not parse
+/// coming back is not written into a file at all.
+pub fn exif_datetime(taken: &str) -> Option<String> {
+  let (date, time) = taken.split_once('-')?;
+  epoch_from_stamp(date, time)?;
+  Some(format!(
+    "{}:{}:{} {}:{}:{}",
+    date.get(0..4)?,
+    date.get(4..6)?,
+    date.get(6..8)?,
+    time.get(0..2)?,
+    time.get(2..4)?,
+    time.get(4..6)?
+  ))
+}
+
 /// "20240714-143022_a1b2c3d4" — sorts chronologically, and the phash suffix is
 /// a visible dedup handle. The suffix is the high 32 bits, matching the leading
 /// characters of the manifest's full 64-bit phash. The manifest holds the full
@@ -186,6 +205,21 @@ pub fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// The stamp written into `DateTimeOriginal` has to survive the trip back
+  /// through `normalize_exif`, or the capture date in a file is a claim nothing can
+  /// check. Junk is refused rather than written at all.
+  #[test]
+  fn exif_datetime_is_the_spelling_normalize_exif_reads() {
+    assert_eq!(
+      exif_datetime("20240714-143022").as_deref(),
+      Some("2024:07:14 14:30:22")
+    );
+    let round = exif_datetime("20240229-000000").unwrap();
+    assert_eq!(normalize_exif(&round).unwrap().0, "20240229");
+    assert_eq!(exif_datetime("20240231-000000"), None, "not a day");
+    assert_eq!(exif_datetime("2024-07-14"), None, "no time to write");
+  }
 
   #[test]
   fn epoch_dates() {
