@@ -132,4 +132,4 @@ Two server-side details are worth confirming with one `curl` before a long run, 
 
 ## Where the plans live
 
-`PLAN.md` is the current plan: faces, then occasions, then descriptions. `docs/plan-v1.md` is the retired record of the first phase — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. When they disagree, the code is right and the document needs fixing.
+`PLAN.md` is the current plan: occasions, descriptions, and naming — naming needs the other two — plus faces, which nothing else waits for and which can go last or not at all. `docs/plan-v1.md` is the retired record of the first phase — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. When they disagree, the code is right and the document needs fixing.
