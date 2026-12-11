@@ -1,7 +1,7 @@
 use crate::decide::Decision;
 use crate::naming;
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Error};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -89,6 +89,29 @@ pub struct Session {
   /// clears a row's id, so nothing here is `gone` or vetoed — which is what makes
   /// one name per row a fair claim after a refresh.
   pub names: Vec<String>,
+  /// What a human called this session, if anyone has. `None` is the common case
+  /// and it is not a gap to fill: most afternoons are not worth a name.
+  pub name: Option<String>,
+  /// The label a model proposed for it. Displayed as a guess and never used to
+  /// group, filter, or decide anything — the rule every enrichment step obeys.
+  pub suggested: Option<String>,
+}
+
+/// What `sessions` should select. Three ways of narrowing one listing, so they
+/// travel together rather than as three positional arguments a caller can trade
+/// places.
+///
+/// `Default` selects *nothing*: a `limit` of zero prints no sessions, so a caller
+/// that means "the newest thirty" has to say so. `..Default::default()` is there to
+/// leave the two filters out, not to stand in for a page size.
+#[derive(Debug, Clone, Default)]
+pub struct Listing {
+  /// Keep sessions starting on or after this id prefix.
+  pub since: Option<String>,
+  /// Keep exactly this session.
+  pub session: Option<String>,
+  /// How many to print, newest first.
+  pub limit: usize,
 }
 
 /// A page of sessions, with the totals a footer needs: `grouped` under `placed`
@@ -137,6 +160,29 @@ pub struct CaptionCounts {
   pub landmarks: i64,
 }
 
+/// What a session's photos say about themselves, as the naming pass reads it.
+/// Every one of these is a captioner's sentence rather than a fact, which is
+/// exactly the material a label has to be made out of: the categories say what
+/// kind of afternoon it was and the captions say what was happening in it.
+#[derive(Debug, Default)]
+pub struct SessionText {
+  /// In capture order. All of them, capped by whoever asks.
+  pub captions: Vec<String>,
+  /// Distinct claims, in the order they first appear. The ones to read
+  /// sceptically — a landmark is a small model naming a place it thinks it
+  /// recognises — and the ones that turn "a party" into "a graduation".
+  pub landmarks: Vec<String>,
+}
+
+/// How much of the library has been named, over sessions that still exist.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NameCounts {
+  /// A human confirmed it.
+  pub named: i64,
+  /// A model guessed it and nobody has accepted yet.
+  pub suggested: i64,
+}
+
 pub struct Stats {
   pub by_status: Vec<(String, i64)>,
   pub by_decision: Vec<(String, i64)>,
@@ -149,6 +195,15 @@ pub struct Stats {
   pub near_flagged: i64,
 }
 
+/// The whole schema, run on every open.
+///
+/// `occasion_names` is the one table beside `photos`, and the reason it is a
+/// table is drift: a label belongs to a session, and a session is four hundred
+/// rows. Kept as a column on `photos` it would repeat four hundred times and
+/// disagree with itself the first time one of them was edited. One row per
+/// session, keyed by the same human-readable id, is the whole problem — and
+/// `name` in it is the only value in this database that no pass can recompute,
+/// which is why nothing writes it but a human.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS photos (
   id          INTEGER PRIMARY KEY,
@@ -171,6 +226,12 @@ CREATE TABLE IF NOT EXISTS photos (
   alt         TEXT,
   landmark    TEXT,
   ingested_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS occasion_names (
+  occasion_id  TEXT PRIMARY KEY,
+  name         TEXT,
+  suggested    TEXT,
+  confirmed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS photos_status ON photos(status);
 CREATE INDEX IF NOT EXISTS photos_decision ON photos(decision);
@@ -641,7 +702,7 @@ impl Manifest {
     Ok(())
   }
 
-  /// List sessions, newest first, at most `limit` of them.
+  /// Which sessions to list, and how many.
   ///
   /// `since` is a prefix of a session id — `2024`, `202406`, `20240615` — and
   /// ids are timestamps, so a plain string comparison is the date filter. A day
@@ -651,28 +712,46 @@ impl Manifest {
   /// compares a session id against itself, which is true for every row and costs
   /// nothing.
   ///
-  /// The two queries are on purpose: the aggregate picks and orders the page,
-  /// and only the sessions actually being printed pay for reading their
-  /// answers. At library size the first is the one that matters and it is the
-  /// indexed one.
+  /// `session` is an exact id: one afternoon read in full. It is also how a
+  /// write is aimed, so the rule "the label applies to the session you are
+  /// looking at" needs nothing beyond this filter.
+  ///
+  /// The queries are on purpose: the aggregate picks and orders the page, and
+  /// only the sessions actually being printed pay for what they print — their
+  /// answers, and their labels. Joined instead, the aggregate would have to
+  /// group by `n.name` and `n.suggested` alongside the id, and
+  /// `EXPLAIN QUERY PLAN` says what that costs: a `USE TEMP B-TREE FOR GROUP BY`
+  /// and a second one for the ordering, so the whole library is read and sorted
+  /// before `LIMIT` can stop anything. Grouped on the id alone it walks
+  /// `photos_occasion` in order and stops at the page, which is why the label is
+  /// a lookup in the loop below rather than a join up here.
   pub fn sessions(
     &self,
-    since: Option<&str>,
-    limit: usize,
+    listing: &Listing,
     category_min: f64,
   ) -> Result<SessionList> {
     let conn = self.conn();
     let mut select = conn.prepare(
-            "SELECT occasion_id, COUNT(*) FROM photos \
-             WHERE occasion_id IS NOT NULL AND occasion_id >= COALESCE(?1, occasion_id) \
-             GROUP BY occasion_id ORDER BY occasion_id DESC LIMIT ?2",
-        )?;
+      "SELECT occasion_id, COUNT(*) FROM photos \
+             WHERE occasion_id IS NOT NULL \
+             AND occasion_id >= COALESCE(?1, occasion_id) \
+             AND occasion_id = COALESCE(?2, occasion_id) \
+             GROUP BY occasion_id ORDER BY occasion_id DESC LIMIT ?3",
+    )?;
     let heads: Vec<(String, i64)> = select
-      .query_map(params![since, limit as i64], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-      })?
+      .query_map(
+        params![listing.since, listing.session, listing.limit as i64],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+      )?
       .filter_map(|r| r.ok())
       .collect();
+
+    // One primary-key read per printed session, so at most `limit` of them —
+    // the join's other half, paid by the page that needed it instead of by
+    // every grouped row in the library.
+    let mut label = conn.prepare(
+      "SELECT name, suggested FROM occasion_names WHERE occasion_id = ?1",
+    )?;
 
     let mut details = conn.prepare(
       "SELECT taken_at, mtime_ns, out_path, answers FROM photos \
@@ -680,9 +759,23 @@ impl Manifest {
              ORDER BY COALESCE(taken_at, ''), src_path",
     )?;
     let mut sessions = Vec::with_capacity(heads.len());
-    for (id, photos) in heads {
+    for (head_id, head_photos) in heads {
+      // No row is the ordinary case — most afternoons nobody has named — but
+      // any *other* failure has to surface rather than print a named session as
+      // an unnamed one.
+      let (name, suggested) =
+        match label.query_row(params![&head_id], |r| {
+          Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+          ))
+        }) {
+          Ok(both) => both,
+          Err(Error::QueryReturnedNoRows) => (None, None),
+          Err(e) => return Err(e.into()),
+        };
       let rows: Vec<SessionRow> = details
-        .query_map(params![&id], |r| {
+        .query_map(params![&head_id], |r| {
           Ok(SessionRow {
             taken_at: r.get(0)?,
             mtime_ns: r.get(1)?,
@@ -706,13 +799,15 @@ impl Manifest {
             .unwrap_or_else(|| p.to_string())
         })
         .collect();
-      let last = span_end(&id, &rows);
+      let last = span_end(&head_id, &rows);
       sessions.push(Session {
-        id,
-        photos,
+        id: head_id,
+        photos: head_photos,
         last,
         categories: crate::decide::tally(&answers, category_min),
         names,
+        name,
+        suggested,
       });
     }
 
@@ -735,6 +830,123 @@ impl Manifest {
       placed,
       grouped,
     })
+  }
+
+  /// What one session's keepers say about themselves, for the pass that names
+  /// them: every caption in capture order, and the distinct landmark claims among
+  /// them in the order they first appear.
+  ///
+  /// Everything rather than a sample, because how many to quote is the naming
+  /// pass's decision (`occasion` takes an even spread) and because "the first
+  /// twelve" is the worst sample of a session there is: the cake, the cake, and
+  /// the cake. A caption on a row that has since left `final/` is quoted too — it
+  /// was true of the photo when it was written, and the session, not the row, is
+  /// what is being described.
+  pub fn session_text(
+    &self,
+    occasion_id: &str,
+  ) -> Result<SessionText> {
+    let conn = self.conn();
+    let mut stmt = conn.prepare(
+      "SELECT alt, landmark FROM photos \
+             WHERE occasion_id = ?1 AND alt IS NOT NULL \
+             ORDER BY COALESCE(taken_at, ''), src_path",
+    )?;
+    let mut text = SessionText::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (alt, landmark) in stmt
+      .query_map(params![occasion_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+      })?
+      .flatten()
+    {
+      text.captions.push(alt);
+      // First spelling wins: `Sydney Opera House` and `sydney opera house` are
+      // one claim, and a prompt that lists both reads like two sightings.
+      if let Some(claim) = landmark {
+        if seen.insert(claim.to_ascii_lowercase()) {
+          text.landmarks.push(claim);
+        }
+      }
+    }
+    Ok(text)
+  }
+
+  /// Record a human's label for one session.
+  ///
+  /// The only statement in the tool that writes `name`, and its only caller is
+  /// `occasions --name`.
+  ///
+  /// `confirmed_at` is when that person last said so. Nothing reads it: no
+  /// listing prints it, no filter uses it, and the epoch sits there unread until
+  /// someone wants it. It is written anyway because it is free at the moment of
+  /// the write and impossible to recover afterwards, and "was this label agreed
+  /// to last week or in 2024?" is the one question about a name that this tool
+  /// cannot otherwise answer. Today its only reader is the `sqlite3` escape hatch
+  /// the README points at for orphaned labels.
+  ///
+  /// There is no matching delete, and no pruning of rows whose id a later refresh
+  /// stopped producing: a session that regains an earlier photo gets a new id and
+  /// its name stays behind with the old one, so removing it would destroy the only
+  /// value in this database that nothing can recompute. The orphan costs a few
+  /// bytes, and an id that comes back brings the label with it.
+  pub fn set_name(
+    &self,
+    occasion_id: &str,
+    name: &str,
+  ) -> Result<()> {
+    let conn = self.conn();
+    conn.execute(
+            "INSERT INTO occasion_names (occasion_id, name, confirmed_at) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT(occasion_id) DO UPDATE SET \
+             name = excluded.name, confirmed_at = excluded.confirmed_at",
+            params![occasion_id, name, naming::now_secs()],
+        )?;
+    Ok(())
+  }
+
+  /// Record what the model proposed. `name` is absent from the `SET` list for the
+  /// same reason `alt` is absent from [`Manifest::upsert`]'s: this statement has
+  /// nothing to say about it, and a pass that could overwrite a human's answer
+  /// would eventually overwrite every one of them.
+  pub fn set_suggestion(
+    &self,
+    occasion_id: &str,
+    suggested: &str,
+  ) -> Result<()> {
+    let conn = self.conn();
+    conn.execute(
+            "INSERT INTO occasion_names (occasion_id, suggested) VALUES (?1, ?2) \
+             ON CONFLICT(occasion_id) DO UPDATE SET suggested = excluded.suggested",
+            params![occasion_id, suggested],
+        )?;
+    Ok(())
+  }
+
+  /// How much of the library has been named. `named` is a human's answer;
+  /// `suggested` is a model's guess nobody has accepted yet, counted separately so
+  /// the two never add up to one number that reads as finished work.
+  ///
+  /// Over sessions that still exist: a label left behind by a regrouped session is
+  /// kept, but it is on no listing either, so claiming it here would report work
+  /// nobody can see.
+  pub fn name_counts(&self) -> Result<NameCounts> {
+    let conn = self.conn();
+    let (named, suggested) = conn.query_row(
+            "SELECT COUNT(name), \
+             SUM(CASE WHEN name IS NULL AND suggested IS NOT NULL THEN 1 ELSE 0 END) \
+             FROM occasion_names n \
+             WHERE EXISTS (SELECT 1 FROM photos p WHERE p.occasion_id = n.occasion_id)",
+            [],
+            |r| {
+              Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+              ))
+            },
+        )?;
+    Ok(NameCounts { named, suggested })
   }
 
   /// Keepers waiting for a caption, oldest first — and oldest-first
@@ -1588,6 +1800,24 @@ mod tests {
     assert!(
       m.caption_targets(true).unwrap().is_empty(),
       "no JPEG, nothing to caption"
+    );
+    // And so does the naming table. It is a table rather than a column, so the
+    // migration is `CREATE TABLE IF NOT EXISTS` — but a database from before it
+    // still has to answer a read and a write, because the listing reads the
+    // labels before anyone has ever written one.
+    assert_eq!(
+      (
+        m.name_counts().unwrap().named,
+        m.name_counts().unwrap().suggested
+      ),
+      (0, 0)
+    );
+    m.set_name("20240615-130000", "a name typed in").unwrap();
+    assert_eq!(
+      m.name_counts().unwrap().named,
+      0,
+      "on a session this \
+      library does not have, the label is kept but not claimed"
     );
     drop(m);
     // Reopening is the same question twice over: the migration must not try to

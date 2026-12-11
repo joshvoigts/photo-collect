@@ -1260,6 +1260,7 @@ fn heic_supported() -> bool {
 mod tests {
   use super::*;
   use crate::config::{Paths, Workers};
+  use crate::manifest::Listing;
 
   /// Makes one temp dir per call, so no two tests can share a tree.
   static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
@@ -1479,7 +1480,15 @@ mod tests {
     run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
 
     let m = Manifest::open(&fx.db).unwrap();
-    let list = m.sessions(None, 30, 0.5).unwrap();
+    let list = m
+      .sessions(
+        &Listing {
+          limit: 30,
+          ..Default::default()
+        },
+        0.5,
+      )
+      .unwrap();
     assert_eq!(
       (list.placed, list.grouped, list.sessions.len()),
       (2, 2, 1),
@@ -1495,7 +1504,15 @@ mod tests {
     let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
     assert_eq!(summary.todo, 0, "nothing to re-encode here");
     let m = Manifest::open(&fx.db).unwrap();
-    let list = m.sessions(None, 30, 0.5).unwrap();
+    let list = m
+      .sessions(
+        &Listing {
+          limit: 30,
+          ..Default::default()
+        },
+        0.5,
+      )
+      .unwrap();
     assert_eq!(
       (list.placed, list.grouped, list.sessions.len()),
       (1, 0, 0),

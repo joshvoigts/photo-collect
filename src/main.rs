@@ -15,6 +15,7 @@ mod walk;
 
 use decide::{Answers, Decision};
 use manifest::{DecisionFilter, Manifest, Record};
+use occasion::Sweep;
 use pipeline::Captions;
 
 #[derive(Parser)]
@@ -121,6 +122,22 @@ enum Cmd {
     /// Maximum number of sessions (default 30, newest first)
     #[arg(long)]
     limit: Option<usize>,
+    /// Restrict the listing to one session by id. Also what a write applies to:
+    /// a label is only ever written to the session you are looking at. The id's
+    /// punctuation is flexible — `2024-06-15 18:00` is `20240615-180000`.
+    #[arg(long)]
+    session: Option<String>,
+    /// Name the session you are listing. The one thing in the library only a
+    /// human writes; a label nobody confirmed stays in `suggested` and is
+    /// displayed as a guess.
+    #[arg(long)]
+    name: Option<String>,
+    /// Ask the description model (`[describe].url`) for a label for every session
+    /// on the page that has neither a name nor a suggestion — one request each,
+    /// from the categories and captions already in the database. Nothing is named
+    /// by this: it fills `suggested`, and `--name` is what accepts it.
+    #[arg(long)]
+    suggest: bool,
   },
   /// Find photos by the words in their captions — a keyword match over the alt
   /// text and the landmark, not a search over meaning
@@ -313,6 +330,17 @@ fn main() -> Result<()> {
           captions.described, captions.keepers, captions.landmarks
         );
       }
+      // Same rule as the line above: a library nobody has named yet is not a
+      // broken one, so nothing is printed until someone has. The two numbers
+      // stay apart because they mean different things — one is a label somebody
+      // agreed to, the other is a guess nobody has read yet.
+      let named = m.name_counts()?;
+      if named.named + named.suggested > 0 {
+        println!(
+          "names: {} occasions named, {} suggested and unconfirmed",
+          named.named, named.suggested
+        );
+      }
     }
     Cmd::Review {
       review,
@@ -399,10 +427,46 @@ fn main() -> Result<()> {
       refresh,
       since,
       limit,
+      session,
+      name,
+      suggest,
     } => {
       let cfg =
         config::load(&config::config_path(cli.config.as_deref())?)?;
       let m = Manifest::open(&config::state_path()?)?;
+      // Every flag that can be refused is refused before anything writes. The
+      // order matters more than it looks: `--refresh` rewrites the whole
+      // grouping, so a command that is about to reject itself should reject
+      // itself rather than print a successful refresh on the way out.
+      //
+      // One flag writes a human's answer and the other asks a model for a
+      // guess, and the point of keeping them in two columns is that you read
+      // the guess before you accept it. Doing both in one command would let the
+      // model name the afternoon and the human approve it sight unseen.
+      if name.is_some() && suggest {
+        bail!(
+          "--name is a human's label and --suggest is a model's guess: run \
+           them separately, so you can read the suggestion before deciding"
+        );
+      }
+      // A suggestion costs a generation per session, so it is checked the way
+      // `--describe` is — once, here, naming the key — rather than once per
+      // session with a URL that goes nowhere.
+      if suggest {
+        cfg.validate()?;
+        if cfg.describe.url.is_none() {
+          bail!(
+            "--suggest needs a vision-language model: set \
+             [describe].url (it is the model that can write, not the \
+             [model].url that only decides)"
+          );
+        }
+      }
+      if let Some(label) = name.as_deref().map(str::trim) {
+        if label.is_empty() {
+          bail!("--name wants a label: `--name \"Sample wedding\"`");
+        }
+      }
       if refresh {
         // A refresh writes, so it checks the two numbers it is about to group
         // by first: a gap of zero would make every photo its own session and
@@ -425,9 +489,55 @@ fn main() -> Result<()> {
         .map(|raw| occasion::since_filter(raw).map(|f| (raw, f)))
         .transpose()?;
       let limit = limit.unwrap_or(30);
-      let since_arg = since.as_ref().map(|(_, f)| f.as_str());
-      let list =
-        m.sessions(since_arg, limit, cfg.model.category_min)?;
+      let listing = manifest::Listing {
+        since: since.as_ref().map(|(_, f)| f.clone()),
+        session: session.as_deref().map(occasion::session_filter),
+        limit,
+      };
+      let mut list = m.sessions(&listing, cfg.model.category_min)?;
+      // An id nothing has is a typo, and saying so beats printing "no sessions"
+      // at someone who asked about one specific afternoon.
+      if list.sessions.is_empty() {
+        if let Some(id) = &listing.session {
+          bail!(
+            "no session {id}: ids come from `photo-collect occasions`, and \
+             a --refresh can move one when a session gains an earlier photo"
+          );
+        }
+      }
+
+      // Writes happen before the listing is printed, so what you read is the
+      // state the command left behind rather than the state it started from.
+      let mut wrote = false;
+      if suggest {
+        let pass = occasion::suggest(
+          &m,
+          &cfg.describe,
+          &list.sessions,
+          if listing.session.is_some() {
+            // One session asked about by id: re-asking is the point.
+            Sweep::Selected
+          } else {
+            Sweep::Untitled
+          },
+        )?;
+        // Nothing asked, nothing said. An empty page still prints a footer, and
+        // a `names: 0 suggested` line above it reads like a pass that ran and
+        // found nothing rather than one that had nothing to do.
+        if pass.written + pass.failed + pass.blind > 0 {
+          println!("{}", pass.line());
+        }
+        wrote = pass.written > 0;
+      }
+      if let Some(label) = name.as_deref().map(str::trim) {
+        let id = target(&list.sessions)?;
+        m.set_name(&id, label)?;
+        println!("{id} named: {label}");
+        wrote = true;
+      }
+      if wrote {
+        list = m.sessions(&listing, cfg.model.category_min)?;
+      }
       if list.sessions.is_empty() {
         println!(
           "no sessions{}: a session is {} placed photos with no gap over {}",
@@ -452,29 +562,46 @@ fn main() -> Result<()> {
         }
         return Ok(());
       }
-      // Padded to the widest category string on the page rather than to a fixed
-      // column: four of them plus a ` +2` runs past any fixed width, and the
-      // filenames are the part worth keeping lined up.
+      // Padded to the widest string on the page rather than to a fixed column:
+      // four categories plus a ` +2` runs past any fixed width, a label is as
+      // long as whoever typed it, and the filenames are the part worth keeping
+      // lined up.
       let categories: Vec<String> = list
         .sessions
         .iter()
         .map(|s| dominant(&s.categories, 4))
         .collect();
+      let labels: Vec<String> =
+        list.sessions.iter().map(label).collect();
       let cat_width = categories
         .iter()
         .map(|c| c.chars().count())
         .max()
         .unwrap_or(0)
         .max(12);
-      for (s, categories) in list.sessions.iter().zip(&categories) {
-        println!("{}", session_line(s, categories, cat_width));
+      let label_width =
+        labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+      for (i, s) in list.sessions.iter().enumerate() {
+        println!(
+          "{}",
+          session_line(
+            s,
+            &labels[i],
+            label_width,
+            &categories[i],
+            cat_width
+          )
+        );
       }
       // `grouped` of `placed` is the number to watch: photos that join no
       // session are the ones whose timestamps disagree about the timezone, or
       // that really were taken on a quiet Tuesday. The session count is the
-      // whole library's, so a page of 30 says what it is a page of.
+      // whole library's, so a page of 30 says what it is a page of. The last
+      // clause keeps the two kinds of label apart, because a library with 40
+      // suggestions and no names has been guessed at, not organised.
+      let named = m.name_counts()?;
       println!(
-        "\n{} sessions · {} of {} placed photos grouped · gap {} · min {} photos{}",
+        "\n{} sessions · {} of {} placed photos grouped · gap {} · min {} photos{}{}",
         list.sessions_total,
         list.grouped,
         list.placed,
@@ -484,6 +611,14 @@ fn main() -> Result<()> {
           format!(" · newest {limit}, --limit for more")
         } else {
           String::new()
+        },
+        if named.named + named.suggested == 0 {
+          String::new()
+        } else {
+          format!(
+            " · {} named, {} suggested and unconfirmed",
+            named.named, named.suggested
+          )
         }
       );
     }
@@ -568,8 +703,8 @@ fn main() -> Result<()> {
   Ok(())
 }
 
-/// One session as a line: id, how many, when it ran, what the photos in it are
-/// of, and the filenames inside the folder.
+/// One session as a line: id, how many, when it ran, what anyone has called it,
+/// what the photos in it are of, and the filenames inside the folder.
 ///
 /// The span starts at the id because the id *is* the start — the session's first
 /// photo, spelled as its file was named. `MIN(taken_at)` would be the other
@@ -577,6 +712,8 @@ fn main() -> Result<()> {
 /// time on the wrong clock, sometimes before the session began.
 fn session_line(
   s: &manifest::Session,
+  label: &str,
+  label_width: usize,
   categories: &str,
   cat_width: usize,
 ) -> String {
@@ -588,10 +725,11 @@ fn session_line(
   };
   let id = s.id.as_str();
   format!(
-    "{:<16} {:>5} photos  {:<14}  {:<cat_width$}  {}",
+    "{:<16} {:>5} photos  {:<14}  {:<label_width$}  {:<cat_width$}  {}",
     s.id,
     s.photos,
     format!("{}→{}", when(id, Some(id)), when(id, s.last.as_deref())),
+    label,
     categories,
     if files.is_empty() {
       "-".to_string()
@@ -599,6 +737,40 @@ fn session_line(
       files
     },
   )
+}
+
+/// The session a write applies to.
+///
+/// It is the listing, and only when the listing is one session. That is the whole
+/// safety rule for the one field in this tool that no pass can recompute: an id is
+/// written when the grouper produced it and the operator is looking at it, so a
+/// typo cannot put `Sample wedding` on somebody else's afternoon — the id either
+/// appears on your screen or the command refuses and says what would narrow it.
+fn target(sessions: &[manifest::Session]) -> Result<String> {
+  match sessions {
+    [only] => Ok(only.id.clone()),
+    [] => bail!("nothing to name: the listing is empty"),
+    many => bail!(
+      "{} sessions listed: name one of them with --session <ID>, or a \
+       --since that leaves a single session",
+      many.len()
+    ),
+  }
+}
+
+/// A session's label as the listing prints it: a human's name plain, and a
+/// model's suggestion with a `?` on the front.
+///
+/// The marker is not decoration. The difference between the two is that somebody
+/// agreed to one and nobody agreed to the other, and a listing that printed them
+/// identically would have the tool present its own guess as the library's history —
+/// which is exactly what a screen reader, or a screenshot, cannot tell apart.
+fn label(s: &manifest::Session) -> String {
+  match (&s.name, &s.suggested) {
+    (Some(name), _) => name.clone(),
+    (None, Some(guess)) => format!("? {guess}"),
+    (None, None) => String::new(),
+  }
 }
 
 /// `14:30` for a photo on the day its session id names, `06-16 02:10` for one
@@ -673,7 +845,7 @@ mod tests {
   }
 
   /// The span starts at the id, and the filenames start in the same column
-  /// whatever a session's categories happen to be called.
+  /// whatever a session's categories or label happen to be.
   #[test]
   fn a_line_starts_at_its_id_and_lines_up_with_the_next() {
     let session = |categories: &[&str]| manifest::Session {
@@ -691,6 +863,8 @@ mod tests {
         "20240615-183000.jpg".into(),
         "20240615-184000.jpg".into(),
       ],
+      name: None,
+      suggested: None,
     };
     let short = session(&["portrait"]);
     let long = session(&[
@@ -705,8 +879,8 @@ mod tests {
       dominant(&long.categories, 4),
     );
     let width = a.chars().count().max(b.chars().count());
-    let line_a = session_line(&short, &a, width);
-    let line_b = session_line(&long, &b, width);
+    let line_a = session_line(&short, "", 0, &a, width);
+    let line_b = session_line(&long, "", 0, &b, width);
     // 18:00, the id's own clock — not 13:45, which is where the scanned print in
     // the same session sits and which would read as a session starting before it
     // began.
@@ -720,6 +894,75 @@ mod tests {
       line_b.contains(" +1"),
       "the fifth category is counted, not dropped: {line_b}"
     );
+  }
+
+  /// A confirmed name and a model's guess have to be told apart by the line
+  /// itself: a listing that printed both plain would present the tool's own guess
+  /// as the library's history, and nobody reading a pasted line could tell which
+  /// one they were looking at.
+  #[test]
+  fn a_suggestion_is_marked_and_a_name_is_not() {
+    let named = manifest::Session {
+      id: "20240615-180000".into(),
+      photos: 312,
+      last: Some("20240615-211000".into()),
+      categories: vec![("occasion".into(), 288)],
+      names: vec!["20240615-180000_a1b2c3d4.jpg".into()],
+      name: Some("Sample wedding".into()),
+      // A session can hold both: the guess is what the model said, the name is
+      // what the human chose, and the name is the one that prints.
+      suggested: Some("party, backyard".into()),
+    };
+    assert_eq!(label(&named), "Sample wedding");
+    let guessed = manifest::Session {
+      name: None,
+      ..named.clone()
+    };
+    assert_eq!(label(&guessed), "? party, backyard");
+    let untitled = manifest::Session {
+      name: None,
+      suggested: None,
+      ..named.clone()
+    };
+    assert_eq!(label(&untitled), "");
+
+    // The label column is padded to the widest on the page, so a named session
+    // and its unnamed neighbour still print their filenames in one column.
+    let wide = "Sample wedding, 2024";
+    let named_line = session_line(&named, wide, 22, "occasion", 12);
+    let plain_line = session_line(&untitled, "", 22, "occasion", 12);
+    assert_eq!(
+      named_line.find("20240615-180000_a1b2c3d4"),
+      plain_line.find("20240615-180000_a1b2c3d4"),
+      "{named_line}\n{plain_line}"
+    );
+    assert!(named_line.contains("Sample wedding"), "{named_line}");
+  }
+
+  /// A label can only be written to the session you are looking at, which is
+  /// what makes a typo incapable of filing one afternoon under another
+  /// afternoon's name.
+  #[test]
+  fn a_write_needs_the_listing_to_be_one_session() {
+    let at = |id: &str| manifest::Session {
+      id: id.into(),
+      photos: 5,
+      last: None,
+      categories: vec![],
+      names: vec![],
+      name: None,
+      suggested: None,
+    };
+    assert_eq!(
+      target(&[at("20240615-180000")]).unwrap(),
+      "20240615-180000"
+    );
+    let none: Vec<manifest::Session> = Vec::new();
+    assert!(target(&none).unwrap_err().to_string().contains("empty"));
+    let many = vec![at("20240615-180000"), at("20240609-120233")];
+    let err = target(&many).unwrap_err().to_string();
+    assert!(err.contains("2 sessions listed"), "{err}");
+    assert!(err.contains("--session"), "{err}");
   }
 
   #[test]

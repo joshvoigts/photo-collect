@@ -57,6 +57,7 @@ photo-collect stats               # manifest counts, including categories
 photo-collect check               # audit the manifest against the files on disk
 photo-collect review              # what is in the review folder, with the questions behind each
 photo-collect occasions           # the days the capture times already spell
+photo-collect occasions --suggest # a proposed label for each, from its categories and captions
 photo-collect grep sandcastle     # find keepers by the words in their captions
 ```
 
@@ -114,14 +115,15 @@ It lands in one column, `photos.occasion_id`. Not a category (it never appears i
 photo-collect occasions                              # the newest 30 sessions
 photo-collect occasions --since 2024-06-15 --limit 200
 photo-collect occasions --refresh                    # recompute, then list
+photo-collect occasions --session 20240615-180000    # one afternoon, in full
 ```
 
 ```
-20240615-180000    312 photos  18:00→21:10        portrait,occasion,food  20240615-180000_a1b2c3d4.jpg .. 20240615-211012_9f8e7d6c.jpg
-20240609-120233     18 photos  12:02→13:05        nature,pet              20240609-120233_5c3d2e1f.jpg .. 20240609-130510_77aa00bb.jpg
-20240518-090012      6 photos  09:00→09:31        architecture,urban      20240518-090012_11ef22ab.jpg, 20240518-090741_33cd44ef.jpg, …
+20240615-180000    312 photos  18:00→21:10        Sample wedding          portrait,occasion,food  20240615-180000_a1b2c3d4.jpg .. 20240615-211012_9f8e7d6c.jpg
+20240609-120233     18 photos  12:02→13:05        ? picnic, dog, park     nature,pet              20240609-120233_5c3d2e1f.jpg .. 20240609-130510_77aa00bb.jpg
+20240518-090012      6 photos  09:00→09:31                                architecture,urban      20240518-090012_11ef22ab.jpg, 20240518-090741_33cd44ef.jpg, …
 
-412 sessions · 30112 of 33480 placed photos grouped · gap 4h · min 5 photos
+412 sessions · 30112 of 33480 placed photos grouped · gap 4h · min 5 photos · 3 named, 12 suggested and unconfirmed
 ```
 
 The categories on a line are the same tally `stats` reads out of the stored answers, over that session's rows — so a session whose photos have not been asked yet shows no categories rather than invented ones. `--since` takes a prefix (`2024`, `202406`, `2024-06-15`) and matches on the date the session *started*: a session is a day-scale thing, so a time of day is dropped rather than turned into a filter that quietly matches nothing. The footer's two counts are the number to watch: photos that join no session are the ones whose timestamps disagree with each other, or that really were a quiet week.
@@ -134,7 +136,40 @@ The grouping is recomputed from `taken_at` at the end of every `ingest`, and on 
 
 Two honest edges. A photo with **no** EXIF is positioned by its mtime and nothing else, so if a copy or a restore rewrote that mtime it lands on the day it was copied and drops out as the singleton it now looks like — the honest answer to a photo that no longer knows when it was taken. A photo *with* EXIF is unaffected: its own stamp places it, and one rewritten mtime is one lost vote rather than a moved library. Second, a library photographed in two zones gets the majority's offset, so the minority's photos shift as a block: each stretch stays internally consistent and it is the boundaries that move, which is the failure a human notices and fixes by moving a file. Daylight savings is the same arithmetic an hour wide, and unlike two zones it reaches almost every library: half a year's EXIF stamps sit an hour from the offset the rest of the library voted for. It costs little because a whole season moves together, so sessions stay whole — the hour only shows where a photo with no EXIF happens to sit within an hour of a gap limit, and it takes that to split an evening or merge two.
 
-Naming a session is the last step, and it waits on the description pass too (see `PLAN.md`): a label cannot live on the row, because it would repeat once per photo and drift the moment one was re-labelled.
+### Naming an occasion
+
+A session's label is the one thing here a model cannot be trusted with and a database cannot derive, so it is one row of a second table — `occasion_names(occasion_id, name, suggested, confirmed_at)` — rather than a column on `photos`. On the row it would repeat four hundred times and disagree with itself the first time one of them was edited.
+
+```sh
+photo-collect occasions --suggest                              # a guess for every session on the page with neither
+photo-collect occasions --session 20240615-180000 --suggest    # one session again, because the last guess was bad
+photo-collect occasions --session 20240615-180000 --name "Sample wedding"
+```
+
+`--suggest` asks the description model (`[describe].url` — the model that can write, not the one that decides) once per session, and it asks about the **library**, not the photographs: the session's dominant categories with their counts, an even sweep of a dozen of its captions, and whatever landmarks those captions claimed. That is what makes the step cheap enough to run over a whole library and good enough to accept — one request's worth of text per session, no images. The write lands in `suggested`, and the listing that follows is what you read it in:
+
+```
+names: 20 sessions queued · one request each
+[10/20] suggested=9 failed=1
+names: 19 suggested · 2 guessed from categories alone (no alt text) · 1 failed, asked again next run
+
+20240615-180000    312 photos  18:00→21:10        ? birthday party, backyard, ~20 people  portrait,occasion,food  …
+20240609-120233     18 photos  12:02→13:05        ? picnic, dog, park                     nature,pet                …
+
+412 sessions · 30112 of 33480 placed photos grouped · gap 4h · min 5 photos · 3 named, 12 suggested and unconfirmed
+```
+
+**A `?` means nobody agreed to it.** That is the whole difference between the two columns and it has to survive being pasted into a screenshot, so a suggestion prints with a `?` on the front and a confirmed name prints plain. Nothing groups, filters, or decides on either one: a label is metadata on a session that is already placed, same as the session itself.
+
+**Nothing writes `name` but you.** `set_suggestion` leaves the column out of its `UPDATE` rather than remembering to, so a pass cannot overwrite a human's answer even on a re-run; `--suggest` skips a session that has a name, and skips one that already has a guess — `suggested` is the resume marker, the same shape `alt` is, so you can interrupt a 400-session sweep and finish it later. `--name` together with `--suggest` is refused: doing both in one command would have the model name the afternoon and you approve it sight unseen, which is the one thing the two columns exist to prevent.
+
+**A guess is only saved when it is a guess.** Because `suggested` is the resume marker, storing the wrong thing retires a session from every later sweep, so three replies are refused rather than written: a model that wrote `NAME:` and then nothing (`Sure!` is not an afternoon's name), a model that declined (`none`, `N/A`, `none visible.` — the same list `photos.landmark` uses for the same reason), and a reply with no label in it at all. Each is counted as a failure and asked again next run. The known cost of sharing that decline rule: a label that *begins* with the word — `no party, just dinner` — reads as a decline, so it is counted rather than stored, and `--name` writes it directly.
+
+**A name can only go on the session you are looking at.** `--name` writes to the listing, and only when the listing is one session — so the id has to be one the grouper produced *and* one on your screen. A typo is not a mislabelled afternoon, it is an error that tells you to pass `--session <ID>` or narrow with `--since`. An id typed from memory is forgiven its punctuation, since an exact match cannot sort wrong: `--session 2024-06-15 18:00` finds `20240615-180000`.
+
+Two honest edges. A session with no captions still gets a guess, from its categories alone, and the pass counts how many it made that way (`2 guessed from categories alone`) because those are the labels to distrust. And a session that later gains an earlier photo gets a new id, which leaves its name attached to the old one: the row is kept rather than pruned — an id that comes back brings its label with it — but it is on no listing, and not counted, until then.
+
+`photo-collect stats` grows a `names: 3 occasions named, 12 suggested and unconfirmed` line once either exists, and stays quiet until then.
 
 ## Descriptions: alt text for the keepers
 
@@ -234,7 +269,16 @@ Two server-side details are worth confirming with one `curl` before a long run, 
 - Categories are descriptive only. Nothing routes a photo on the strength of being `food` or `urban`, so a wrong category costs you a bad query and never a photo — but it also means `stats` is only as good as the labels, and the labels are a small model's first guess at your life.
 - Captions are the same problem in prose, and `photos.landmark` is the sharpest form of it: a place name in the `grep` output is a claim off a small model, not something the library knows. Nothing routes on either, so a wrong one costs you a bad line in a listing — but alt text is read aloud by a screen reader, which makes an invented detail worse here than anywhere else in the manifest. Read a dozen of your own before trusting the pass, and note that `grep` inherits the captioner's vocabulary: it cannot find a sandcastle that was captioned "a child digging in the sand".
 - `grep` is a keyword scan. It is not called `search` because it does not match meaning, and every term has to appear, so one unlucky word in your query returns nothing rather than almost the right photos. Embeddings over `alt` are the fix and the open question (see `PLAN.md`).
+- A session's name outlives the id it was written against if a later refresh regroups that afternoon under a new one. Nothing prunes those rows — deleting the only value in the database that no pass can recompute is the worse error, and an id that comes back brings its label with it — but until then the name is on no listing and counted nowhere. That query is the way to see them, and `occasions --session <NEW ID> --name "..."` is the way to move one:
+
+  ```sh
+  sqlite3 $XDG_STATE_HOME/photo-collect/db.sqlite3 \
+    'SELECT occasion_id, name, datetime(confirmed_at, "localtime") FROM occasion_names'
+  ```
+
+  `confirmed_at` is when a human last wrote that name. Nothing in the tool reads it — no listing prints it, no filter uses it — and this is currently its only reader. It is recorded because it costs nothing at the moment of the write and cannot be recovered afterwards: "was this agreed to last week or in 2024?" is otherwise unanswerable about a label.
+- `--suggest` covers the page you were shown, which means the default is 30 sessions and `--limit` is what widens it. That is deliberate for a pass that costs a generation each, but it does mean a whole-library sweep is `--limit 10000` rather than a bare `--suggest`.
 
 ## Where the plans live
 
-`PLAN.md` is the current plan. Occasions and descriptions are shipped (steps 2 and 3: `photos.occasion_id`, `photos.alt`, `photos.landmark`, `photo-collect occasions`, `photo-collect grep`); what is left is naming occasions, which needs both of those — plus faces, which nothing else waits for and which can go first, last, or not at all. `docs/plan-v1.md` is the retired record of the first phase — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. When they disagree, the code is right and the document needs fixing.
+`PLAN.md` is the current plan. Occasions, descriptions and naming are shipped (steps 2, 3 and 4: `photos.occasion_id`, `occasion_names`, `photos.alt`, `photos.landmark`, `photo-collect occasions --suggest --name`, `photo-collect grep`); what is left is faces, which nothing else waits for and which can go first, last, or not at all. `docs/plan-v1.md` is the retired record of the first phase — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. When they disagree, the code is right and the document needs fixing.

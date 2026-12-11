@@ -150,7 +150,7 @@ fn request(model: &str, jpeg: &[u8]) -> Value {
 /// The reply's text. Usually a string; some OpenAI-compatible servers hand back
 /// the content parts array instead, and joining them is three lines rather than a
 /// photo that looks like it cannot be captioned.
-fn content(resp: &Value) -> Option<String> {
+pub(crate) fn content(resp: &Value) -> Option<String> {
   let content = &resp["choices"][0]["message"]["content"];
   match content {
     Value::String(s) => Some(s.clone()),
@@ -165,7 +165,7 @@ fn content(resp: &Value) -> Option<String> {
 
 /// A reply quoted into an error message shortened rather than in full, so one
 /// bad photo does not write a paragraph to stderr.
-fn brief_text(text: &str) -> String {
+pub(crate) fn brief_text(text: &str) -> String {
   let mut shown: String = text.chars().take(200).collect();
   if shown.chars().count() < text.chars().count() {
     shown.push('…');
@@ -292,8 +292,9 @@ impl Caption {
 }
 
 /// Collapse the whitespace and take off the wrapping a chat model adds: `**`
-/// bold, surrounding quotes, a code fence's backticks.
-fn clean(text: &str) -> Option<String> {
+/// bold, surrounding quotes, a code fence's backticks. Shared with the naming
+/// pass, which reads the same kind of reply off the same kind of model.
+pub(crate) fn clean(text: &str) -> Option<String> {
   let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
   // Bold markers go from *inside* the sentence as well as around it, because alt
   // text is read aloud: a screen reader says "asterisk asterisk", and a model that
@@ -330,7 +331,12 @@ fn clean(text: &str) -> Option<String> {
 ///
 /// The first word decides, and that is deliberately narrow: `Notre Dame` begins
 /// with the letters of a decline and is exactly the answer worth keeping.
-fn no_claim(text: &str) -> bool {
+///
+/// Shared with the naming pass, which needs the same judgement for the same
+/// reason — and pays more for getting it wrong, because a session's `suggested`
+/// column is its resume marker, so a stored decline quietly retires the session
+/// from every future sweep.
+pub(crate) fn no_claim(text: &str) -> bool {
   let lower = text.to_ascii_lowercase();
   let bare = lower
     .trim_matches(|c: char| {
@@ -416,8 +422,13 @@ impl Pass {
 const ABORT_AFTER: usize = 8;
 
 /// Whether the pass has proved the endpoint useless rather than merely unlucky.
-fn give_up(described: usize, failed: usize) -> bool {
-  described == 0 && failed >= ABORT_AFTER
+///
+/// Shared by both passes that speak to the writing model — captions over keepers
+/// and labels over sessions — because they are guarding the same failure: a server
+/// that cannot answer, discovered one request at a time, with nothing written in
+/// between.
+pub(crate) fn give_up(succeeded: usize, failed: usize) -> bool {
+  succeeded == 0 && failed >= ABORT_AFTER
 }
 
 /// How one keeper turned out, as far as the queue is concerned.
@@ -540,6 +551,27 @@ where
   })
 }
 
+/// The writing model's transport, shared by both passes that use it — captions
+/// over the keepers and labels over the sessions.
+///
+/// Patient because everything this agent talks to generates: a caption is tens of
+/// tokens, and with `[describe].workers` requests sharing one inference slot a
+/// request waits behind its neighbours before it starts. A zero-token decision read
+/// needs none of this; a queue of generations needs all of it. A session label is a
+/// short generation, and short requests still queue behind long ones on the same
+/// server, so it inherits the same patience rather than carrying its own.
+pub(crate) fn agent() -> Agent {
+  Agent::new_with_config(
+    Agent::config_builder()
+      .http_status_as_error(false)
+      .timeout_connect(Some(Duration::from_secs(15)))
+      .timeout_send_body(Some(Duration::from_secs(120)))
+      .timeout_recv_response(Some(Duration::from_secs(900)))
+      .timeout_recv_body(Some(Duration::from_secs(900)))
+      .build(),
+  )
+}
+
 /// Describe every keeper that has never been described — or, with `all`, every
 /// keeper at all, which is `--re-describe` and the way a changed prompt reaches a
 /// library captioned under the old one.
@@ -568,19 +600,7 @@ pub fn run(
     });
   }
 
-  let agent = Agent::new_with_config(
-    Agent::config_builder()
-      .http_status_as_error(false)
-      .timeout_connect(Some(Duration::from_secs(15)))
-      .timeout_send_body(Some(Duration::from_secs(120)))
-      // Longer than the decision pass's: a caption is a generation, and with
-      // `[describe].workers` requests sharing one inference slot a request can
-      // wait behind its neighbours before it starts. A zero-token read does not
-      // need this much patience; a queue of them does.
-      .timeout_recv_response(Some(Duration::from_secs(900)))
-      .timeout_recv_body(Some(Duration::from_secs(900)))
-      .build(),
-  );
+  let agent = agent();
 
   // The pool's whole job, one keeper at a time: read the JPEG we wrote, ask for
   // a caption, put it on the row. Failures are reported here rather than

@@ -61,6 +61,10 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 # min_photos = 5                         # a shorter run gets no session at all: four shots before
 #                                         # dinner is not an occasion, and a listing of one-photo
 #                                         # sessions is noise.
+                                         # A session's label is not config and not a column on the
+                                         # photo: it is one row of `occasion_names`, written by
+                                         # `occasions --name` (only ever by you) and guessed at by
+                                         # `occasions --suggest`, which uses [describe] below.
 
 # [describe]
 # url = "http://192.0.2.50:8080"       # a SECOND model: a vision-language model that can write,
@@ -68,7 +72,8 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 #                                         # defaulted to [model].url — d1-2B reads probabilities and
 #                                         # has no generative head to answer with, so pointing this
 #                                         # at it produces nothing useful. Required to run ingest
-#                                         # --describe.
+#                                         # --describe or occasions --suggest: the two passes that
+#                                         # need sentences written.
 # name = "lfm-vl"                        # sent as the request's "model", which a request without
 #                                         # one is rejected for. A server that loaded one model
 #                                         # ignores the value; one that routes on it 404s a name it

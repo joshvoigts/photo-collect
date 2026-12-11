@@ -15,13 +15,24 @@
 //! precisely because a wrong answer is a config edit away rather than a
 //! migration: running it twice writes the same ids, and a library that changes
 //! shape is corrected by the next pass.
+//!
+//! Naming a session is the other half of this file, and it is the one thing here
+//! that cannot be derived. A label is worth having because `Sample wedding` beats a
+//! timestamp, and it is worth *deriving a guess of* because the categories and the
+//! captions are already in the database — but a guess is all it ever is until a
+//! human says otherwise, which is why `suggested` and `name` are two columns rather
+//! than one, and why nothing but `occasions --name` writes the second.
 
-use crate::config::Occasions;
-use crate::manifest::Manifest;
+use crate::config::{Describe, Occasions};
+use crate::decide;
+use crate::describe;
+use crate::manifest::{Manifest, Session, SessionText};
 use crate::naming;
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use ureq::Agent;
 
 /// Offsets from UTC are whole hours or fractions of a quarter-hour (India is
 /// +5:30, Nepal +5:45), so the difference between an EXIF stamp and the same
@@ -310,12 +321,554 @@ pub fn since_filter(raw: &str) -> Result<String> {
   Ok(stripped[..stripped.len().min(8)].to_string())
 }
 
+/// Turn a `--session` value into a session id.
+///
+/// Tolerant of the punctuation a human types from memory in the one case where
+/// it cannot be wrong: a session is an exact id, not a range, so `2024-06-15
+/// 18:00`, `20240615_180000` and `20240615-180000` are all safe to spell alike.
+/// `--since` has to *cut* its punctuation because a longer prefix sorts wrong;
+/// nothing here can sort wrong, so nothing here discards a minute.
+///
+/// Anything that is not fourteen digits comes back trimmed and unchanged, so the
+/// "no session" error still quotes what was typed rather than a mangling of it.
+pub fn session_filter(raw: &str) -> String {
+  let stripped: String = raw
+    .chars()
+    .filter(|c| {
+      !matches!(c, '-' | ':' | '_' | ' ' | '.' | '/' | 'T' | 't')
+    })
+    .collect();
+  if stripped.len() == 14
+    && stripped.chars().all(|c| c.is_ascii_digit())
+  {
+    // `YYYYMMDD-HHMMSS`: the only spelling this tool ever writes.
+    return format!("{}-{}", &stripped[..8], &stripped[8..]);
+  }
+  raw.trim().to_string()
+}
+
+/// The prompt that proposes a session's label.
+///
+/// A `const` for the same reason `describe::PROMPT` is one: two runs over the same
+/// library have to say the same thing, and a change of wording belongs in a diff
+/// rather than in somebody's config file.
+///
+/// It asks for a note in a calendar rather than a title, and it refuses proper
+/// nouns on purpose. The model is told what the photos are of and never who was
+/// there — nothing in this tool knows that, by design — and a label that invents a
+/// name is worse than one that says `birthday, backyard`: a human adds "Anna's"
+/// from memory, but not once the field already claims to know.
+pub const NAME_PROMPT: &str = concat!(
+  "These photos were all taken in one stretch of time. Give that stretch one \
+   short label, the way someone would jot it in a calendar.\n",
+  "At most 6 words and no full stop: what was happening, plus whatever narrows \
+   it down - who was there, indoors or outdoors, roughly how many people.\n",
+  "Never invent a person's name, a place, or an event the notes do not show. A \
+   vague label is useful and a wrong specific one is not.\n",
+  "Reply with exactly one line and no other text:\n",
+  "NAME: <the label>",
+);
+
+/// How many of a session's captions go into one prompt.
+///
+/// Twelve is a few hundred words, which is a comfortable share of a small model's
+/// context — and twelve is plenty in the only way that matters: a label needs a
+/// sense of the afternoon, not the four hundredth description of the same cake.
+const CAPTIONS_PER_LABEL: usize = 12;
+
+/// Ceiling on the landmark claims quoted beside them. Lower than the caption count
+/// because those are the least reliable words in the database, and a prompt that
+/// recites four of them has started to read like evidence.
+const LANDMARKS_PER_LABEL: usize = 4;
+
+/// Ceiling on the categories. Sixteen questions is the most a session can have,
+/// all of them at once is a photo of everything and nothing, and the top few by
+/// count is the shape of the afternoon anyway.
+const CATEGORIES_PER_LABEL: usize = 8;
+
+/// A label is a handful of words. What happens to a reply longer than this is in
+/// `parse_label`.
+const MAX_LABEL_CHARS: usize = 60;
+
+/// Which sessions a `--suggest` pass covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sweep {
+  /// Every session on the page with neither a human's name nor an earlier
+  /// suggestion. `suggested` is the resume marker, in the same shape as
+  /// `photos.alt`: kill the run and the next one picks up where it stopped, and a
+  /// session somebody already labelled is never asked about again.
+  Untitled,
+  /// Exactly the sessions handed in — `--session`, where re-asking is the point,
+  /// because a label you did not like is worth replacing rather than keeping.
+  /// Even here a session with a human's name is skipped: that one is answered.
+  Selected,
+}
+
+/// What a `--suggest` pass did.
+#[derive(Debug, Default)]
+pub struct Suggestions {
+  pub written: usize,
+  /// Sessions asked about that produced nothing usable. Their rows are untouched,
+  /// so the next `--suggest` asks again — the same reason a failed caption is a
+  /// retry rather than a dead end.
+  pub failed: usize,
+  /// Suggestions made for a session with no captions at all, so the label is a
+  /// guess off two category names and nothing else. Counted because it predicts
+  /// which labels to distrust.
+  pub blind: usize,
+  /// The pass stopped early because nothing was working (`describe::give_up`).
+  pub stopped: bool,
+}
+
+impl Suggestions {
+  /// The line a suggestion pass prints. `blind` is in it because a vague label is
+  /// not the model's fault on those sessions, and `stopped` because a pass that
+  /// bailed after eight failures wrote one label and did not cover the page.
+  pub fn line(&self) -> String {
+    let mut parts =
+      vec![format!("names: {} suggested", self.written)];
+    if self.blind > 0 {
+      parts.push(format!(
+        "{} guessed from categories alone (no alt text)",
+        self.blind
+      ));
+    }
+    if self.failed > 0 {
+      parts.push(format!(
+        "{} failed, asked again next run",
+        self.failed
+      ));
+    }
+    if self.stopped {
+      parts.push(
+        "stopped: nothing succeeded, check [describe].url".into(),
+      );
+    }
+    parts.join(" · ")
+  }
+}
+
+/// Which of these sessions a suggestion pass should ask about.
+///
+/// Pulled out of `ask_each` because it is a rule, not a loop: a session with a
+/// human's name is answered, and in a sweep so is one with an earlier guess.
+/// Getting it wrong is silent — the pass reports success either way — and the
+/// difference between the two sweeps is one `&&`.
+fn wanted(sessions: &[Session], sweep: Sweep) -> Vec<&Session> {
+  sessions
+    .iter()
+    .filter(|s| match sweep {
+      // Re-asking one session by id means the last guess was not good enough,
+      // so `suggested` is not a reason to skip it. A name still is.
+      Sweep::Selected => s.name.is_none(),
+      // `suggested` is the resume marker: kill the run and the next one picks
+      // up at the session that has neither answer nor guess yet.
+      Sweep::Untitled => s.name.is_none() && s.suggested.is_none(),
+    })
+    .collect()
+}
+
+/// Walk the queue, asking `generate` for each label and storing whatever comes
+/// back.
+///
+/// Split from the transport for the reason `describe::drain` is: the interesting
+/// part here is which rows a success writes, what a failure leaves, and when the
+/// whole thing gives up — and none of that should need a server, a port, or a
+/// sandbox that allows `bind`. `generate` is handed the finished brief, so the
+/// prompt assembly stays on this side of the seam too.
+///
+/// Sequential on purpose. `[describe].workers` exists because a caption backfill
+/// is tens of thousands of requests sharing one inference box; a library's
+/// sessions number in the hundreds, and one by one keeps the requests arriving in
+/// the order the queue is in and makes the giving-up rule a loop counter rather
+/// than two atomics.
+fn ask_each<Generate>(
+  manifest: &Manifest,
+  queue: &[&Session],
+  mut generate: Generate,
+) -> Result<Suggestions>
+where
+  Generate: FnMut(&str) -> Result<String>,
+{
+  let mut out = Suggestions::default();
+  let total = queue.len();
+  for (n, s) in queue.iter().enumerate() {
+    let n = n + 1;
+    let text = manifest.session_text(&s.id)?;
+    // A session with no captions is a label guessed off two category names,
+    // which is the one to distrust — but only once there is a label to distrust,
+    // so this is remembered here and counted where the write happens.
+    let blind = text.captions.is_empty();
+    match generate(&brief(s, &text)) {
+      Ok(label) => {
+        manifest.set_suggestion(&s.id, &label)?;
+        out.written += 1;
+        if blind {
+          out.blind += 1;
+        }
+      }
+      // Nothing is written, so the session still has neither name nor guess and
+      // the next `--suggest` asks it again: a failure is provisional here in the
+      // same way a failed caption is.
+      Err(e) => {
+        eprintln!("could not name {}: {e:#}", s.id);
+        out.failed += 1;
+        if describe::give_up(out.written, out.failed) {
+          out.stopped = true;
+          break;
+        }
+      }
+    }
+    if total > 10 && (n.is_multiple_of(10) || n == total) {
+      println!(
+        "[{n}/{total}] suggested={} failed={}",
+        out.written, out.failed
+      );
+    }
+  }
+  Ok(out)
+}
+
+/// Ask the description model to label these sessions, and store what it says as a
+/// *suggestion* — never as a name.
+///
+/// Nothing here decides anything, and nothing here *names* anything either. The
+/// label lands in `suggested`, where the listing shows it as a guess and where a
+/// human's `--name` outranks it for good.
+pub fn suggest(
+  manifest: &Manifest,
+  cfg: &Describe,
+  sessions: &[Session],
+  sweep: Sweep,
+) -> Result<Suggestions> {
+  let url = cfg.url.as_deref().context(
+    "no description model: set [describe].url, or drop --suggest",
+  )?;
+  let queue = wanted(sessions, sweep);
+  if queue.is_empty() {
+    return Ok(Suggestions::default());
+  }
+  // Said up front because this is the pass that costs a generation each time,
+  // and because `--suggest` covers the page you were just shown: 30 sessions is
+  // the default, `--limit` moves it, and the number here is the number of
+  // requests about to happen.
+  if queue.len() > 1 {
+    println!(
+      "names: {} sessions queued · one request each",
+      queue.len()
+    );
+  }
+  let agent = describe::agent();
+  ask_each(manifest, &queue, |brief| {
+    ask(&agent, url, &cfg.name, brief)
+  })
+}
+
+/// Ceiling on what one label generation may write into the manifest. The reason
+/// is the caption step's: it bounds a runaway reply rather than trusting one.
+const MAX_TOKENS: u32 = 40;
+
+/// The body sent to `/v1/chat/completions` for one session label, built apart from
+/// the request so its shape can be asserted, which is why `describe::request` is
+/// split out too. A missing `model` or a wrong part name is a 400 or 404 on every
+/// session in the sweep, which is exactly the class of mistake that should not
+/// have to be discovered by paying for a run to find it.
+fn label_request(model: &str, brief: &str) -> Value {
+  json!({
+    // Required by llama-server's OpenAI-compatible layer, like the caption
+    // request's: a server that routes on the field 404s a name it is not serving.
+    "model": model,
+    // Greedy, like the caption pass: the same library has to yield the same
+    // labels, so a re-run is a diff and not a fresh roll.
+    "temperature": 0.0,
+    // Six words, with room for a model that dresses them up and a ceiling on
+    // what one runaway generation can write into the manifest.
+    "max_tokens": MAX_TOKENS,
+    "stream": false,
+    // Text and no image, and so a plain string rather than the caption step's
+    // typed content parts: the frames were already looked at, by the pass that
+    // wrote the captions this brief quotes. That is what makes naming cheap
+    // enough to run over a whole library — it is reading the library, not
+    // re-examining 312 photographs.
+    "messages": [{ "role": "user", "content": brief }],
+  })
+}
+
+/// One request: the brief in, a label out.
+///
+/// Text and no image — the frames were already looked at, by the pass that wrote
+/// the captions this brief quotes. That is what makes naming cheap enough to run
+/// over a whole library and good enough to accept: it is reading the library, not
+/// re-examining 312 photographs.
+fn ask(
+  agent: &Agent,
+  url: &str,
+  model: &str,
+  brief: &str,
+) -> Result<String> {
+  let body = label_request(model, brief);
+  let resp = decide::post_json(
+    agent,
+    url,
+    "chat/completions",
+    &body,
+    "label",
+  )?;
+  let reply = describe::content(&resp).ok_or_else(|| {
+    anyhow!(
+      "response has no message content: {}",
+      decide::brief(&resp)
+    )
+  })?;
+  parse_label(&reply).ok_or_else(|| {
+    anyhow!(
+      "the model returned no label: {}",
+      describe::brief_text(&reply)
+    )
+  })
+}
+
+/// The text a suggestion is made of: the prompt, and what the library already
+/// knows about one session.
+///
+/// The order is the order of trustworthiness. Categories first, because they are
+/// always there and they say what kind of afternoon it was. Captions next, because
+/// they are what separates `people, food` from `birthday party, backyard, ~20
+/// people`. Landmarks last and named as guesses, because they are claims off the
+/// same model that wrote the captions and a brief that presents them as facts gets
+/// them back as answers.
+///
+/// A session nobody has described still gets a suggestion — a vague one, counted
+/// in `Suggestions::blind` rather than skipped, because "portrait, child" is still
+/// more than a timestamp and the operator can see why it is thin.
+fn brief(s: &Session, text: &SessionText) -> String {
+  let mut out = String::from(NAME_PROMPT);
+  out.push_str("\n\n");
+  out.push_str(&format!(
+    "When: {}\nPhotos: {}\n",
+    spoken(&s.id, s.last.as_deref()),
+    s.photos
+  ));
+  if s.categories.is_empty() {
+    out.push_str("What the photos were called: nothing yet.\n");
+  } else {
+    let called: Vec<String> = s
+      .categories
+      .iter()
+      .take(CATEGORIES_PER_LABEL)
+      .map(|(id, n)| format!("{id} {n}"))
+      .collect();
+    out.push_str(&format!(
+      "What the photos were called (category and how many photos): {}\n",
+      called.join(", ")
+    ));
+  }
+  let captions = spread(&text.captions, CAPTIONS_PER_LABEL);
+  if captions.is_empty() {
+    out.push_str(
+      "Notes written on the photos: none — nobody has described \
+       these yet.\n",
+    );
+  } else {
+    out.push_str("Notes written on some of the photos:\n");
+    for caption in captions {
+      out.push_str("- ");
+      out.push_str(caption);
+      out.push('\n');
+    }
+  }
+  let landmarks: Vec<&str> = text
+    .landmarks
+    .iter()
+    .take(LANDMARKS_PER_LABEL)
+    .map(String::as_str)
+    .collect();
+  if !landmarks.is_empty() {
+    out.push_str(&format!(
+      "Places a captioner guessed at (a guess, not a fact): {}\n",
+      landmarks.join(", ")
+    ));
+  }
+  out
+}
+
+/// An even spread across a session, capped at `max`, first and last included.
+///
+/// The captions of a wedding, in capture order, are the cake, the cake, and the
+/// cake: "the first twelve" describes the first ten minutes of the day. Taking
+/// every n-th is what says what the whole afternoon looked like.
+///
+/// `i * (n - 1) / (max - 1)` rather than `i * n / max`, and that is not pedantry:
+/// the second one stops at 91 out of 100, so the sample never contains the last
+/// photo — which is exactly the end of the afternoon a span-sensitive label needs.
+/// The first form is strictly increasing whenever `n > max` (the step is larger
+/// than one, so the floors differ), which means exactly `max` items, no
+/// repetitions, and both ends present.
+fn spread(items: &[String], max: usize) -> Vec<&str> {
+  let n = items.len();
+  if max == 0 {
+    return Vec::new();
+  }
+  if n <= max {
+    return items.iter().map(String::as_str).collect();
+  }
+  // One is not a spread, it is a pick: the first photo stands for the session.
+  if max == 1 {
+    return vec![items[0].as_str()];
+  }
+  (0..max)
+    .map(|i| items[i * (n - 1) / (max - 1)].as_str())
+    .collect()
+}
+
+/// Which word a line is labelling, and the text after it.
+///
+/// Tolerant of the markdown a chat model dresses a label in — `**Name:**`, a
+/// leading `- `, a stray backtick — for the same reason `describe::field` is:
+/// losing a good label over formatting is a bad trade. A line that merely contains
+/// a colon is not a label, so the word before it has to be one the prompt asked
+/// for, and short.
+fn name_field(line: &str) -> Option<&str> {
+  let head = line.trim_start_matches([
+    ' ', '\t', '*', '#', '>', '`', '"', '\'', '-', '\u{2022}',
+  ]);
+  let at = head.find(':')?;
+  let word = head[..at].trim().to_ascii_lowercase();
+  // `eq_ignore_ascii_case` rather than a lowercased `match`, so the offset that
+  // follows stays a valid byte index into the original line.
+  if ["name", "label", "suggestion"].iter().any(|w| word == *w) {
+    Some(&head[at + 1..])
+  } else {
+    None
+  }
+}
+
+/// The label out of whatever the model replied.
+///
+/// The `NAME:` line wins, and only because that is what the prompt asked for.
+/// Preferring it over "the first line" is what survives a chatty reply from either
+/// end: a model that prefaces itself puts the label second, one that tacks on an
+/// explanation puts it first, and a preamble is not a label in either case. With
+/// no labelled line anywhere the first non-empty one is taken, so a model that
+/// ignores the format still gets a usable label rather than a failure — same
+/// direction `describe::parse` reads captions in.
+///
+/// **A labelled line is the answer, or there is no answer.** The fallback above is
+/// for a model that ignored the format, and it must not fire for a model that
+/// followed the format and wrote nothing: `Sure!\nNAME:` would otherwise save
+/// `Sure!` as the afternoon's name. That is worse than the failure it avoids,
+/// because `suggested` is the resume marker — a saved `Sure!` retires the session
+/// from every future sweep and prints as a real label. So once a labelled line is
+/// seen, the unlabelled lines stop being candidates.
+///
+/// A decline is not a label either. `describe::no_claim` is the caption step's list
+/// of the ways a small model says no (`none`, `N/A`, `none visible.`) and the naming
+/// model declines in the same ones; storing one would spend the same resume marker
+/// on nothing. Failing instead counts it and asks again next run.
+///
+/// A reply longer than `MAX_LABEL_CHARS` is cut at the last word boundary that
+/// fits rather than kept whole or thrown away: the label is at the front of a
+/// runaway reply, an over-long one is edited by a human either way, and refusing it
+/// would leave the session holding nothing but a failure count.
+fn parse_label(reply: &str) -> Option<String> {
+  let mut labelled = None;
+  let mut first = None;
+  for line in reply.lines() {
+    let line = line.trim();
+    if line.is_empty() {
+      continue;
+    }
+    match name_field(line) {
+      Some(rest) => {
+        labelled = Some(rest);
+        break;
+      }
+      None => {
+        if first.is_none() {
+          first = Some(line);
+        }
+      }
+    }
+  }
+  let bare = match labelled {
+    Some(rest) => describe::clean(rest),
+    None => describe::clean(first?),
+  }?
+  .trim_end_matches(['.', '!', ':', '。'])
+  .trim()
+  .to_string();
+  let mut label = bare;
+  if label.chars().count() > MAX_LABEL_CHARS {
+    let head: String = label.chars().take(MAX_LABEL_CHARS).collect();
+    // A comma is the better cut when there is one — `birthday party, backyard,
+    // twenty` reads as a list rather than as a sentence broken in half — and
+    // `rfind` returns a byte offset, so the slice lands on a boundary.
+    let cut = head
+      .rfind(',')
+      .or_else(|| head.rfind(' '))
+      .unwrap_or(head.len());
+    label = format!(
+      "{}…",
+      head[..cut]
+        .trim_end()
+        .trim_end_matches([',', '.', ':'])
+        .trim_end()
+    );
+  }
+  (!label.is_empty() && !describe::no_claim(&label)).then_some(label)
+}
+
+/// A session's time spelled the way a person reads it: `2024-06-15, 18:00 to
+/// 21:10`.
+///
+/// Not the compact id: the model needs the season as well as the hour, and
+/// `20240615-180000` is a filename to it. A session that ran past midnight prints
+/// its end with that end's own date, because "18:00 to 02:10" reads as three hours
+/// rather than eight.
+fn spoken(id: &str, last: Option<&str>) -> String {
+  let Some((date, start)) = date_and_clock(id) else {
+    // A stamp the grouper produced but this cannot read is still worth quoting
+    // verbatim rather than replacing with a hole.
+    return id.to_string();
+  };
+  let end =
+    last.and_then(date_and_clock).map(|(end_date, end_clock)| {
+      if end_date == date {
+        end_clock
+      } else {
+        format!("{} {}", &end_date[5..], end_clock)
+      }
+    });
+  match end {
+    Some(end) if end != start => {
+      format!("{date}, {start} to {end}")
+    }
+    _ => format!("{date}, {start}"),
+  }
+}
+
+/// `20240615-180000` to `("2024-06-15", "18:00")`. `None` for anything that does
+/// not look like a stamp, which `spoken` handles by saying so verbatim.
+fn date_and_clock(stamp: &str) -> Option<(String, String)> {
+  let (date, time) = stamp.split_once('-')?;
+  Some((
+    format!(
+      "{}-{}-{}",
+      date.get(0..4)?,
+      date.get(4..6)?,
+      date.get(6..8)?
+    ),
+    format!("{}:{}", time.get(0..2)?, time.get(2..4)?),
+  ))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
   use crate::manifest::{
-    Manifest, Record, STATUS_EXCLUDED, STATUS_PLACED,
+    Listing, Manifest, Record, STATUS_EXCLUDED, STATUS_PLACED,
   };
+  use std::cell::Cell;
   use std::path::Path;
 
   const HOUR: i64 = 3600;
@@ -379,6 +932,33 @@ mod tests {
       .into_iter()
       .find(|r| r.src_path == src)
       .and_then(|r| r.occasion_id)
+  }
+
+  /// The newest 30 sessions: what `occasions` prints when nothing narrows it.
+  fn page() -> Listing {
+    Listing {
+      limit: 30,
+      ..Default::default()
+    }
+  }
+
+  /// The same page from one date on, given the cut prefix `since_filter`
+  /// produces rather than the date an operator typed.
+  fn since(prefix: &str) -> Listing {
+    Listing {
+      since: Some(prefix.to_string()),
+      limit: 30,
+      ..Default::default()
+    }
+  }
+
+  /// One session by id, which is also what a write is aimed at.
+  fn one(id: &str) -> Listing {
+    Listing {
+      session: Some(id.to_string()),
+      limit: 30,
+      ..Default::default()
+    }
   }
 
   #[test]
@@ -739,7 +1319,7 @@ mod tests {
     }
     refresh(&m, &cfg).unwrap();
 
-    let list = m.sessions(None, 30, 0.5).unwrap();
+    let list = m.sessions(&page(), 0.5).unwrap();
     assert_eq!(list.sessions.len(), 1);
     let s = &list.sessions[0];
     assert_eq!((s.id.as_str(), s.photos), ("20240615-230000", 5));
@@ -776,17 +1356,14 @@ mod tests {
     // listing: the footer still describes the whole library, so a page that
     // filters everything out does not look like an empty library.
     assert_eq!(
-      m.sessions(Some("2024"), 30, 0.5).unwrap().sessions.len(),
+      m.sessions(&since("2024"), 0.5).unwrap().sessions.len(),
       1
     );
     assert_eq!(
-      m.sessions(Some("20240615"), 30, 0.5)
-        .unwrap()
-        .sessions
-        .len(),
+      m.sessions(&since("20240615"), 0.5).unwrap().sessions.len(),
       1
     );
-    let next_day = m.sessions(Some("20240616"), 30, 0.5).unwrap();
+    let next_day = m.sessions(&since("20240616"), 0.5).unwrap();
     assert!(next_day.sessions.is_empty());
     assert_eq!(
       (next_day.placed, next_day.grouped, next_day.sessions_total),
@@ -816,7 +1393,7 @@ mod tests {
     let refresh = refresh(&m, &Occasions::default()).unwrap();
     assert_eq!(refresh.offset, -5 * HOUR);
 
-    let list = m.sessions(None, 30, 0.5).unwrap();
+    let list = m.sessions(&page(), 0.5).unwrap();
     let s = &list.sessions[0];
     assert_eq!((s.id.as_str(), s.photos), ("20240615-130000", 6));
     assert_eq!(
@@ -856,7 +1433,7 @@ mod tests {
     ] {
       let filter = since_filter(raw).unwrap();
       assert_eq!(
-        m.sessions(Some(&filter), 30, 0.5).unwrap().sessions.len(),
+        m.sessions(&since(&filter), 0.5).unwrap().sessions.len(),
         1,
         "{raw} names the afternoon of the 15th"
       );
@@ -864,7 +1441,7 @@ mod tests {
     // The other side of the same comparison: the next day really is later.
     let filter = since_filter("2024-06-16").unwrap();
     assert!(m
-      .sessions(Some(&filter), 30, 0.5)
+      .sessions(&since(&filter), 0.5)
       .unwrap()
       .sessions
       .is_empty());
@@ -915,5 +1492,649 @@ mod tests {
       offset_note(-(3 * HOUR + 30 * 60), 4),
       " · exif offset -03:30 from 4 photos"
     );
+  }
+
+  // --- naming ----------------------------------------------------------
+
+  /// A session of `photos` placed photos, named by its first, with `described`
+  /// of its captions written. Returns the session id.
+  fn session(
+    m: &Manifest,
+    cfg: &Occasions,
+    start: i64,
+    photos: usize,
+    described: usize,
+  ) -> String {
+    for i in 0..photos {
+      let src = format!("/p/{start}-{i}.jpg");
+      let (s, t, ns) = shot(&src, start + i as i64 * 600);
+      m.upsert(&Record {
+        src_path: s,
+        status: STATUS_PLACED.into(),
+        taken_at: Some(t.clone()),
+        mtime_ns: ns,
+        out_path: Some(format!("/out/final/{t}.jpg")),
+        answers: Some(r#"{"occasion":0.9,"portrait":0.6}"#.into()),
+        ..Default::default()
+      })
+      .unwrap();
+      if i < described {
+        m.set_caption(
+          &src,
+          &format!("Caption number {i} of this session."),
+          (i == 0).then_some("the old lighthouse"),
+        )
+        .unwrap();
+      }
+    }
+    refresh(m, cfg).unwrap();
+    m.occasion_rows()
+      .unwrap()
+      .iter()
+      .find(|r| r.src_path == format!("/p/{start}-0.jpg"))
+      .and_then(|r| r.occasion_id.clone())
+      .expect("the run is long enough to be a session")
+  }
+
+  /// The three columns the pass writes are also the three states a session can
+  /// be in, and the listing is what shows them: a name, a guess, and nothing.
+  #[test]
+  fn the_listing_carries_a_name_a_guess_and_neither() {
+    let m = Manifest::open(Path::new(":memory:")).unwrap();
+    let cfg = Occasions {
+      gap_hours: 4.0,
+      min_photos: 3,
+    };
+    let b = base();
+    let named = session(&m, &cfg, b, 3, 3);
+    let guessed = session(&m, &cfg, b + 10 * HOUR, 3, 3);
+    let bare = session(&m, &cfg, b + 20 * HOUR, 3, 0);
+
+    m.set_name(&named, "Sample wedding").unwrap();
+    m.set_suggestion(&guessed, "party in the yard").unwrap();
+
+    let list = m.sessions(&page(), 0.5).unwrap();
+    assert_eq!(list.sessions.len(), 3);
+    let row = |id: &str| {
+      list
+        .sessions
+        .iter()
+        .find(|s| s.id == id)
+        .expect("on the page")
+    };
+    let named_row = row(&named);
+    assert_eq!(named_row.name.as_deref(), Some("Sample wedding"));
+    assert_eq!(named_row.suggested, None);
+    let guess_row = row(&guessed);
+    assert_eq!(guess_row.name, None);
+    assert_eq!(
+      guess_row.suggested.as_deref(),
+      Some("party in the yard")
+    );
+    let bare_row = row(&bare);
+    assert_eq!(
+      (bare_row.name.as_ref(), bare_row.suggested.as_ref()),
+      (None, None)
+    );
+
+    // `--session` narrows the listing to one id, which is how `--name` knows
+    // which session it is being asked about. An id nothing has is simply no
+    // rows, and the footer still describes the library.
+    let only = m.sessions(&one(&guessed), 0.5).unwrap();
+    assert_eq!(only.sessions.len(), 1);
+    assert_eq!(only.sessions[0].id, guessed);
+    assert_eq!(only.sessions_total, 3);
+    assert!(m
+      .sessions(&one("20010101-000000"), 0.5)
+      .unwrap()
+      .sessions
+      .is_empty());
+  }
+
+  /// The count in the footer has to keep the two apart: 40 guesses and no
+  /// answers is a library that has been guessed at, not one that has been
+  /// organised, and one number covering both would read as finished work.
+  #[test]
+  fn counts_keep_a_guess_apart_from_an_answer() {
+    let m = Manifest::open(Path::new(":memory:")).unwrap();
+    let cfg = Occasions {
+      gap_hours: 4.0,
+      min_photos: 3,
+    };
+    let b = base();
+    let a = session(&m, &cfg, b, 3, 0);
+    let c = session(&m, &cfg, b + 10 * HOUR, 3, 0);
+    let d = session(&m, &cfg, b + 20 * HOUR, 3, 0);
+    assert_eq!(
+      (
+        m.name_counts().unwrap().named,
+        m.name_counts().unwrap().suggested
+      ),
+      (0, 0),
+      "a library nobody has labelled yet"
+    );
+
+    m.set_suggestion(&a, "birthday, indoors").unwrap();
+    m.set_suggestion(&c, "beach day").unwrap();
+    m.set_name(&d, "Sample family!").unwrap();
+    assert_eq!(
+      (
+        m.name_counts().unwrap().named,
+        m.name_counts().unwrap().suggested
+      ),
+      (1, 2)
+    );
+
+    // A label on a session that no longer exists — the photos regrouped under a
+    // new id — is kept but not claimed: it is on no listing either, so counting
+    // it would report work nobody can see.
+    m.set_name("20010101-000000", "a session that is gone")
+      .unwrap();
+    assert_eq!(
+      (
+        m.name_counts().unwrap().named,
+        m.name_counts().unwrap().suggested
+      ),
+      (1, 2),
+      "the orphan row is left alone, and not counted"
+    );
+  }
+
+  /// A suggestion pass is allowed to overwrite a suggestion. It is never allowed
+  /// to overwrite a name, and the SQL says so by leaving the column out rather
+  /// than by remembering to.
+  #[test]
+  fn a_suggestion_never_writes_over_a_name() {
+    let m = Manifest::open(Path::new(":memory:")).unwrap();
+    let cfg = Occasions {
+      gap_hours: 4.0,
+      min_photos: 3,
+    };
+    let id = session(&m, &cfg, base(), 3, 0);
+    let row = || {
+      m.sessions(&one(&id), 0.5)
+        .unwrap()
+        .sessions
+        .first()
+        .expect("the session is listed")
+        .clone()
+    };
+
+    m.set_suggestion(&id, "party, backyard").unwrap();
+    assert_eq!(
+      (row().name, row().suggested),
+      (None, Some("party, backyard".into()))
+    );
+
+    m.set_name(&id, "Sample wedding").unwrap();
+    assert_eq!(
+      (row().name, row().suggested),
+      (
+        Some("Sample wedding".into()),
+        Some("party, backyard".into())
+      ),
+      "the guess is kept beside the answer, and the answer is what prints"
+    );
+
+    // And the pass, run again over a library whose one session is now named,
+    // writes nothing at all.
+    let list = m.sessions(&page(), 0.5).unwrap();
+    let queue = wanted(&list.sessions, Sweep::Untitled);
+    assert!(queue.is_empty());
+    let pass = ask_each(&m, &queue, |_| {
+      unreachable!("an answered session is never asked")
+    })
+    .unwrap();
+    assert_eq!(
+      (pass.written, pass.failed, pass.stopped),
+      (0, 0, false)
+    );
+    assert_eq!(row().name.as_deref(), Some("Sample wedding"));
+
+    // Naming twice is a human editing their own mind.
+    m.set_name(&id, "Sample couple's wedding").unwrap();
+    assert_eq!(
+      row().name.as_deref(),
+      Some("Sample couple's wedding")
+    );
+  }
+
+  /// Which sessions get asked is a rule, and the two sweeps differ by one `&&`.
+  #[test]
+  fn a_sweep_skips_what_is_already_answered() {
+    let at =
+      |id: &str, name: Option<&str>, guessed: Option<&str>| Session {
+        id: id.into(),
+        photos: 5,
+        last: None,
+        categories: vec![],
+        names: vec![],
+        name: name.map(str::to_string),
+        suggested: guessed.map(str::to_string),
+      };
+    let sessions = vec![
+      at("a", None, None),
+      at("b", None, Some("a guess")),
+      at("c", Some("an answer"), None),
+      at("d", Some("an answer"), Some("a guess")),
+    ];
+    let ids = |sweep| {
+      wanted(&sessions, sweep)
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+      ids(Sweep::Untitled),
+      vec!["a"],
+      "a sweep is a resume: an existing guess is an answer nobody has read yet, \
+       not a reason to pay for another one"
+    );
+    assert_eq!(
+      ids(Sweep::Selected),
+      vec!["a", "b"],
+      "re-asking by id means the last guess was not good enough; a name still ends it"
+    );
+  }
+
+  /// The whole pass, driven without a server: what a success writes, what a
+  /// failure leaves, and when the pass decides the endpoint is useless.
+  #[test]
+  fn a_suggestion_pass_writes_guesses_and_leaves_names_alone() {
+    let m = Manifest::open(Path::new(":memory:")).unwrap();
+    let cfg = Occasions {
+      gap_hours: 4.0,
+      min_photos: 3,
+    };
+    let b = base();
+    let a = session(&m, &cfg, b, 3, 3);
+    let c = session(&m, &cfg, b + 10 * HOUR, 3, 0);
+    m.set_name(&c, "Sample family!").unwrap();
+
+    let list = m.sessions(&page(), 0.5).unwrap();
+    let queue = wanted(&list.sessions, Sweep::Untitled);
+    assert_eq!(queue.len(), 1, "only the unnamed, unguessed session");
+    let pass = ask_each(&m, &queue, |brief| {
+      // The brief is the interesting input, so assert on it from in here: the
+      // categories, and the captions the session actually has.
+      assert!(brief.contains("occasion 3"), "{brief}");
+      assert!(brief.contains("Caption number 0"), "{brief}");
+      assert!(brief.contains("the old lighthouse"), "{brief}");
+      Ok("birthday party, backyard".to_string())
+    })
+    .unwrap();
+    assert_eq!(
+      (pass.written, pass.failed, pass.blind, pass.stopped),
+      (1, 0, 0, false)
+    );
+
+    let after = m.sessions(&page(), 0.5).unwrap();
+    let row =
+      |id: &str| after.sessions.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(
+      row(&a).suggested.as_deref(),
+      Some("birthday party, backyard")
+    );
+    assert_eq!(
+      row(&c).name.as_deref(),
+      Some("Sample family!"),
+      "the session the pass skipped is exactly as the human left it"
+    );
+  }
+
+  /// A session nobody has described is still worth a guess, and the pass has to
+  /// say that it made one out of nothing but categories.
+  #[test]
+  fn a_session_with_no_captions_is_counted_as_a_blind_guess() {
+    let m = Manifest::open(Path::new(":memory:")).unwrap();
+    let cfg = Occasions {
+      gap_hours: 4.0,
+      min_photos: 3,
+    };
+    let bare = session(&m, &cfg, base(), 3, 0);
+    let list = m.sessions(&page(), 0.5).unwrap();
+    let queue = wanted(&list.sessions, Sweep::Untitled);
+    assert_eq!(queue[0].id, bare);
+
+    let mut said = None;
+    let pass = ask_each(&m, &queue, |brief| {
+      said = Some(brief.to_string());
+      Ok("family, indoors".to_string())
+    })
+    .unwrap();
+    assert_eq!((pass.written, pass.blind), (1, 1));
+    let brief = said.expect("one brief");
+    assert!(
+      brief.contains("nobody has described"),
+      "the model is told it is working without captions: {brief}"
+    );
+    assert!(
+      !brief.contains("Notes written on some of the photos:\n-"),
+      "no invented quotes: {brief}"
+    );
+    assert!(
+      !brief.contains("Places a captioner guessed"),
+      "no landmarks either: {brief}"
+    );
+  }
+
+  /// Eight failures and no successes is a dead endpoint, not eight bad photos —
+  /// and the naming pass inherits that guard rather than grinding through a
+  /// library's worth of sessions one request at a time.
+  #[test]
+  fn a_suggestion_pass_gives_up_when_nothing_works() {
+    let m = Manifest::open(Path::new(":memory:")).unwrap();
+    let cfg = Occasions {
+      gap_hours: 4.0,
+      min_photos: 3,
+    };
+    for day in 0..20 {
+      session(&m, &cfg, base() + day * 30 * HOUR, 3, 0);
+    }
+    let list = m.sessions(&page(), 0.5).unwrap();
+    let queue = wanted(&list.sessions, Sweep::Untitled);
+    assert_eq!(queue.len(), 20);
+
+    let asked = Cell::new(0usize);
+    let pass = ask_each(&m, &queue, |_| {
+      asked.set(asked.get() + 1);
+      Err(anyhow!("connection refused"))
+    })
+    .unwrap();
+    assert!(
+      pass.stopped,
+      "nothing worked, so the pass said so and quit"
+    );
+    assert_eq!(
+      (pass.written, pass.failed),
+      (0, 8),
+      "eight requests is the bill for discovering the server is not there"
+    );
+    assert_eq!(
+      asked.get(),
+      8,
+      "and it stopped asking rather than trying the other twelve"
+    );
+    assert_eq!(
+      m.name_counts().unwrap().suggested,
+      0,
+      "a failed pass leaves the library exactly as it was"
+    );
+    assert_eq!(
+      pass.blind, 0,
+      "a pass that wrote no labels guessed from categories nothing"
+    );
+
+    // The conjunction is what makes the guard safe: one failure among many
+    // successes is a session the model could not label, and the rest still get
+    // their guesses.
+    let n = Cell::new(0usize);
+    let pass = ask_each(&m, &queue, |_| {
+      let i = n.replace(n.get() + 1);
+      if i == 0 {
+        Err(anyhow!("one unreadable row"))
+      } else {
+        Ok("afternoon, outdoors".to_string())
+      }
+    })
+    .unwrap();
+    assert!(
+      !pass.stopped,
+      "one failure is a library, not a dead endpoint"
+    );
+    assert_eq!((pass.written, pass.failed), (19, 1));
+  }
+
+  /// What the model says is not a label yet: the wrapping comes off, the first
+  /// line wins, and an answer that ran on is cut at a word rather than kept or
+  /// thrown away.
+  #[test]
+  fn a_label_is_one_line_with_the_wrapping_taken_off() {
+    assert_eq!(
+      parse_label("birthday party, backyard").as_deref(),
+      Some("birthday party, backyard")
+    );
+    // The markdown and the label a chat model dresses the answer in.
+    assert_eq!(
+      parse_label("**Name:** Birthday party, backyard.").as_deref(),
+      Some("Birthday party, backyard")
+    );
+    assert_eq!(
+      parse_label("\"a graduation, indoors\"").as_deref(),
+      Some("a graduation, indoors")
+    );
+    // A model that prefaces itself puts the answer second; the first non-empty
+    // line is what both kinds of reply have in common.
+    assert_eq!(
+      parse_label("Sure!\nSuggestion: a beach day, ~10 people")
+        .as_deref(),
+      Some("a beach day, ~10 people")
+    );
+    // Over the ceiling: cut at the last comma that fits, so a list still reads
+    // as a list rather than as a sentence broken in half.
+    let long =
+      "a birthday party in the backyard with about twenty people, \
+                including several children and a dog, at sunset";
+    let cut = parse_label(long).unwrap();
+    assert!(cut.chars().count() <= MAX_LABEL_CHARS + 1, "{cut}");
+    assert_eq!(
+      cut,
+      "a birthday party in the backyard with about twenty people…",
+      "cut at the comma, not mid-word, and marked as cut: {cut}"
+    );
+    // Nothing usable, so the session keeps its NULL and the next run asks again.
+    assert_eq!(parse_label(""), None);
+    assert_eq!(parse_label("   \n\n  "), None);
+  }
+
+  /// A labelled line is the answer, or there is no answer. The fallback to "the
+  /// first line" exists for a model that ignored the format, and letting it also
+  /// fire when the format was followed and answered nothing would save a preamble
+  /// as an afternoon's name — which, because `suggested` is the resume marker,
+  /// would retire the session from every later sweep on top of mislabelling it.
+  #[test]
+  fn an_empty_label_is_a_failure_rather_than_a_preamble() {
+    assert_eq!(parse_label("Sure!\nNAME:"), None);
+    assert_eq!(parse_label("Sure!\nNAME:   \n"), None);
+    assert_eq!(parse_label("**Name:**"), None);
+    // A model that follows up with the label on its own line is not answered by
+    // the preamble rule either: the labelled line came first, so the lines after
+    // it stopped being candidates. Better a counted failure the next run retries
+    // than a bullet saved as a name.
+    assert_eq!(parse_label("NAME:\n- birthday party"), None);
+    // A decline is not a label. The caption step already knows the ways a small
+    // model says no, and the naming model says the same ones.
+    assert_eq!(parse_label("NAME: none"), None);
+    assert_eq!(parse_label("NAME: N/A"), None);
+    assert_eq!(parse_label("none visible."), None);
+    // Narrow on purpose: this begins with the letters of a decline and is the
+    // answer worth keeping.
+    assert_eq!(
+      parse_label("NAME: Notre Dame, outdoors").as_deref(),
+      Some("Notre Dame, outdoors")
+    );
+    // The cost of sharing that rule, stated rather than discovered: a label that
+    // *begins* with the word reads as a decline too. It is counted as a failure,
+    // so nothing wrong is stored and the next run asks again, and `--name` writes
+    // it directly — which is the direction this whole step errs in.
+    assert_eq!(parse_label("NAME: no party, just dinner"), None);
+  }
+
+  /// The one thing about this request that fails the whole sweep rather than one
+  /// session, so it is asserted the way `describe::request` is: a server that
+  /// routes on `model` answers 404 to a name it is not serving, and a body with
+  /// no `model` at all is refused outright.
+  #[test]
+  fn the_label_request_carries_the_name_and_no_image() {
+    let body = label_request("lfm-vl", "the finished brief");
+    assert_eq!(body["model"], "lfm-vl");
+    assert_eq!(body["temperature"], 0.0);
+    assert_eq!(body["max_tokens"], MAX_TOKENS);
+    assert_eq!(body["stream"], false);
+    assert_eq!(body["messages"][0]["role"], "user");
+    // Text, not the caption step's typed content parts: naming reads the
+    // library, and an image here would be the whole cost of the step.
+    assert_eq!(body["messages"][0]["content"], "the finished brief");
+    assert!(
+      body["messages"][0]["content"].as_array().is_none(),
+      "no multimodal parts: a label costs one short text generation"
+    );
+  }
+
+  /// A session id typed from memory arrives with the punctuation of a date, and
+  /// an exact match has to be tolerant of it — `--since` accepts `2024-06-15`, so
+  /// `--session 2024-06-15 18:00` is the next thing anyone types.
+  #[test]
+  fn a_session_id_is_spelled_the_way_the_grouper_spells_it() {
+    for typed in [
+      "20240615-180000",
+      "2024-06-15-180000",
+      "2024-06-15 18:00:00",
+      "20240615T180000",
+      "  20240615_180000  ",
+    ] {
+      assert_eq!(session_filter(typed), "20240615-180000", "{typed}");
+    }
+    // Not a stamp at all: quoted back as typed, so a "no session" error shows
+    // the operator their own typo rather than a mangling of it.
+    assert_eq!(session_filter("last tuesday"), "last tuesday");
+    // A day with no time is not a session id either — it matches nothing, and
+    // the error should say so about the string that was typed.
+    assert_eq!(session_filter("2024-06-15"), "2024-06-15");
+  }
+
+  /// The brief is the whole of what the model gets to work with, so it is worth
+  /// pinning: the prompt up front, the time spelled out, the categories counted,
+  /// an even sweep of the captions, and the landmark claims labelled as guesses.
+  #[test]
+  fn the_brief_says_when_how_many_and_what_was_seen() {
+    let text = SessionText {
+      captions: (0..40).map(|i| format!("caption {i}")).collect(),
+      landmarks: vec!["the old lighthouse".into(), "a pier".into()],
+    };
+    let s = Session {
+      id: "20240615-180000".into(),
+      photos: 312,
+      last: Some("20240615-211000".into()),
+      categories: vec![
+        ("occasion".into(), 288),
+        ("portrait".into(), 201),
+        ("food".into(), 74),
+      ],
+      names: vec![],
+      name: None,
+      suggested: None,
+    };
+    let brief = brief(&s, &text);
+    assert!(brief.starts_with(NAME_PROMPT), "the ask comes first");
+    assert!(
+      brief.contains("When: 2024-06-15, 18:00 to 21:10"),
+      "{brief}"
+    );
+    assert!(brief.contains("Photos: 312"), "{brief}");
+    assert!(
+      brief.contains("occasion 288, portrait 201, food 74"),
+      "the counts are what tell a party from a photo of cake: {brief}"
+    );
+    assert!(brief.contains("- caption 0\n"), "{brief}");
+    assert!(
+      brief.contains("- caption 39\n"),
+      "the last photo is in the sample"
+    );
+    assert!(
+      !brief.contains("- caption 1\n"),
+      "an even sweep, not the first twelve: {brief}"
+    );
+    assert_eq!(
+      brief.lines().filter(|l| l.starts_with("- caption")).count(),
+      CAPTIONS_PER_LABEL
+    );
+    assert!(
+      brief.contains("Places a captioner guessed at (a guess, not a fact): the old lighthouse, a pier"),
+      "distinct, and labelled as guesses: {brief}"
+    );
+  }
+
+  /// A session that ran past midnight, spelled the way a person reads a time
+  /// rather than the way a filename does.
+  #[test]
+  fn a_time_a_model_can_read_includes_the_day_it_ended_on() {
+    assert_eq!(
+      spoken("20240615-180000", Some("20240615-211000")),
+      "2024-06-15, 18:00 to 21:10"
+    );
+    assert_eq!(
+      spoken("20240615-230000", Some("20240616-004000")),
+      "2024-06-15, 23:00 to 06-16 00:40",
+      "18:00 to 02:10 would read as three hours, not eight"
+    );
+    assert_eq!(
+      spoken("20240615-180000", Some("20240615-180000")),
+      "2024-06-15, 18:00",
+      "one moment on the clock is a moment, not a zero-length span"
+    );
+    assert_eq!(spoken("20240615-180000", None), "2024-06-15, 18:00");
+    assert_eq!(spoken("junk", Some("junk")), "junk");
+  }
+
+  /// Two spellings of the same place are one claim. Deduped on the read, where
+  /// the rows are: a brief that lists `Sydney Opera House` and `sydney opera
+  /// house` has two lines saying one thing, and reads like two sightings.
+  #[test]
+  fn a_landmark_claim_is_counted_once_however_it_is_spelled() {
+    let m = Manifest::open(Path::new(":memory:")).unwrap();
+    let cfg = Occasions {
+      gap_hours: 4.0,
+      min_photos: 3,
+    };
+    let b = base();
+    for i in 0..3 {
+      let src = format!("/l/{i}.jpg");
+      let (s, t, ns) = shot(&src, b + i as i64 * 600);
+      m.upsert(&Record {
+        src_path: s,
+        status: STATUS_PLACED.into(),
+        taken_at: Some(t.clone()),
+        mtime_ns: ns,
+        out_path: Some(format!("/out/final/{t}.jpg")),
+        ..Default::default()
+      })
+      .unwrap();
+    }
+    m.set_caption("/l/0.jpg", "note 0", Some("the old lighthouse"))
+      .unwrap();
+    m.set_caption("/l/1.jpg", "note 1", Some("THE OLD LIGHTHOUSE"))
+      .unwrap();
+    m.set_caption("/l/2.jpg", "note 2", Some("a pier")).unwrap();
+    refresh(&m, &cfg).unwrap();
+    let id = id_of(&m, "/l/0.jpg").expect("a session");
+
+    let text = m.session_text(&id).unwrap();
+    assert_eq!(text.captions.len(), 3);
+    assert_eq!(
+      text.landmarks,
+      vec!["the old lighthouse", "a pier"],
+      "first spelling wins, in the order they appear"
+    );
+  }
+
+  /// The sample has to cover the afternoon rather than its first ten minutes.
+  #[test]
+  fn a_spread_covers_the_whole_session_and_never_repeats() {
+    let items: Vec<String> =
+      (0..100).map(|i| i.to_string()).collect();
+    let got = spread(&items, 12);
+    assert_eq!(got.len(), 12);
+    assert_eq!(got[0], "0");
+    assert_eq!(*got.last().unwrap(), "99");
+    let mut sorted = got.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 12, "{got:?}");
+    // Fewer photos than the cap, and the cap of one, and nothing at all.
+    assert_eq!(spread(&items[..3], 12).len(), 3);
+    assert_eq!(spread(&items, 1), vec!["0"]);
+    assert!(spread(&items, 0).is_empty());
+    assert!(spread(&[], 12).is_empty());
   }
 }
