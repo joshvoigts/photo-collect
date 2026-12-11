@@ -737,12 +737,13 @@ impl Manifest {
     })
   }
 
-  /// Keepers waiting for a caption, oldest first — and oldest-first really is
-  /// the order the description pass consumes them, because `describe::run`
-  /// takes from the *front* of the queue. Worth stating outright: a `Vec::pop`
-  /// here would quietly reverse it, and since `alt` is the resume marker, which
-  /// end of a 30000-photo backfill you have when you stop the run is exactly
-  /// what this ordering decides.
+  /// Keepers waiting for a caption, oldest first — and oldest-first
+  /// really is the order the description pass consumes them, because
+  /// `describe::drain` takes from the *front* of the queue, which
+  /// `the_pool_works_through_the_queue_in_order` pins. Worth stating
+  /// outright: a `Vec::pop` here would quietly reverse it, and since
+  /// `alt` is the resume marker, which end of a 30000-photo backfill you
+  /// have when you stop the run is exactly what this ordering decides.
   ///
   /// Keepers only, and only rows that have an output to describe. A photo in
   /// `review/` is a question someone has not answered yet — captioning it means

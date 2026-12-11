@@ -420,6 +420,126 @@ fn give_up(described: usize, failed: usize) -> bool {
   described == 0 && failed >= ABORT_AFTER
 }
 
+/// How one keeper turned out, as far as the queue is concerned.
+enum Outcome {
+  /// A caption reached a row.
+  Described,
+  /// A caption was generated and had nowhere to go: the photo left the library
+  /// while the model was writing it.
+  Abandoned,
+  /// No caption. Provisional — `alt` is still NULL, so the next run asks again.
+  Failed,
+}
+
+/// What a finished pool did, before anyone asks how the library looks.
+#[derive(Debug)]
+struct Drained {
+  described: usize,
+  failed: usize,
+  abandoned: usize,
+}
+
+/// Hand `targets` to `workers` threads and report what came back.
+///
+/// The work is a parameter so that the interesting part of this — a queue taken
+/// from the front, a shared flag that makes every worker stop as soon as one of
+/// them proves the endpoint useless, and the two counters the stop is keyed on —
+/// can be *driven* rather than provisioned. Testing it through `run` means
+/// handing the pass a server that refuses every request, which means binding a
+/// port, which a sandboxed build host refuses with EACCES; a test written that
+/// way reports green while checking nothing. The stopping rule is a state
+/// machine, and a state machine should be tested by moving it, not by standing up
+/// infrastructure behind it.
+///
+/// The stop is checked before taking the next item, so at most one request per
+/// worker is in flight when it goes up. That is the right shape rather than
+/// sloppiness: an in-flight generation is already paid for, and its result is
+/// counted like any other.
+///
+/// Workers take one item at a time rather than a static slice of the list:
+/// captions vary more in cost than decision requests do, and handing out chunks
+/// leaves one thread finishing a minute after the rest went idle.
+fn drain<T, Work>(
+  targets: Vec<T>,
+  workers: usize,
+  work: Work,
+) -> Result<Drained>
+where
+  T: Send,
+  Work: Fn(&T) -> Outcome + Sync,
+{
+  let total = targets.len();
+  let described = AtomicUsize::new(0);
+  let failed = AtomicUsize::new(0);
+  let abandoned = AtomicUsize::new(0);
+  let done = AtomicUsize::new(0);
+  // Set by the first worker that proves the endpoint useless (see `give_up`), so
+  // the others stop pulling instead of grinding through a queue whose fate is
+  // already decided. Requests already in flight still finish.
+  let stop = AtomicBool::new(false);
+  // Scoped, so the workers borrow the queue and the counters instead of each
+  // needing its own `Arc`: this pool outlives none of them. Nothing is `move`d —
+  // every worker takes a shared borrow, which is what `thread::scope` allows and
+  // plain `thread::spawn` would not.
+  //
+  // Taken from the *front*: the queue arrives oldest first, and popping the back
+  // would caption the library in reverse — which matters, because `alt` is the
+  // resume marker and this decides which end of it you hold when a run stops.
+  let queue = Mutex::new(VecDeque::from(targets));
+  std::thread::scope(|scope| {
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+      handles.push(scope.spawn(|| loop {
+        if stop.load(Ordering::Relaxed) {
+          break;
+        }
+        let next =
+          queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let Some(item) = next else { break };
+        match work(&item) {
+          Outcome::Described => {
+            described.fetch_add(1, Ordering::Relaxed);
+          }
+          Outcome::Abandoned => {
+            abandoned.fetch_add(1, Ordering::Relaxed);
+          }
+          Outcome::Failed => {
+            failed.fetch_add(1, Ordering::Relaxed);
+          }
+        }
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        let stopping = give_up(
+          described.load(Ordering::Relaxed),
+          failed.load(Ordering::Relaxed),
+        );
+        // A worker that gives up prints its own line whatever the stride is, so
+        // the reason for stopping lands under a count that already shows it.
+        if stopping || n.is_multiple_of(25) || n == total {
+          println!(
+            "[{n}/{total}] described={} failed={}",
+            described.load(Ordering::Relaxed),
+            failed.load(Ordering::Relaxed),
+          );
+        }
+        if stopping {
+          stop.store(true, Ordering::Relaxed);
+          break;
+        }
+      }));
+    }
+    for h in handles {
+      if h.join().is_err() {
+        bail!("a caption worker thread panicked");
+      }
+    }
+    Ok(Drained {
+      described: described.load(Ordering::Relaxed),
+      failed: failed.load(Ordering::Relaxed),
+      abandoned: abandoned.load(Ordering::Relaxed),
+    })
+  })
+}
+
 /// Describe every keeper that has never been described — or, with `all`, every
 /// keeper at all, which is `--re-describe` and the way a changed prompt reaches a
 /// library captioned under the old one.
@@ -462,124 +582,63 @@ pub fn run(
       .build(),
   );
 
-  let described = AtomicUsize::new(0);
-  let failed = AtomicUsize::new(0);
-  let abandoned = AtomicUsize::new(0);
-  let done = AtomicUsize::new(0);
-  // Set by the first worker that proves the endpoint useless (see `give_up`), so
-  // the others stop pulling instead of grinding through a queue whose fate is
-  // already decided. Requests already in flight still finish.
-  let stop = AtomicBool::new(false);
-  let total = targets.len();
-  // Workers pull the next photo off a shared queue, as in `pipeline`: a caption
-  // varies more in cost than a decision request does, so static chunking would
-  // leave one thread finishing a minute after the rest went idle. A `VecDeque`
-  // taken from the *front* rather than `pipeline`'s `Vec` popped from the back,
-  // because the queue arrives oldest first and popping would caption the library
-  // backwards.
-  let queue = Mutex::new(VecDeque::from(targets));
-
-  // Scoped, so the workers borrow the manifest, the agent and the counters
-  // instead of each needing its own `Arc`: this pass outlives none of them, and
-  // four shared pointers would be ceremony for a scope the function already ends
-  // inside. Nothing is `move`d — every worker takes a shared borrow of the same
-  // queue, agent and counters, which is what `thread::scope` allows and plain
-  // `thread::spawn` would not.
+  // The pool's whole job, one keeper at a time: read the JPEG we wrote, ask for
+  // a caption, put it on the row. Failures are reported here rather than
+  // returned, because one unreadable photo is not a reason to stop the pass —
+  // only `give_up` is.
   let url = url.to_string();
   let model = cfg.name.clone();
-  let workers = cfg.workers.min(total);
-  std::thread::scope(|scope| {
-    let mut handles = Vec::new();
-    for _ in 0..workers {
-      handles.push(scope.spawn(|| loop {
-        if stop.load(Ordering::Relaxed) {
-          break;
-        }
-        let next =
-          queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        let Some(target) = next else { break };
-        match describe_one(&agent, &url, &model, &target.out_path) {
-          Ok(shot) => {
-            match manifest.set_caption(
-              &target.src_path,
-              &shot.alt,
-              shot.landmark.as_deref(),
-            ) {
-              Ok(true) => {
-                described.fetch_add(1, Ordering::Relaxed);
-              }
-              // The row went away mid-generation: nothing is broken, but the
-              // caption was written for a photo that is no longer here.
-              Ok(false) => {
-                abandoned.fetch_add(1, Ordering::Relaxed);
-              }
-              Err(e) => {
-                failed.fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                  "could not store the caption for {}: {e:#}",
-                  target.src_path
-                );
-              }
-            }
-          }
-          Err(error) => {
-            failed.fetch_add(1, Ordering::Relaxed);
-            eprintln!(
-              "could not describe {}: {error:#}",
-              target.out_path
-            );
-          }
-        }
-        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-        let stopping = give_up(
-          described.load(Ordering::Relaxed),
-          failed.load(Ordering::Relaxed),
-        );
-        // A worker that gives up prints its own line whatever the stride is, so
-        // the reason for stopping lands under a count that already shows it.
-        if stopping || n.is_multiple_of(25) || n == total {
-          println!(
-            "[{n}/{total}] described={} failed={}",
-            described.load(Ordering::Relaxed),
-            failed.load(Ordering::Relaxed),
+  let workers = cfg.workers.min(targets.len());
+  let drained = drain(targets, workers, |target| {
+    match describe_one(&agent, &url, &model, &target.out_path) {
+      Ok(shot) => match manifest.set_caption(
+        &target.src_path,
+        &shot.alt,
+        shot.landmark.as_deref(),
+      ) {
+        Ok(true) => Outcome::Described,
+        // The row went away mid-generation: nothing is broken, but the caption
+        // was written for a photo that is no longer here.
+        Ok(false) => Outcome::Abandoned,
+        Err(e) => {
+          eprintln!(
+            "could not store the caption for {}: {e:#}",
+            target.src_path
           );
+          Outcome::Failed
         }
-        if stopping {
-          stop.store(true, Ordering::Relaxed);
-          break;
-        }
-      }));
-    }
-    for h in handles {
-      if h.join().is_err() {
-        bail!("a caption worker thread panicked");
+      },
+      Err(error) => {
+        eprintln!(
+          "could not describe {}: {error:#}",
+          target.out_path
+        );
+        Outcome::Failed
       }
     }
-    Ok(())
   })?;
 
-  let described = described.load(Ordering::Relaxed);
-  let failed = failed.load(Ordering::Relaxed);
-  // Re-checked against the final counters: a request already in flight when the
-  // stop went up may have succeeded, and then the endpoint works and the pass
-  // merely got out of its own way. Nothing is claimed here that the numbers
-  // above don't support.
-  if give_up(described, failed) {
+  // Re-checked here rather than inside the pool: a request already in flight
+  // when the stop went up may still have succeeded, and then the endpoint works
+  // and the pass merely got out of its own way. Nothing is claimed here that the
+  // counters printed above don't support.
+  if give_up(drained.described, drained.failed) {
     bail!(
-      "nothing could be described: {failed} keepers failed and none \
+      "nothing could be described: {} keepers failed and none \
        succeeded. Check [describe].url ({url}) — it has to be a \
        vision-language model that can write, not the [model].url that only \
        decides — and [describe].name, which has to be a name that server \
        will answer to. Each reason is printed above; the library is \
-       unchanged and the pass resumes from here."
+       unchanged and the pass resumes from here.",
+      drained.failed
     );
   }
 
   let counts = manifest.caption_counts()?;
   Ok(Pass {
-    described,
-    failed,
-    abandoned: abandoned.load(Ordering::Relaxed),
+    described: drained.described,
+    failed: drained.failed,
+    abandoned: drained.abandoned,
     counts,
   })
 }
@@ -957,6 +1016,95 @@ mod tests {
     );
   }
 
+  /// Drive the pool with a task that never succeeds: it has to stop after about
+  /// `ABORT_AFTER` items rather than after the whole queue.
+  ///
+  /// This is the assertion the fake-HTTP test below was written to make and
+  /// cannot make on a host that refuses `bind` — and a skipped test reports
+  /// green, which is the worst kind. The stopping rule is a state machine, so it
+  /// is driven here as one, and the skip below then costs nothing at all.
+  #[test]
+  fn a_queue_of_failures_stops_itself() {
+    let taken = AtomicUsize::new(0);
+    let workers = 4;
+    let drained =
+      drain((0..1000).collect::<Vec<usize>>(), workers, |_| {
+        taken.fetch_add(1, Ordering::Relaxed);
+        Outcome::Failed
+      })
+      .unwrap();
+    assert_eq!(drained.described, 0);
+    assert_eq!(drained.abandoned, 0);
+    assert!(
+      drained.failed >= ABORT_AFTER,
+      "stopped before the rule could even apply: {}",
+      drained.failed
+    );
+    // The stop is checked before the next item is taken, so the only overshoot
+    // is the one request per worker already in flight when it went up. Anything
+    // looser means the flag is not reaching the other workers.
+    assert!(
+      drained.failed <= ABORT_AFTER + workers,
+      "stopped late: {} of 1000 worked through",
+      drained.failed
+    );
+    assert_eq!(taken.load(Ordering::Relaxed), drained.failed);
+  }
+
+  /// The other half, and the half that would quietly cost someone their library:
+  /// once something is working, the queue gets finished. Eight bad photos out of
+  /// two hundred are not a dead endpoint.
+  #[test]
+  fn a_run_that_works_finishes_the_queue() {
+    let drained = drain((0..200).collect::<Vec<usize>>(), 1, |i| {
+      if i % 4 == 0 {
+        Outcome::Failed
+      } else {
+        Outcome::Described
+      }
+    })
+    .unwrap();
+    assert_eq!(drained.described, 150);
+    assert_eq!(
+      drained.failed, 50,
+      "a quarter of them fail and not one stops the run"
+    );
+  }
+
+  /// The direction, at the end that matters. `caption_targets` can promise oldest
+  /// first and the pool can still take them in reverse — that is the bug this
+  /// pins, because `alt` is the resume marker, so the order decides which half of
+  /// a library has alt text when a run is stopped. `Vec::pop` would have reversed
+  /// it while the comment above it said otherwise.
+  #[test]
+  fn the_pool_works_through_the_queue_in_order() {
+    let seen = Mutex::new(Vec::new());
+    drain((0..64).collect::<Vec<usize>>(), 1, |i| {
+      seen.lock().unwrap().push(*i);
+      Outcome::Described
+    })
+    .unwrap();
+    assert_eq!(*seen.lock().unwrap(), (0..64).collect::<Vec<_>>());
+  }
+
+  /// Three outcomes, three counters, added in exactly one place: a caption
+  /// written to a row that has gone away is neither a success nor a failure, and
+  /// calling it either would make the line the operator reads wrong.
+  #[test]
+  fn each_outcome_is_counted_as_itself() {
+    let drained =
+      drain((0..9).collect::<Vec<usize>>(), 1, |i| match i % 3 {
+        0 => Outcome::Described,
+        1 => Outcome::Abandoned,
+        _ => Outcome::Failed,
+      })
+      .unwrap();
+    assert_eq!(
+      (drained.described, drained.abandoned, drained.failed),
+      (3, 3, 3)
+    );
+  }
+
   /// The declared body size, from the headers, or 0 if there is none to read.
   fn content_length(head: &str) -> usize {
     head
@@ -1031,17 +1179,26 @@ mod tests {
   /// `[describe].url` that points at the deciding model, or a `model` name a
   /// server routing on the field answers 404 to. At 30000 keepers that is days
   /// of inference for nothing, and each failure leaves `alt` NULL so the next
-  /// run queues the lot again. So this drives the real pass against a server
-  /// that refuses everything, and counts what it was asked: the *pool* has to
-  /// stop, which only the shared flag makes happen — a worker breaking out on
-  /// its own would leave the others walking the queue.
+  /// run queues the lot again.
+  ///
+  /// This is the end to end version of guarding against it, for a host that lets
+  /// a test listen: the real `run`, with a real agent, a real request and a real
+  /// socket, against a server that answers 400 to everything.
+  ///
+  /// Everything it proves about *stopping* is also proven by
+  /// `a_queue_of_failures_stops_itself`, which needs no port and so runs
+  /// everywhere. What this adds is the wiring around it: that the request leaves
+  /// the process, that a status is read as a status, and that a stopped pass
+  /// leaves every `alt` NULL. It skips where `bind` is refused, and prints that
+  /// it did.
   #[test]
   fn a_server_that_refuses_everything_stops_the_pass() {
-    // Bound before anything is written, so a host that will not let a test
-    // listen leaves nothing behind. Under a sandbox that forbids `bind` this
-    // comes back EACCES, and there is nothing to assert about a pool that
-    // cannot be handed a server — but the fact is printed rather than hidden,
-    // because a silently skipped test is how a skipped test starts lying.
+    // Bound before anything is written, so a host that will not let a test listen
+    // leaves nothing behind. A sandbox that forbids `bind` answers EACCES here,
+    // and a unix socket would want the same syscall, so there is no flavour of
+    // this test that gets to stand up a server on such a host. The skip is
+    // printed rather than silent, because a green no-op is how a test starts
+    // lying about the thing it was written for.
     let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
       eprintln!(
         "skipped: this host will not let a test bind a local port, so the \
