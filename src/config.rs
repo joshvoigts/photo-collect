@@ -52,6 +52,15 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 
 # [workers]
 # count = 8                              # omitted or 0 = one per CPU
+
+[occasions]
+# gap_hours = 4                          # the longest gap between two photos that is still the
+#                                         # same occasion. Wide enough that a ceremony and a
+#                                         # reception stay one event; narrow enough that Tuesday
+#                                         # does not become Saturday.
+# min_photos = 5                         # a shorter run gets no session at all: four shots before
+#                                         # dinner is not an occasion, and a listing of one-photo
+#                                         # sessions is noise.
 "#;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -62,6 +71,7 @@ pub struct Config {
   pub dedup: Dedup,
   pub output: Output,
   pub workers: Workers,
+  pub occasions: Occasions,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -201,6 +211,32 @@ pub struct Workers {
   pub count: Option<usize>,
 }
 
+/// How capture times are grouped into occasions (see `occasion`). Both numbers
+/// are cheap to change because the grouping is recomputed from `taken_at` on
+/// every run — a session id nobody likes is a config edit away, not a migration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Occasions {
+  /// The longest gap between two placed photos that still counts as one
+  /// occasion. Four hours is wide enough to keep one event whole — the failure
+  /// worth avoiding is a wedding split in two by the gap between ceremony and
+  /// reception. The cost of the slack is a wedding merged with the next
+  /// morning, which is both rarer and the one a human notices and fixes.
+  pub gap_hours: f64,
+  /// A run shorter than this is an ordinary Tuesday: it gets no session rather
+  /// than a one-photo occasion.
+  pub min_photos: usize,
+}
+
+impl Default for Occasions {
+  fn default() -> Self {
+    Self {
+      gap_hours: 4.0,
+      min_photos: 5,
+    }
+  }
+}
+
 /// A key that takes either one value or a list of them, so the old
 /// `source = "..."` and the new `sources = [...]` are one field rather than two
 /// that could disagree about which roots exist.
@@ -291,6 +327,25 @@ impl Config {
     if m.name.trim().is_empty() {
       bail!("[model] name must not be empty: llama-server rejects requests without one");
     }
+    // A gap of zero or less makes every photo its own session and the listing
+    // pointless; a gap of a year merges the library into one. Neither is what
+    // anyone means, and both are a typo away.
+    let o = &self.occasions;
+    if !(o.gap_hours.is_finite()
+      && o.gap_hours > 0.0
+      && o.gap_hours <= 8760.0)
+    {
+      bail!(
+        "[occasions] gap_hours must be greater than 0 and at most a year (8760), got {}",
+        o.gap_hours
+      );
+    }
+    if o.min_photos < 1 || o.min_photos > 10_000 {
+      bail!(
+        "[occasions] min_photos must be between 1 and 10000, got {}",
+        o.min_photos
+      );
+    }
     Ok(())
   }
 }
@@ -351,6 +406,10 @@ mod tests {
     assert_eq!(c.output.long_side, 2048);
     assert_eq!(c.output.quality, 92);
     assert_eq!(c.output.min_long_side, 640);
+    // The width that keeps one event whole, and the point at which a run of
+    // photos stops being worth a line in a listing.
+    assert_eq!(c.occasions.gap_hours, 4.0);
+    assert_eq!(c.occasions.min_photos, 5);
   }
 
   #[test]
@@ -374,6 +433,9 @@ mod tests {
             quality = 85
             [workers]
             count = 4
+            [occasions]
+            gap_hours = 1.5
+            min_photos = 12
             "#,
     )
     .unwrap();
@@ -392,6 +454,31 @@ mod tests {
     assert_eq!(c.output.long_side, 1024);
     assert_eq!(c.output.quality, 85);
     assert_eq!(c.workers.count, Some(4));
+    assert_eq!(c.occasions.gap_hours, 1.5);
+    assert_eq!(c.occasions.min_photos, 12);
+  }
+
+  /// An operator who wants one long occasion a day should be able to say so,
+  /// and a `[occasions]` header with nothing under it is the same as no section:
+  /// the defaults are the answer, not an error.
+  #[test]
+  fn occasion_limits_are_config_and_the_defaults_survive_an_empty_section(
+  ) {
+    let c: Config =
+      toml::from_str("[occasions]\ngap_hours = 24\nmin_photos = 20")
+        .unwrap();
+    assert_eq!(
+      (c.occasions.gap_hours, c.occasions.min_photos),
+      (24.0, 20)
+    );
+    assert!(toml::from_str::<Config>("[occasions]").is_ok());
+    assert_eq!(
+      toml::from_str::<Config>("[occasions]")
+        .unwrap()
+        .occasions
+        .min_photos,
+      5
+    );
   }
 
   #[test]
@@ -444,6 +531,12 @@ mod tests {
       "[model]\nexclude_categories = [\"blurr\"]",
       "[model]\nurl = \"192.0.2.50:8080\"",
       "[model]\nname = \"  \"", // llama-server would answer with a bare 400
+      // Either bound turned off makes the listing meaningless rather than
+      // empty, which is why it is refused rather than ignored.
+      "[occasions]\ngap_hours = 0",
+      "[occasions]\ngap_hours = -1",
+      "[occasions]\ngap_hours = 999999",
+      "[occasions]\nmin_photos = 0",
     ];
     for case in cases {
       let c: Config = toml::from_str(case).unwrap();

@@ -8,6 +8,7 @@ use crate::manifest::{
   STATUS_UNSUPPORTED,
 };
 use crate::naming;
+use crate::occasion;
 use crate::phash;
 use crate::walk::{self, Found};
 use anyhow::{bail, Context, Result};
@@ -560,6 +561,7 @@ pub fn run(
   }
   if todo.is_empty() {
     println!("nothing to do{}", skipped_note(summary.skipped_roots));
+    settle_occasions(&manifest, cfg)?;
     return Ok(summary);
   }
 
@@ -670,7 +672,31 @@ pub fn run(
   summary.too_small = counters.too_small.load(Ordering::Relaxed);
   summary.errors = counters.errors.load(Ordering::Relaxed);
   summary.error_jpegs = counters.error_jpegs.load(Ordering::Relaxed);
+  settle_occasions(&manifest, cfg)?;
   Ok(summary)
+}
+
+/// Settle the occasions on the way out of every run that could have changed the
+/// manifest. A photo placed today joins the afternoon it was taken in, and one
+/// dragged into `exclude/` leaves it; the pass is one read of `taken_at` and a
+/// write of whatever moved, which is milliseconds at library size — cheap enough
+/// not to work out what changed.
+///
+/// It writes an id and nothing else. Placement stays the folders' business.
+fn settle_occasions(manifest: &Manifest, cfg: &Config) -> Result<()> {
+  let r = occasion::refresh(manifest, &cfg.occasions)?;
+  // Quiet when the library already looked like this: a line that prints on
+  // every run is a line that stops being read.
+  if r.changed > 0 {
+    println!(
+      "occasions: {} sessions over {} photos · {} rows changed{}",
+      r.sessions,
+      r.photos,
+      r.changed,
+      occasion::offset_note(r.offset, r.agreed)
+    );
+  }
+  Ok(())
 }
 
 /// Decide whether a found file needs (re)processing, given its manifest row.
@@ -944,7 +970,7 @@ fn process_one(
     f.mtime_ns,
   );
   let stem = naming::output_stem(&stamp, h);
-  let taken_at = format!("{}-{}", stamp.0, stamp.1);
+  let taken_at = naming::taken_at(&stamp);
 
   // The decision, and the note when the tool spoke instead of the model.
   let (decision, answers, note) = if too_small {
@@ -1130,6 +1156,9 @@ mod tests {
   use super::*;
   use crate::config::{Paths, Workers};
 
+  /// Makes one temp dir per call, so no two tests can share a tree.
+  static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
   /// A run with a model configured.
   const DECIDING: Options = Options {
     retry_errors: false,
@@ -1307,6 +1336,48 @@ mod tests {
     );
   }
 
+  /// Ingest settles the occasions on the way out, so there is no second command
+  /// to remember: photos placed in one afternoon become one session, and a
+  /// duplicate is not a second moment in time.
+  #[test]
+  fn a_run_groups_the_photos_it_just_placed() {
+    let fx = Fixture::new("occasions");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    std::fs::copy(&fx.s.join("a.jpg"), &fx.s.join("a-copy.jpg"))
+      .unwrap();
+    let mut cfg = fx.config();
+    // Two shots are not an occasion under the default rule. The fixture is small
+    // on purpose, and the threshold is config rather than a magic number.
+    cfg.occasions.min_photos = 2;
+
+    run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    let m = Manifest::open(&fx.db).unwrap();
+    let list = m.sessions(None, 30, 0.5).unwrap();
+    assert_eq!(
+      (list.placed, list.grouped, list.sessions.len()),
+      (2, 2, 1),
+      "the two placed photos are one session; the exact duplicate has no capture \
+       time of its own to group by"
+    );
+    assert_eq!(list.sessions[0].photos, 2);
+
+    // Dragging one out of the library is a run with nothing to *process*, which
+    // is the path most likely to forget the refresh: the folders still changed,
+    // and the session has to notice.
+    move_to(&out_path_of(&fx, "b.jpg"), &fx.x);
+    let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    assert_eq!(summary.todo, 0, "nothing to re-encode here");
+    let m = Manifest::open(&fx.db).unwrap();
+    let list = m.sessions(None, 30, 0.5).unwrap();
+    assert_eq!(
+      (list.placed, list.grouped, list.sessions.len()),
+      (1, 0, 0),
+      "the vetoed photo left its session, and one photo is not an occasion"
+    );
+  }
+
   /// A placed row whose output is still on disk is done; one whose output has
   /// gone missing is not, whatever the manifest remembers.
   #[test]
@@ -1447,10 +1518,14 @@ mod tests {
   struct TempDir(PathBuf);
   impl TempDir {
     fn new(name: &str) -> Self {
+      // Unique per call rather than per name: tests run in parallel, and two of
+      // them asking for the same tag would share a tree that the first one to
+      // finish deletes out from under the other.
       let p = std::env::temp_dir().join(format!(
-        "pc-e2e-{}-{}",
+        "pc-e2e-{}-{}-{}",
         std::process::id(),
-        name
+        name,
+        NEXT_TEMP.fetch_add(1, Ordering::SeqCst)
       ));
       let _ = std::fs::remove_dir_all(&p);
       std::fs::create_dir_all(&p).unwrap();
@@ -1913,7 +1988,7 @@ mod tests {
   }
 
   /// What a human does with a file manager.
-  fn move_to(fx: &Fixture, from: &str, dir: &Path) {
+  fn move_to(from: &str, dir: &Path) {
     let name = Path::new(from).file_name().unwrap();
     std::fs::rename(from, dir.join(name)).unwrap();
   }
@@ -1934,8 +2009,8 @@ mod tests {
       2
     );
 
-    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.f);
-    move_to(&fx, &out_path_of(&fx, "b.jpg"), &fx.x);
+    move_to(&out_path_of(&fx, "a.jpg"), &fx.f);
+    move_to(&out_path_of(&fx, "b.jpg"), &fx.x);
 
     let again =
       run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
@@ -1980,20 +2055,20 @@ mod tests {
     let a = key(&fx, "a.jpg");
     let m = Manifest::open(&fx.db).unwrap();
 
-    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.f);
+    move_to(&out_path_of(&fx, "a.jpg"), &fx.f);
     run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
     assert_eq!(
       m.get(&a).unwrap().unwrap().decision.as_deref(),
       Some("keep")
     );
 
-    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.r);
+    move_to(&out_path_of(&fx, "a.jpg"), &fx.r);
     run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
     let reopened = m.get(&a).unwrap().unwrap();
     assert_eq!(reopened.decision.as_deref(), Some("review"));
     assert_eq!(reopened.status, STATUS_PLACED);
 
-    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.x);
+    move_to(&out_path_of(&fx, "a.jpg"), &fx.x);
     run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
     let vetoed = m.get(&a).unwrap().unwrap();
     assert_eq!(vetoed.status, STATUS_EXCLUDED);
@@ -2003,7 +2078,7 @@ mod tests {
             "out of the library, and the manifest still says who had second thoughts"
         );
 
-    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.r);
+    move_to(&out_path_of(&fx, "a.jpg"), &fx.r);
     run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
     let undone = m.get(&a).unwrap().unwrap();
     assert_eq!(undone.status, STATUS_PLACED);
@@ -2023,7 +2098,7 @@ mod tests {
     let fx = Fixture::new("exclude-gone");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
-    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.x);
+    move_to(&out_path_of(&fx, "a.jpg"), &fx.x);
     run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
     let a = key(&fx, "a.jpg");
     assert_eq!(
@@ -2072,7 +2147,7 @@ mod tests {
       "a fresh library has nothing to report"
     );
 
-    move_to(&fx, &out_path_of(&fx, "a.jpg"), &fx.f);
+    move_to(&out_path_of(&fx, "a.jpg"), &fx.f);
     std::fs::remove_file(out_path_of(&fx, "b.jpg")).unwrap();
     make_jpeg(&fx.f.join("stray.jpg"), 1); // no row: hand-copied in
 

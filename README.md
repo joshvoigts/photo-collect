@@ -33,6 +33,10 @@ url = "http://192.0.2.50:8080"       # llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0
 name = "d1-2B"                         # sent as the request's "model"; llama-server rejects a request without one
 exclude_categories = ["blur", "sensitive", "document", "screenshot"]
                                        # the only answers that throw a photo out; [] excludes nothing by content
+
+[occasions]
+gap_hours = 4                          # the longest gap between two photos that is still the same occasion
+min_photos = 5                         # a shorter run gets no session at all
 ```
 
 Every path can be overridden per-run with `--source`, `--final`, `--review`, `--exclude`, `--errors`, `--server`, `--model`. The base URL is enough for `[model].url`; a pasted trailing `/v1` is accepted rather than doubled into `/v1/v1/systemone`, which 404s every photo.
@@ -47,6 +51,7 @@ photo-collect ingest              # convert, dedupe, decide, place
 photo-collect stats               # manifest counts, including categories
 photo-collect check               # audit the manifest against the files on disk
 photo-collect review              # what is in the review folder, with the questions behind each
+photo-collect occasions           # the days the capture times already spell
 ```
 
 The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys every source file by `(path, size, mtime)`, so re-running `ingest` only processes what is new or changed. Killing the run and starting it again resumes where it left off, and `.part` files from a killed run are cleared on the next one.
@@ -89,6 +94,40 @@ Two rules that follow from this:
 
 `20240714-143022_a1b2c3d4.jpg` — EXIF capture date (file mtime as fallback), plus the first 32 bits of the perceptual hash. Names sort chronologically, and the hash suffix is a visible dedup handle. Two near-identical photos taken in the same second can want the same name, so a taken name becomes `-2`, `-3`, and so on rather than overwriting. Full provenance (original path, format, hashes, probabilities, decision) lives in the manifest.
 
+## Occasions: the days the capture times already spell
+
+The `occasion` question asks whether a celebration is *visible* — cake, decorations, a stage. It cannot tell you which photos are from the party, and no question can: that fact is in none of the four hundred frames, it is in the fact that they came off one camera between one lunch and one dinner. So it is derived instead of asked.
+
+An **occasion** is a run of placed photos whose capture times have no gap longer than `[occasions].gap_hours` (default 4) and number at least `[occasions].min_photos` (default 5). Everything else is an ordinary Tuesday and belongs to no session. A session's id is its first photo's own timestamp — `20240615-180000` — spelled exactly the way the JPEGs were named, so an id and the files under it read alike, and the `18:00→21:10` on the line starts where the id says it starts.
+
+It lands in one column, `photos.occasion_id`. Not a category (it never appears in the `stats` tally), not a folder, not an album tree — and there is no sessions table either, because `GROUP BY occasion_id` is the listing.
+
+```sh
+photo-collect occasions                              # the newest 30 sessions
+photo-collect occasions --since 2024-06-15 --limit 200
+photo-collect occasions --refresh                    # recompute, then list
+```
+
+```
+20240615-180000    312 photos  18:00→21:10        portrait,occasion,food  20240615-180000_a1b2c3d4.jpg .. 20240615-211012_9f8e7d6c.jpg
+20240609-120233     18 photos  12:02→13:05        nature,pet              20240609-120233_5c3d2e1f.jpg .. 20240609-130510_77aa00bb.jpg
+20240518-090012      6 photos  09:00→09:31        architecture,urban      20240518-090012_11ef22ab.jpg, 20240518-090741_33cd44ef.jpg, …
+
+412 sessions · 30112 of 33480 placed photos grouped · gap 4h · min 5 photos
+```
+
+The categories on a line are the same tally `stats` reads out of the stored answers, over that session's rows — so a session whose photos have not been asked yet shows no categories rather than invented ones. `--since` takes a prefix (`2024`, `202406`, `2024-06-15`) and matches on the date the session *started*: a session is a day-scale thing, so a time of day is dropped rather than turned into a filter that quietly matches nothing. The footer's two counts are the number to watch: photos that join no session are the ones whose timestamps disagree with each other, or that really were a quiet week.
+
+**Nothing is decided by it.** No photo changes folder, category, or decision because of the session it landed in. A session is metadata, and the only way to move a photo between sessions is the one you already have: move the file. That is what keeps this step cheap to undo, and cheap to change your mind about — both numbers are config, and the value is recomputable.
+
+The grouping is recomputed from `taken_at` at the end of every `ingest`, and on demand with `--refresh`: one pass over the placed rows, milliseconds at library size. It writes only the rows whose id actually changed, so a run that found nothing new does not rewrite the table. Hand moves are picked up by the next pass — a JPEG dragged into `exclude/` leaves its session and stops counting toward `min_photos` (so a session can dissolve below the threshold once someone starts vetting it), and one dragged back rejoins.
+
+**The timezone problem, solved by derivation.** EXIF stamps are local and the mtime fallback is UTC, so a folder that mixes the two reads as two different afternoons. Nothing needs configuring: recomputing the fallback for a row returns exactly its stored `taken_at` when that row came from the fallback rather than from EXIF, which is how a row says which clock it used; the library's offset is then the most common difference between the EXIF stamps and their `mtime_ns`, bucketed to the nearest quarter hour so every real zone is representable and a few seconds of shutter-to-write drift is noise. `--refresh` reports it when it is not zero: `exif offset +05:00 from 30112 photos`. No timezone database, no config key, no column recording what can be measured.
+
+Two honest edges. A photo with **no** EXIF is positioned by its mtime and nothing else, so if a copy or a restore rewrote that mtime it lands on the day it was copied and drops out as the singleton it now looks like — the honest answer to a photo that no longer knows when it was taken. A photo *with* EXIF is unaffected: its own stamp places it, and one rewritten mtime is one lost vote rather than a moved library. Second, a library photographed in two zones gets the majority's offset, so the minority's photos shift as a block: each stretch stays internally consistent and it is the boundaries that move, which is the failure a human notices and fixes by moving a file. Daylight savings is the same arithmetic an hour wide, and unlike two zones it reaches almost every library: half a year's EXIF stamps sit an hour from the offset the rest of the library voted for. It costs little because a whole season moves together, so sessions stay whole — the hour only shows where a photo with no EXIF happens to sit within an hour of a gap limit, and it takes that to split an evening or merge two.
+
+Naming a session is the last step, and it waits on the description pass too (see `PLAN.md`): a label cannot live on the row, because it would repeat once per photo and drift the moment one was re-labelled.
+
 ## Dedup
 
 - **Exact duplicates** (identical sha256) are always skipped and recorded.
@@ -123,7 +162,7 @@ Two server-side details are worth confirming with one `curl` before a long run, 
 - RAW orientation is read from EXIF and applied here; if a RAW ever comes out double-rotated, rawler is already applying it — remove the `apply_orientation` call in `decode.rs`. RAW support is off by default (`--features raw`); without it, RAW files are discovered but recorded as errors.
 - HEIC rotation (clap/irot/imir) is applied by `zune-heic`; the EXIF date is read separately. Verify on a sample that iPhone photos come out upright exactly once. 10-bit HEIC is not supported (recorded as errors).
 - Review-folder promotion is manual: move the file, the manifest keeps recording the model's original decision. `photo-collect review` lists everything waiting there, including photos converted by `--no-decide`.
-- Timestamps mix two bases: EXIF capture times are local, the file-mtime fallback is UTC. In one folder, photos with and without EXIF sit offset from each other by the timezone. Fixing it properly means shipping timezone data, which is not worth it for v1 — but anything that buckets photos by capture time has to account for it, and the occasions plan does (see `PLAN.md`).
+- Timestamps still mix two bases: EXIF capture times are local, the file-mtime fallback is UTC, and neither the zone nor the difference is recorded anywhere. `taken_at` and the output filenames keep the clock each file arrived with, which is what you expect when you compare a name to the date on your camera — but it means one folder's names can be hours apart for photos taken minutes apart. Occasions is where the mix has to be resolved, and it resolves it by deriving the library's offset from the rows rather than shipping timezone data (see the occasions section). Anything *else* that buckets by capture time still has to do that work itself, `sqlite3` queries over `taken_at` included.
 - Filenames that are not valid UTF-8 are skipped and reported, not ingested: rows are keyed by path text, and a lossy conversion would let two different files claim the same row.
 - Which photo of a burst "wins" (and gets kept while the rest are recorded as duplicates) is whichever one a worker reached first, not the sharpest or the earliest shot.
 - Rows written by the three-question build keep their decision and lose their probabilities: the `p_keep`/`p_sensitive`/`p_blur` columns are dropped on open, because numbers about questions nobody asks cannot answer "what is this a photo of". Such a photo shows a bare `keep` in `review` and no category in `stats` until `ingest --re-ask` asks it the set the build uses. The same applies to any question that is later renamed or retired: a `pet` row asked when the question was `wildlife` claims no `pet` until it is asked again.
@@ -132,4 +171,4 @@ Two server-side details are worth confirming with one `curl` before a long run, 
 
 ## Where the plans live
 
-`PLAN.md` is the current plan: occasions, descriptions, and naming — naming needs the other two — plus faces, which nothing else waits for and which can go last or not at all. `docs/plan-v1.md` is the retired record of the first phase — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. When they disagree, the code is right and the document needs fixing.
+`PLAN.md` is the current plan. Occasions is shipped (step 2: `photos.occasion_id`, `photo-collect occasions`); what is left is descriptions, and naming, which needs descriptions as well as occasions — plus faces, which nothing else waits for and which can go first, last, or not at all. `docs/plan-v1.md` is the retired record of the first phase — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. When they disagree, the code is right and the document needs fixing.

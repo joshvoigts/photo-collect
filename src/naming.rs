@@ -16,6 +16,18 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
   (y + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
+/// (year, month, day) -> days since the Unix epoch. The inverse of
+/// `civil_from_days`, same algorithm run backwards.
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+  let y = if m <= 2 { y - 1 } else { y };
+  let era = if y >= 0 { y } else { y - 399 } / 400;
+  let yoe = y - era * 400; // [0, 399]
+  let mp = if m > 2 { m - 3 } else { m + 9 } as i64; // [0, 11]
+  let doy = (153 * mp + 2) / 5 + d as i64 - 1; // [0, 365]
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+  era * 146097 + doe - 719_468
+}
+
 /// Unix seconds -> ("20240714", "143022").
 pub fn stamp_from_epoch(secs: i64) -> (String, String) {
   let days = secs.div_euclid(86_400);
@@ -68,6 +80,69 @@ pub fn stamp(
   exif.unwrap_or_else(|| {
     stamp_from_epoch(mtime_ns.div_euclid(1_000_000_000))
   })
+}
+
+/// The one-string spelling the manifest keeps in `photos.taken_at`, and the one
+/// session ids are taken from.
+pub fn taken_at(stamp: &(String, String)) -> String {
+  format!("{}-{}", stamp.0, stamp.1)
+}
+
+/// A month's length, leap years included.
+///
+/// Stricter than `normalize_exif`, which only bounds the day at 31, and the
+/// asymmetry is deliberate: whatever the writer emits is valid, so this only
+/// ever fires on junk — and junk is worth less to the occasion grouper than a
+/// phantom day would be. `20240231` has to come back as `None`, not as March 2.
+fn days_in_month(y: i64, m: u32) -> u32 {
+  const LEN: [u32; 12] =
+    [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+  match m {
+    2 if leap => 29,
+    m => LEN[(m - 1) as usize],
+  }
+}
+
+/// ("20240714", "143022") -> Unix seconds, the stamp read as if it were UTC.
+/// The inverse of `stamp_from_epoch`.
+///
+/// Timezone-naive on purpose: comparing two stamps off the same clock needs no
+/// zone, only the *difference* between two clocks does — which is what
+/// `occasion` derives from a whole library rather than guessing per photo.
+pub fn epoch_from_stamp(date: &str, time: &str) -> Option<i64> {
+  if date.len() != 8 || time.len() != 6 {
+    return None;
+  }
+  // `get`, not slicing: a multibyte character could put a slice boundary
+  // inside one, and a stored stamp is data, not a promise.
+  let at = |s: &str, from: usize| -> Option<u32> {
+    s.get(from..from + 2)?.parse().ok()
+  };
+  let y: i64 = date.get(0..4)?.parse().ok()?;
+  let (mo, d) = (at(date, 4)?, at(date, 6)?);
+  let (h, mi, se) = (at(time, 0)?, at(time, 2)?, at(time, 4)?);
+  if !(1970..=2200).contains(&y)
+    || !(1..=12).contains(&mo)
+    || !(1..=days_in_month(y, mo)).contains(&d)
+    || h > 23
+    || mi > 59
+    || se > 60
+  {
+    return None;
+  }
+  Some(
+    days_from_civil(y, mo, d) * 86_400
+      + h as i64 * 3600
+      + mi as i64 * 60
+      + se as i64,
+  )
+}
+
+/// The same, for the joined `taken_at` spelling.
+pub fn epoch_from_taken_at(s: &str) -> Option<i64> {
+  let (date, time) = s.split_once('-')?;
+  epoch_from_stamp(date, time)
 }
 
 /// "20240714-143022_a1b2c3d4" — sorts chronologically, and the phash suffix is
@@ -142,5 +217,64 @@ mod tests {
     assert_eq!(stem, "20240714-143022_a1b2c3d4");
     assert_eq!(variant(&stem, 1), "20240714-143022_a1b2c3d4.jpg");
     assert_eq!(variant(&stem, 2), "20240714-143022_a1b2c3d4-2.jpg");
+    assert_eq!(
+      taken_at(&stamp(None, 1_720_967_422_000_000_000)),
+      "20240714-143022"
+    );
+  }
+
+  /// Session ids are taken from `taken_at` and compared as moments, so the
+  /// round trip has to be exact — including the leap days and the new year,
+  /// which is where a hand-rolled calendar usually breaks.
+  #[test]
+  fn stamp_and_epoch_are_inverses() {
+    for secs in [
+      0,
+      1_720_967_422,
+      1_704_067_199, // 2023-12-31 23:59:59
+      1_704_067_200, // 2024-01-01 00:00:00
+      1_709_164_800, // 2024-02-29 00:00:00
+      1_709_251_199, // 2024-02-29 23:59:59
+      2_147_483_647, // 2038: the classic
+    ] {
+      let (date, time) = stamp_from_epoch(secs);
+      assert_eq!(
+        epoch_from_stamp(&date, &time),
+        Some(secs),
+        "{date}-{time}"
+      );
+    }
+    assert_eq!(
+      epoch_from_taken_at("20240714-143022"),
+      Some(1_720_967_422)
+    );
+  }
+
+  /// A stored stamp is data, not a promise: junk has to come back as `None`
+  /// rather than as a moment in 1970 or a panic.
+  #[test]
+  fn unparseable_stamps_are_none() {
+    for bad in [
+      "",
+      "20240714",
+      "2024071-",
+      "20240714-14302",
+      "20241332-000000", // month 13
+      "20240714-250000", // hour 25
+      "20240714-143070", // second 70
+      // Days a calendar does not have. These are the ones that would otherwise
+      // come back as a real moment a few days on, and land a photo on a phantom
+      // afternoon rather than outside the grouping.
+      "20240231-000000", // Feb 31, in a leap year at that
+      "20230229-000000", // Feb 29, not in a common year
+      "21000229-000000", // 2100 is divisible by 4 and not a leap year
+      "20240431-000000", // April has 30
+      "19691231-235959", // before the range the writer uses
+      "22010101-000000",
+      "20é4123-143022", // multibyte: no slice may straddle it
+      "abcdefgh-ijklmn",
+    ] {
+      assert_eq!(epoch_from_taken_at(bad), None, "{bad}");
+    }
   }
 }

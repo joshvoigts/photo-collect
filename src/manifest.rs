@@ -45,6 +45,62 @@ pub struct Record {
   pub error: Option<String>,
 }
 
+/// A photo's session is deliberately not mirrored on `Record`. It is derived
+/// from `taken_at` by `occasion::refresh` at the end of every run, and `upsert`
+/// is an `INSERT OR REPLACE` — so a row carrying an id through a re-ingest would
+/// be claiming the session of a timestamp it no longer has. Read it back with
+/// `occasion_rows`, write it with `set_occasions`.
+#[derive(Debug, Clone)]
+pub struct OccasionRow {
+  pub src_path: String,
+  pub taken_at: String,
+  pub mtime_ns: i64,
+  pub occasion_id: Option<String>,
+  /// Whether the photo is still in the library. Only placed photos are grouped;
+  /// rows that left are read for the sake of clearing the id they still carry.
+  pub placed: bool,
+}
+
+/// One session, as `photo-collect occasions` prints it: the aggregate over the
+/// rows that share an `occasion_id`, plus what those rows say.
+#[derive(Debug, Clone)]
+pub struct Session {
+  /// The session's start: the earliest photo's own `taken_at`, on the axis the
+  /// grouping ran on. It is spelled exactly like the JPEGs, which is why the
+  /// printed span starts here rather than at `MIN(taken_at)` — in a session that
+  /// mixes EXIF stamps with mtime stamps, the minimum is read off a different
+  /// clock and can name a time before the session began.
+  pub id: String,
+  pub photos: i64,
+  /// The latest `taken_at` in the session; a different date from the id's means
+  /// it ran past midnight.
+  ///
+  /// Read off each row's own clock, like the filenames are: in a session that
+  /// mixes EXIF with mtime stamps this can sit the library's offset away from
+  /// where the evening really ended, and `--refresh` is what reports that offset.
+  pub last: Option<String>,
+  /// Dominant categories over the session's rows, strongest first — the same
+  /// tally `stats` reads out of the answers, over fewer rows.
+  pub categories: Vec<(String, i64)>,
+  /// Output filenames, sorted the way the filenames sort. Leaving the library
+  /// clears a row's id, so nothing here is `gone` or vetoed — which is what makes
+  /// one name per row a fair claim after a refresh.
+  pub names: Vec<String>,
+}
+
+/// A page of sessions, with the totals a footer needs: `grouped` under `placed`
+/// is how an operator sees that half the library has timestamps that will not
+/// line up, and `sessions_total` is the whole behind the page — the difference
+/// between "there are 30 sessions" and "you are looking at 30 of 412".
+#[derive(Debug, Default)]
+pub struct SessionList {
+  pub sessions: Vec<Session>,
+  /// Sessions in the library, whatever `since` or `limit` did to the page.
+  pub sessions_total: i64,
+  pub placed: i64,
+  pub grouped: i64,
+}
+
 pub struct Stats {
   pub by_status: Vec<(String, i64)>,
   pub by_decision: Vec<(String, i64)>,
@@ -75,6 +131,7 @@ CREATE TABLE IF NOT EXISTS photos (
   out_path    TEXT,
   out_bytes   INTEGER NOT NULL DEFAULT 0,
   error       TEXT,
+  occasion_id TEXT,
   ingested_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS photos_status ON photos(status);
@@ -163,6 +220,24 @@ impl Manifest {
         ))?;
       }
     }
+    // Occasions are derived, so a database from before them is simply a library
+    // nothing has grouped yet: the column arrives NULL and the first refresh
+    // fills it in. It is not in the batch above because that batch runs before
+    // the column exists in an old database, and an index on a missing column is
+    // an error rather than a no-op.
+    let has_occasion: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = 'occasion_id'",
+            [],
+            |r| r.get(0),
+        )?;
+    if has_occasion == 0 {
+      conn.execute_batch(
+        "ALTER TABLE photos ADD COLUMN occasion_id TEXT;",
+      )?;
+    }
+    conn.execute_batch(
+      "CREATE INDEX IF NOT EXISTS photos_occasion ON photos(occasion_id);",
+    )?;
     // `rejected` was this state's name while only a human could reach it.
     // The folder and the meaning both widened, so the value follows.
     conn.execute_batch("UPDATE photos SET status = 'excluded' WHERE status = 'rejected';")?;
@@ -434,6 +509,143 @@ impl Manifest {
     };
     Ok(rows)
   }
+
+  /// Everything the occasion grouper reads: `(src_path, taken_at, mtime_ns)` for
+  /// rows that are placed **or** already carry a session id, and whether each is
+  /// still placed. The second half is what clears a photo that left the library
+  /// — dragged into `exclude/`, retired as `gone`, reprocessed and not yet put
+  /// back — instead of leaving it a member of an afternoon it has left. Those
+  /// rows are read and then ignored by the grouping itself: a photo you threw out
+  /// does not belong to the party, and it must not help reach `min_photos`.
+  ///
+  /// Rows with no `taken_at` are left out entirely: nothing can be derived from
+  /// them, and an id would be a guess wearing a timestamp.
+  pub fn occasion_rows(&self) -> Result<Vec<OccasionRow>> {
+    let conn = self.conn();
+    let mut stmt = conn.prepare(
+            "SELECT src_path, taken_at, mtime_ns, occasion_id, status = ?1 FROM photos \
+             WHERE taken_at IS NOT NULL AND (status = ?1 OR occasion_id IS NOT NULL)",
+        )?;
+    let rows = stmt
+      .query_map(params![STATUS_PLACED], |r| {
+        Ok(OccasionRow {
+          src_path: r.get(0)?,
+          taken_at: r.get(1)?,
+          mtime_ns: r.get(2)?,
+          occasion_id: r.get(3)?,
+          placed: r.get(4)?,
+        })
+      })?
+      .filter_map(|r| r.ok())
+      .collect();
+    Ok(rows)
+  }
+
+  /// Write computed session ids, in one transaction. Half a library grouped is
+  /// worse than none grouped: the next pass derives its offset from whatever is
+  /// there, so a refresh has to land whole or not at all.
+  pub fn set_occasions(
+    &self,
+    changes: &[(String, Option<String>)],
+  ) -> Result<()> {
+    let mut conn = self.conn();
+    let tx = conn.transaction()?;
+    for (src_path, occasion_id) in changes {
+      tx.execute(
+        "UPDATE photos SET occasion_id = ?1 WHERE src_path = ?2",
+        params![occasion_id, src_path],
+      )?;
+    }
+    tx.commit()?;
+    Ok(())
+  }
+
+  /// List sessions, newest first, at most `limit` of them.
+  ///
+  /// `since` is a prefix of a session id — `2024`, `202406`, `20240615` — and
+  /// ids are timestamps, so a plain string comparison is the date filter. A day
+  /// at most: an id has a `-` in the ninth place and `-` sorts before any digit,
+  /// so a longer prefix would sort after every session on the day it names
+  /// (`occasion::since_filter` is what cuts the value). An unbound `since`
+  /// compares a session id against itself, which is true for every row and costs
+  /// nothing.
+  ///
+  /// The two queries are on purpose: the aggregate picks and orders the page,
+  /// and only the sessions actually being printed pay for reading their
+  /// answers. At library size the first is the one that matters and it is the
+  /// indexed one.
+  pub fn sessions(
+    &self,
+    since: Option<&str>,
+    limit: usize,
+    category_min: f64,
+  ) -> Result<SessionList> {
+    let conn = self.conn();
+    let mut select = conn.prepare(
+            "SELECT occasion_id, COUNT(*), MAX(taken_at) FROM photos \
+             WHERE occasion_id IS NOT NULL AND occasion_id >= COALESCE(?1, occasion_id) \
+             GROUP BY occasion_id ORDER BY occasion_id DESC LIMIT ?2",
+        )?;
+    let heads: Vec<(String, i64, Option<String>)> = select
+      .query_map(params![since, limit as i64], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+      })?
+      .filter_map(|r| r.ok())
+      .collect();
+
+    let mut details = conn.prepare(
+      "SELECT out_path, answers FROM photos WHERE occasion_id = ?1 \
+             ORDER BY COALESCE(taken_at, ''), src_path",
+    )?;
+    let mut sessions = Vec::with_capacity(heads.len());
+    for (id, photos, last) in heads {
+      let rows: Vec<(Option<String>, Option<String>)> = details
+        .query_map(params![&id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .filter_map(|r| r.ok())
+        .collect();
+      let answers: Vec<String> =
+        rows.iter().filter_map(|(_, a)| a.clone()).collect();
+      // Filenames, not paths: one session came off one camera into one folder,
+      // so the folder is the part the id already says.
+      let names = rows
+        .iter()
+        .filter_map(|(p, _)| p.as_deref())
+        .map(|p| {
+          Path::new(p)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.to_string())
+        })
+        .collect();
+      sessions.push(Session {
+        id,
+        photos,
+        last,
+        categories: crate::decide::tally(&answers, category_min),
+        names,
+      });
+    }
+
+    // `grouped` under `placed` is the honest half of the footer: a library whose
+    // timestamps disagree about the timezone groups poorly, and that shows up
+    // only as photos belonging to no session at all. The session count is over
+    // the whole library, not the page, because `--limit` hides the total and a
+    // page of 30 out of 412 has to be able to say so.
+    let (placed, grouped, sessions_total) = conn.query_row(
+      "SELECT COUNT(*), COUNT(occasion_id), \
+             (SELECT COUNT(DISTINCT occasion_id) FROM photos \
+              WHERE occasion_id IS NOT NULL) \
+             FROM photos WHERE status = ?1",
+      params![STATUS_PLACED],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(SessionList {
+      sessions,
+      sessions_total,
+      placed,
+      grouped,
+    })
+  }
 }
 
 fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<Record> {
@@ -471,7 +683,9 @@ fn group_counts(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::config::Occasions;
   use crate::decide::Decision;
+  use crate::occasion;
 
   fn mem() -> Manifest {
     Manifest::open(Path::new(":memory:")).unwrap()
@@ -794,6 +1008,11 @@ mod tests {
       left.is_empty(),
       "a pre-question row claims no category: {left:?}"
     );
+    // `occasion_id` arrives the same way, and a database that old is simply a
+    // library nothing has grouped yet: reading it for the grouper works, and
+    // finds nothing, rather than failing on a missing column.
+    assert!(m.occasion_rows().unwrap().is_empty());
+    occasion::refresh(&m, &Occasions::default()).unwrap();
     drop(m);
     // Reopening is the same question twice over: the migration must not try to
     // add a column that is there or drop one that is not.

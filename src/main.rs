@@ -7,6 +7,7 @@ mod decide;
 mod decode;
 mod manifest;
 mod naming;
+mod occasion;
 mod phash;
 mod pipeline;
 mod walk;
@@ -92,6 +93,21 @@ enum Cmd {
     /// Only rows with this decision: keep, review, exclude, or undecided
     #[arg(long)]
     decision: Option<String>,
+  },
+  /// List the occasions: runs of photos that came off one camera in one
+  /// afternoon, grouped from capture times rather than asked of the model
+  Occasions {
+    /// Recompute the grouping from `taken_at` before listing it
+    #[arg(long)]
+    refresh: bool,
+    /// Only sessions starting on or after this date: `2024`, `202406`,
+    /// `2024-06-15`. A session is filtered by its day, so a time of day is
+    /// ignored rather than guessed at.
+    #[arg(long)]
+    since: Option<String>,
+    /// Maximum number of sessions (default 30, newest first)
+    #[arg(long)]
+    limit: Option<usize>,
   },
 }
 
@@ -332,8 +348,271 @@ fn main() -> Result<()> {
         );
       }
     }
+    Cmd::Occasions {
+      refresh,
+      since,
+      limit,
+    } => {
+      let cfg =
+        config::load(&config::config_path(cli.config.as_deref())?)?;
+      let m = Manifest::open(&config::state_path()?)?;
+      if refresh {
+        // A refresh writes, so it checks the two numbers it is about to group
+        // by first: a gap of zero would make every photo its own session and
+        // the run would look successful.
+        cfg.validate()?;
+        let r = occasion::refresh(&m, &cfg.occasions)?;
+        println!(
+          "grouped {} photos into {} sessions · {} rows changed{}",
+          r.photos,
+          r.sessions,
+          r.changed,
+          occasion::offset_note(r.offset, r.agreed)
+        );
+      }
+      // Echoed back in the error either way: a `--since` that matches nothing
+      // and a `--since` nobody typed have to look different, or the second one
+      // reads like a bug in the listing.
+      let since = since
+        .as_deref()
+        .map(|raw| occasion::since_filter(raw).map(|f| (raw, f)))
+        .transpose()?;
+      let limit = limit.unwrap_or(30);
+      let since_arg = since.as_ref().map(|(_, f)| f.as_str());
+      let list =
+        m.sessions(since_arg, limit, cfg.model.category_min)?;
+      if list.sessions.is_empty() {
+        println!(
+          "no sessions{}: a session is {} placed photos with no gap over {}",
+          match &since {
+            Some((raw, _)) => format!(" starting {raw} or later"),
+            None => String::new(),
+          },
+          cfg.occasions.min_photos,
+          occasion::fmt_gap(cfg.occasions.gap_hours),
+        );
+        println!(
+          "{} sessions · {} placed photos, {} of them grouped",
+          list.sessions_total, list.placed, list.grouped
+        );
+        // Only worth suggesting when nothing has ever been grouped: if the
+        // library has sessions and `--since` hid them, a refresh is advice about
+        // the wrong problem.
+        if list.sessions_total == 0 {
+          println!(
+            "`photo-collect occasions --refresh` groups what is placed now"
+          );
+        }
+        return Ok(());
+      }
+      // Padded to the widest category string on the page rather than to a fixed
+      // column: four of them plus a ` +2` runs past any fixed width, and the
+      // filenames are the part worth keeping lined up.
+      let categories: Vec<String> = list
+        .sessions
+        .iter()
+        .map(|s| dominant(&s.categories, 4))
+        .collect();
+      let cat_width = categories
+        .iter()
+        .map(|c| c.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(12);
+      for (s, categories) in list.sessions.iter().zip(&categories) {
+        println!("{}", session_line(s, categories, cat_width));
+      }
+      // `grouped` of `placed` is the number to watch: photos that join no
+      // session are the ones whose timestamps disagree about the timezone, or
+      // that really were taken on a quiet Tuesday. The session count is the
+      // whole library's, so a page of 30 says what it is a page of.
+      println!(
+        "\n{} sessions · {} of {} placed photos grouped · gap {} · min {} photos{}",
+        list.sessions_total,
+        list.grouped,
+        list.placed,
+        occasion::fmt_gap(cfg.occasions.gap_hours),
+        cfg.occasions.min_photos,
+        if list.sessions.len() == limit {
+          format!(" · newest {limit}, --limit for more")
+        } else {
+          String::new()
+        }
+      );
+    }
   }
   Ok(())
+}
+
+/// One session as a line: id, how many, when it ran, what the photos in it are
+/// of, and the filenames inside the folder.
+///
+/// The span starts at the id because the id *is* the start — the session's first
+/// photo, spelled as its file was named. `MIN(taken_at)` would be the other
+/// choice, and in a session that mixes EXIF stamps with mtime stamps it names a
+/// time on the wrong clock, sometimes before the session began.
+fn session_line(
+  s: &manifest::Session,
+  categories: &str,
+  cat_width: usize,
+) -> String {
+  let files = match (s.names.first(), s.names.last()) {
+    (Some(first), Some(last)) if s.names.len() > 4 => {
+      format!("{first} .. {last}")
+    }
+    _ => s.names.join(" "),
+  };
+  let id = s.id.as_str();
+  format!(
+    "{:<16} {:>5} photos  {:<14}  {:<cat_width$}  {}",
+    s.id,
+    s.photos,
+    format!("{}→{}", when(id, Some(id)), when(id, s.last.as_deref())),
+    categories,
+    if files.is_empty() {
+      "-".to_string()
+    } else {
+      files
+    },
+  )
+}
+
+/// `14:30` for a photo on the day its session id names, `06-16 02:10` for one
+/// after midnight: a session that ran into the next day should say so rather
+/// than look like it happened twice.
+fn when(id: &str, taken_at: Option<&str>) -> String {
+  let Some((date, time)) = taken_at.and_then(|t| t.split_once('-'))
+  else {
+    return "?".to_string();
+  };
+  let clock = match (time.get(0..2), time.get(2..4)) {
+    (Some(h), Some(m)) => format!("{h}:{m}"),
+    _ => "--:--".to_string(),
+  };
+  match (id.split('-').next(), date.get(4..6), date.get(6..8)) {
+    (Some(id_date), Some(mo), Some(d)) if id_date != date => {
+      format!("{mo}-{d} {clock}")
+    }
+    _ => clock,
+  }
+}
+
+/// The session's categories, strongest first, cut where the line stops being
+/// readable and the remainder counted rather than dropped.
+fn dominant(categories: &[(String, i64)], max: usize) -> String {
+  let head: Vec<&str> = categories
+    .iter()
+    .take(max)
+    .map(|(id, _)| id.as_str())
+    .collect();
+  if head.is_empty() {
+    return "no categories yet".to_string();
+  }
+  let rest = categories.len() - head.len();
+  format!(
+    "{}{}",
+    head.join(","),
+    if rest > 0 {
+      format!(" +{rest}")
+    } else {
+      String::new()
+    }
+  )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_session_that_ran_past_midnight_says_so() {
+    assert_eq!(
+      when("20240615-230000", Some("20240615-234000")),
+      "23:40"
+    );
+    assert_eq!(
+      when("20240615-230000", Some("20240616-002000")),
+      "06-16 00:20"
+    );
+    // A row that never got a timestamp is a hole in the span, not a crash and
+    // not a silent `00:00`; a half-written one shows the gap rather than a time
+    // that was never in the file.
+    assert_eq!(when("20240615-230000", None), "?");
+    assert_eq!(when("20240615-230000", Some("20240615")), "?");
+    assert_eq!(when("20240615-230000", Some("20240615-1")), "--:--");
+    // The id reads as the start of its own span, which is what the line uses it
+    // for: it is the session's first photo, not a value aggregated over rows.
+    assert_eq!(
+      when("20240615-230000", Some("20240615-230000")),
+      "23:00"
+    );
+  }
+
+  /// The span starts at the id, and the filenames start in the same column
+  /// whatever a session's categories happen to be called.
+  #[test]
+  fn a_line_starts_at_its_id_and_lines_up_with_the_next() {
+    let session = |categories: &[&str]| manifest::Session {
+      id: "20240615-180000".into(),
+      photos: 5,
+      last: Some("20240615-184000".into()),
+      categories: categories
+        .iter()
+        .map(|c| (c.to_string(), 3))
+        .collect(),
+      names: vec![
+        "20240615-134500.jpg".into(),
+        "20240615-180000.jpg".into(),
+        "20240615-182000.jpg".into(),
+        "20240615-183000.jpg".into(),
+        "20240615-184000.jpg".into(),
+      ],
+    };
+    let short = session(&["portrait"]);
+    let long = session(&[
+      "portrait",
+      "occasion",
+      "food",
+      "architecture",
+      "urban",
+    ]);
+    let (a, b) = (
+      dominant(&short.categories, 4),
+      dominant(&long.categories, 4),
+    );
+    let width = a.chars().count().max(b.chars().count());
+    let line_a = session_line(&short, &a, width);
+    let line_b = session_line(&long, &b, width);
+    // 18:00, the id's own clock — not 13:45, which is where the scanned print in
+    // the same session sits and which would read as a session starting before it
+    // began.
+    assert!(line_a.contains("18:00→18:40"), "{line_a}");
+    assert_eq!(
+      line_a.find("20240615-134500"),
+      line_b.find("20240615-134500"),
+      "the filenames line up: {line_a}\n{line_b}"
+    );
+    assert!(
+      line_b.contains(" +1"),
+      "the fifth category is counted, not dropped: {line_b}"
+    );
+  }
+
+  #[test]
+  fn categories_are_cut_where_the_line_stops_being_readable() {
+    let cats = |ids: &[&str]| -> Vec<(String, i64)> {
+      ids.iter().map(|id| (id.to_string(), 1)).collect()
+    };
+    assert_eq!(dominant(&[], 4), "no categories yet");
+    assert_eq!(
+      dominant(&cats(&["portrait", "food"]), 4),
+      "portrait,food"
+    );
+    assert_eq!(
+      dominant(&cats(&["a", "b", "c", "d", "e", "f"]), 4),
+      "a,b,c,d +2"
+    );
+  }
 }
 
 /// The decision and the questions behind it, e.g. `exclude(blur)`.
