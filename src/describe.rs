@@ -5,7 +5,14 @@
 //! tokens, and no way to say anything that is not one of those sixteen. A caption
 //! needs a vision-language model with a generative head (`[describe].url`, e.g.
 //! `lfm-vl`), served by the same `llama-server` binary on its ordinary
-//! OpenAI-compatible `/v1/chat/completions`.
+//! OpenAI-compatible endpoint.
+//!
+//! So what is left here is a prompt and a parser. The request, the retries, and
+//! the stripping of provenance that makes a photo safe to send anywhere all live
+//! behind [`crate::model::Writer`], which this module is handed — the same shape
+//! [`crate::occasion`] uses for the naming pass, and for the same reason: whether
+//! a caption is *true of the photo* is a question about these two lines, and
+//! nothing about a caption should need a port to be tested.
 //!
 //! The purpose is **accessibility first**: alt text for a screen reader, and a
 //! sentence that survives a photo being emailed somewhere its filename cannot
@@ -25,17 +32,14 @@
 //! and a run that is killed resumes where it stopped.
 
 use crate::config::Describe;
-use crate::decide;
 use crate::manifest::{CaptionCounts, Manifest};
+use crate::model::{Prompt, Writer};
 use crate::provenance;
 use anyhow::{anyhow, bail, Context, Result};
-use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
-use ureq::Agent;
 
 /// The caption prompt, fixed in the binary.
 ///
@@ -67,10 +71,6 @@ pub const PROMPT: &str = concat!(
   "LANDMARK: <one recognisable landmark in the frame, or none>",
 );
 
-/// Ceiling on what one generation may write into the manifest — the reason for
-/// the number, and what a reply past it does, are in `request`.
-const MAX_TOKENS: u32 = 128;
-
 /// One generated caption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caption {
@@ -81,96 +81,22 @@ pub struct Caption {
   pub landmark: Option<String>,
 }
 
-/// Ask the vision-language model about one JPEG. One request, two lines back.
-pub fn caption(
-  agent: &Agent,
-  url: &str,
-  model: &str,
-  jpeg: &[u8],
-) -> Result<Caption> {
-  let body = request(model, jpeg)?;
-  let resp = decide::post_json(
-    agent,
-    url,
-    "chat/completions",
-    &body,
-    "caption",
-  )?;
-  let reply = content(&resp).ok_or_else(|| {
-    anyhow!(
-      "response has no message content: {}",
-      decide::brief(&resp)
-    )
-  })?;
+/// Ask the writer about one JPEG. One request, two lines back.
+///
+/// All of what is left here is the two halves of one sentence: the prompt that
+/// asks for them, and the parser that reads them out of whatever shape the reply
+/// arrived in. The request, the retries, and the stripping of provenance that makes
+/// the prompt safe to send at all are [`crate::model`]'s — which is the same
+/// division [`crate::occasion`] uses, and for the same reason: the interesting
+/// thing about a caption is what it claims, not how it was posted.
+pub fn caption(writer: &dyn Writer, jpeg: &[u8]) -> Result<Caption> {
+  let reply = writer.say(&Prompt::image(PROMPT, jpeg)?)?;
   parse(&reply).ok_or_else(|| {
     anyhow!(
       "the model returned no description: {}",
       brief_text(&reply)
     )
   })
-}
-
-/// The body sent to `/v1/chat/completions`, built apart from the request so the
-/// shape can be asserted: a wrong part name or an image in the wrong place is a
-/// 400 on every single photo, which is the class of mistake that should not have
-/// to be discovered by a run.
-///
-/// Provenance comes off here, on the way out. The caption pass is the one that
-/// reads its bytes off `out_path` rather than out of the encoder, and a stamped
-/// file is exactly what is sitting there — so without this the rule the plan opens
-/// with would leak through `--describe` the first time captions ran, and worse,
-/// `ImageDescription` would hold the *previous* caption and hand the model its own
-/// old answer to copy.
-fn request(model: &str, jpeg: &[u8]) -> Result<Value> {
-  use base64::{engine::general_purpose::STANDARD, Engine as _};
-  let jpeg = provenance::strip_app1(jpeg)
-    .context("stripping provenance from the caption request")?;
-  let b64 = STANDARD.encode(&*jpeg);
-  Ok(json!({
-    // Required by llama-server's OpenAI-compatible layer, like the decision
-    // request's.
-    "model": model,
-    // Greedy. `PROMPT` is a const and the sampling is not random either, so the
-    // same bytes give the same caption: that is what makes `--re-describe`
-    // comparable run to run rather than a fresh roll each time. Liquid's own
-    // guidance for the VL models is temperature 0.1, which is this behaviour with
-    // the dice left in.
-    "temperature": 0.0,
-    // A description is 15 to 25 words and a landmark is three, so this is room
-    // for both with a model that likes full stops — and a ceiling on what one
-    // runaway generation can write into the manifest. Past it the reply is
-    // truncated, fails to parse, and is counted as a failure rather than stored.
-    "max_tokens": MAX_TOKENS,
-    "stream": false,
-    "messages": [{
-      "role": "user",
-      // llama.cpp's multimodal chat format: the image part goes *before* the
-      // text that refers to it.
-      "content": [
-        {
-          "type": "image_url",
-          "image_url": { "url": format!("data:image/jpeg;base64,{b64}") },
-        },
-        { "type": "text", "text": PROMPT },
-      ],
-    }],
-  }))
-}
-
-/// The reply's text. Usually a string; some OpenAI-compatible servers hand back
-/// the content parts array instead, and joining them is three lines rather than a
-/// photo that looks like it cannot be captioned.
-pub(crate) fn content(resp: &Value) -> Option<String> {
-  let content = &resp["choices"][0]["message"]["content"];
-  match content {
-    Value::String(s) => Some(s.clone()),
-    Value::Array(parts) => {
-      let text: Vec<&str> =
-        parts.iter().filter_map(|p| p["text"].as_str()).collect();
-      Some(text.join(" "))
-    }
-    _ => None,
-  }
 }
 
 /// A reply quoted into an error message shortened rather than in full, so one
@@ -570,27 +496,6 @@ where
   })
 }
 
-/// The writing model's transport, shared by both passes that use it — captions
-/// over the keepers and labels over the sessions.
-///
-/// Patient because everything this agent talks to generates: a caption is tens of
-/// tokens, and with `[describe].workers` requests sharing one inference slot a
-/// request waits behind its neighbours before it starts. A zero-token decision read
-/// needs none of this; a queue of generations needs all of it. A session label is a
-/// short generation, and short requests still queue behind long ones on the same
-/// server, so it inherits the same patience rather than carrying its own.
-pub(crate) fn agent() -> Agent {
-  Agent::new_with_config(
-    Agent::config_builder()
-      .http_status_as_error(false)
-      .timeout_connect(Some(Duration::from_secs(15)))
-      .timeout_send_body(Some(Duration::from_secs(120)))
-      .timeout_recv_response(Some(Duration::from_secs(900)))
-      .timeout_recv_body(Some(Duration::from_secs(900)))
-      .build(),
-  )
-}
-
 /// Describe every keeper that has never been described — or, with `all`, every
 /// keeper at all, which is `--re-describe` and the way a changed prompt reaches a
 /// library captioned under the old one.
@@ -604,12 +509,10 @@ pub(crate) fn agent() -> Agent {
 /// worth eight requests and an error, not the library.
 pub fn run(
   manifest: &Manifest,
+  writer: &dyn Writer,
   cfg: &Describe,
   all: bool,
 ) -> Result<Pass> {
-  let url = cfg.url.as_deref().context(
-    "no description model: set [describe].url, or drop --describe",
-  )?;
   let targets = manifest.caption_targets(all)?;
   let counts = manifest.caption_counts()?;
   if targets.is_empty() {
@@ -622,16 +525,12 @@ pub fn run(
     });
   }
 
-  let agent = agent();
-
   // The pool's whole job, one keeper at a time: read the JPEG we wrote, ask for
   // a caption, put it in the file, put it on the row. Failures are reported here
   // rather than returned, because one unreadable photo is not a reason to stop the
   // pass — only `give_up` is. The file is written inside `describe_one`, ahead of
   // the column, so a failure between the two re-pays a generation rather than
   // losing a caption.
-  let url = url.to_string();
-  let model = cfg.name.clone();
   let workers = cfg.workers.min(targets.len());
   // Not a fourth `Outcome`: the queue's three states are about the row and the
   // generation, and whether the *file* changed is a fact about the JPEG beside
@@ -640,7 +539,7 @@ pub fn run(
   // numbers and the counts a pass prints still add up to the keepers it worked on.
   let unchanged = AtomicUsize::new(0);
   let drained = drain(targets, workers, |target| {
-    match describe_one(&agent, &url, &model, &target.out_path) {
+    match describe_one(writer, &target.out_path) {
       Ok(out) => {
         let rewrote = out.rewrote;
         note_packet(&target.out_path, &out.rest);
@@ -683,6 +582,10 @@ pub fn run(
   // and the pass merely got out of its own way. Nothing is claimed here that the
   // counters printed above don't support.
   if give_up(drained.described, drained.failed) {
+    // Echoed, not checked: whoever built `writer` is the one that refuses a run
+    // asking for captions with no model that can write them, and the address is
+    // still the first thing an operator needs to see when nothing answered.
+    let url = cfg.url.as_deref().unwrap_or("(unset)");
     bail!(
       "nothing could be described: {} keepers failed and none \
        succeeded. Check [describe].url ({url}) — it has to be a \
@@ -712,11 +615,11 @@ pub fn run(
 ///
 /// Those bytes are stamped, so two things follow, and they are the reason this
 /// function does more than ask a question. The packet has to come *off* before the
-/// request — which is `request`'s job, not this one, because the invariant belongs
-/// to the thing that builds a request rather than to whoever happened to read a
-/// file — and the caption has to go back *in*, merged with what the file already
-/// said, or the most expensive fact in the library lives in one database nobody can
-/// read without the tool.
+/// request — which [`Prompt`]'s constructor does, not this function, because the
+/// invariant belongs to the type a request is built from rather than to whoever
+/// happened to read a file — and the caption has to go back *in*, merged with what
+/// the file already said, or the most expensive fact in the library lives in one
+/// database nobody can read without the tool.
 ///
 /// The file lands before the caller writes the `alt` column, and that order is the
 /// point: a run killed in between costs one re-paid generation on the next pass,
@@ -731,15 +634,13 @@ pub fn run(
 /// same bytes, so "same bytes" is the honest test of "nothing to say", and the one
 /// that cannot be fooled by a caption that merely looks the same length.
 fn describe_one(
-  agent: &Agent,
-  url: &str,
-  model: &str,
+  writer: &dyn Writer,
   out_path: &str,
 ) -> Result<Described> {
   let path = Path::new(out_path);
   let jpeg = std::fs::read(path)
     .with_context(|| format!("reading {}", path.display()))?;
-  let shot = caption(agent, url, model, &jpeg)?;
+  let shot = caption(writer, &jpeg)?;
   let alt = shot.alt.clone();
   let (stamped, rest) =
     provenance::restamp(&jpeg, |prov| prov.alt = Some(alt))
@@ -788,10 +689,11 @@ mod tests {
   use super::*;
   use crate::decide::Decision;
   use crate::manifest::{Record, STATUS_PLACED};
-  use crate::provenance::Identity;
+  use crate::model::Http;
   use exif::{In, Reader, Tag, Value as ExifValue};
   use std::io::{Cursor, ErrorKind};
   use std::net::{TcpListener, TcpStream};
+  use std::time::Duration;
 
   /// The prompt is the whole safety argument for storing a sentence about
   /// someone's family, so the three refusals are asserted, not assumed.
@@ -1026,100 +928,6 @@ mod tests {
     assert_eq!(shown.chars().count(), 201);
     assert!(shown.ends_with('…'));
     assert_eq!(brief_text("short"), "short");
-  }
-
-  /// The reply's text is sometimes an array of parts rather than a string, and
-  /// both are a server answering correctly.
-  #[test]
-  fn the_content_part_or_the_content_array_are_both_an_answer() {
-    let plain =
-      json!({"choices": [{"message": {"content": "A dog."}}]});
-    assert_eq!(content(&plain).as_deref(), Some("A dog."));
-    let parts = json!({"choices": [{"message": {"content": [
-        {"type": "text", "text": "A dog."},
-        {"type": "text", "text": "It is wet."},
-    ]}}]});
-    assert_eq!(content(&parts).as_deref(), Some("A dog. It is wet."));
-    let empty = json!({"choices": [{"message": {}}]});
-    assert_eq!(content(&empty), None);
-  }
-
-  /// What the request has to get right for llama.cpp's multimodal endpoint, and
-  /// what it has to get wrong for every photo in the run to fail: the image
-  /// travels as a data URL, and it goes before the text that refers to it.
-  #[test]
-  fn the_request_puts_the_image_before_the_question() {
-    let jpeg = crate::provenance::fake_jpeg();
-    let body = request("lfm-vl", &jpeg).unwrap();
-    assert_eq!(body["model"], "lfm-vl");
-    let parts = body["messages"][0]["content"]
-      .as_array()
-      .expect("typed content parts")
-      .clone();
-    assert_eq!(parts.len(), 2);
-    assert_eq!(parts[0]["type"], "image_url");
-    let want =
-      format!("data:image/jpeg;base64,{}", base64_encode(&jpeg));
-    let got = parts[0]["image_url"]["url"]
-      .as_str()
-      .expect("a data url the server can decode");
-    // The JPEG itself, inline: a path is not something a server on another box
-    // can read.
-    assert_eq!(got, want);
-    assert_eq!(parts[1]["type"], "text");
-    assert_eq!(parts[1]["text"], PROMPT);
-    // Greedy, and bounded: both of these are what make a caption comparable
-    // between runs instead of a fresh roll each time.
-    assert_eq!(body["temperature"], 0.0);
-    assert_eq!(body["max_tokens"], MAX_TOKENS);
-    assert_eq!(body["stream"], false);
-  }
-
-  /// The half of the invariant `--describe` would have broken two steps after it
-  /// was written: the captioner reads its bytes off `out_path`, and `out_path` is a
-  /// stamped file. So what reaches the model has to be the photo — not where it
-  /// came from, and not the caption it wrote last time, which now lives in
-  /// `ImageDescription` for a screen reader.
-  #[test]
-  fn the_caption_request_carries_no_provenance() {
-    let prov = provenance::Provenance {
-      sha256: Some("a".repeat(64)),
-      alt: Some("Two people lean on a railing.".into()),
-      identity: Identity::Plain(
-        "/photos/source-c/DSC_0412.CR3".into(),
-      ),
-      ..Default::default()
-    };
-    let unstamped = provenance::fake_jpeg();
-    let block = prov.to_exif().unwrap();
-    let stamped =
-      provenance::splice_app1(&unstamped, &block.tiff).unwrap();
-
-    let body = request("lfm-vl", &stamped).unwrap();
-    let url = body["messages"][0]["content"][0]["image_url"]["url"]
-      .as_str()
-      .expect("a data url");
-    let sent = base64_decode(
-      url.strip_prefix("data:image/jpeg;base64,").unwrap(),
-    );
-    assert_eq!(sent, unstamped, "the photo, and only the photo");
-    let marker = b"Exif\0\0";
-    assert!(
-      !sent.windows(marker.len()).any(|w| w == marker),
-      "and no packet in what leaves the machine"
-    );
-  }
-
-  fn base64_encode(bytes: &[u8]) -> String {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    STANDARD.encode(bytes)
-  }
-
-  fn base64_decode(text: &str) -> Vec<u8> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    STANDARD
-      .decode(text)
-      .expect("base64 the server could decode")
   }
 
   /// The line the operator reads to decide whether to let the pass run
@@ -1482,7 +1290,14 @@ mod tests {
         workers: 2,
         ..Default::default()
       };
-      let err = run(&m, &cfg, false).unwrap_err().to_string();
+      let err = run(
+        &m,
+        &Http::writing(cfg.url.as_deref().unwrap(), &cfg.name),
+        &cfg,
+        false,
+      )
+      .unwrap_err()
+      .to_string();
       finish.store(true, Ordering::Relaxed);
       err
     });
@@ -1578,7 +1393,12 @@ mod tests {
         workers: 1,
         ..Default::default()
       };
-      let pass = run(&m, &cfg, false);
+      let pass = run(
+        &m,
+        &Http::writing(cfg.url.as_deref().unwrap(), &cfg.name),
+        &cfg,
+        false,
+      );
       finish.store(true, Ordering::Relaxed);
       pass
     })

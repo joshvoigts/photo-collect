@@ -181,8 +181,8 @@ pub struct CaptionTarget {
   pub src_path: String,
   /// The JPEG we wrote, not the original: it is already resized and oriented,
   /// which is what lets a backfill run without the source tree. It is stamped
-  /// now, so the request builder strips the packet back off — see
-  /// `describe::request`.
+  /// now, so the request type takes the packet back off — see
+  /// `crate::model::Prompt`.
   pub out_path: String,
 }
 
@@ -1515,7 +1515,7 @@ impl Manifest {
   /// every keeper, which is how a changed prompt reaches a library that was
   /// captioned under the old one. Note that the JPEG is what is read, not the
   /// original — the output is already resized and oriented, so a backfill never
-  /// needs the source tree. It is stamped, so `describe::request` takes the
+  /// needs the source tree. It is stamped, so `crate::model::Prompt` takes the
   /// packet off before the bytes go anywhere.
   pub fn caption_targets(
     &self,

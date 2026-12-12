@@ -1,7 +1,19 @@
-use anyhow::{anyhow, Context, Result};
+//! The sixteen questions, and the arithmetic that turns sixteen probabilities
+//! into one folder.
+//!
+//! Nothing here talks to a server. The questions are data, the answers are a map,
+//! and what sits between them — [`classify`], [`reasons`], [`explain`] — is
+//! arithmetic over numbers with a name attached, which is why every rule in this
+//! file has a test and why none of them needs a port. Asking is `model`'s job: it
+//! is handed [`questions`] to put in a request, and hands a reply back to
+//! [`parse_answers`].
+//!
+//! The one thing to keep out of this file is an opinion about what a photo should
+//! be. A question describes; only `[model] exclude_categories` discards.
+
+use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 /// What the answer is about. A **category** describes the photo — it is the
 /// metadata a human browses. A **condition** judges the photo itself, and is
@@ -202,6 +214,19 @@ impl Answers {
     self.0.insert(id.to_string(), p);
   }
 
+  /// The answers a fake model gives: the questions named, everything else never
+  /// asked. Test-only, and enough to place a photo — `classify` reads the excluded
+  /// questions and the ones with no number, and nothing else — which is what lets
+  /// a scenario say *"a blur"* instead of describing sixteen probabilities.
+  #[cfg(test)]
+  pub(crate) fn named(pairs: &[(&'static str, f64)]) -> Answers {
+    let mut out = Answers::default();
+    for (id, p) in pairs {
+      out.insert(id, *p);
+    }
+    out
+  }
+
   /// The answers to the questions named in `exclude`, in question order: the
   /// only numbers the decision reads. An id that is not a question contributes
   /// nothing, and config validation rejects those at startup, so by here the
@@ -286,8 +311,9 @@ impl Answers {
 }
 
 /// Turn the probabilities in a `/v1/systemone` response into `Answers`, in the
-/// order the questions were sent.
-fn parse_answers(resp: &Value) -> Result<Answers> {
+/// order the questions were sent. Called by [`crate::model`]: reading a response
+/// is arithmetic over the questions, not a fact about sockets.
+pub(crate) fn parse_answers(resp: &Value) -> Result<Answers> {
   let mut out = Answers::default();
   for q in QUESTIONS {
     let p =
@@ -520,8 +546,9 @@ pub fn tally(rows: &[String], min: f64) -> Vec<(String, i64)> {
 }
 
 /// The questions as the endpoint wants them: `noul` throughout, each with the
-/// criteria that pin down what yes and no mean for a small model.
-fn questions() -> Value {
+/// criteria that pin down what yes and no mean for a small model. Rendered here
+/// because they are this file's data; [`crate::model`] is the one that sends them.
+pub(crate) fn questions() -> Value {
   let mut out = Map::new();
   for q in QUESTIONS {
     out.insert(
@@ -534,161 +561,6 @@ fn questions() -> Value {
     );
   }
   Value::Object(out)
-}
-
-/// How many times to ask about one photo before giving up on it.
-const ATTEMPTS: u32 = 3;
-
-/// A failed attempt: what to show the operator, and whether asking again could
-/// plausibly help.
-struct Failure {
-  message: String,
-  worth_retrying: bool,
-}
-
-/// One request is one read per question, so a retry is cheap and a dropped photo
-/// is not. A 4xx is our payload's fault and will fail identically, so only
-/// trouble (no answer at all), 429 and 5xx are worth another go.
-fn retryable(status: Option<u16>) -> bool {
-  match status {
-    None => true,
-    Some(429) => true,
-    Some(status) => (500..600).contains(&status),
-  }
-}
-
-fn retry_now(err: &str, attempt: u32, what: &str) {
-  eprintln!(
-    "{what} request failed (attempt {attempt}/{ATTEMPTS}): {err}; retrying"
-  );
-  std::thread::sleep(Duration::from_secs(u64::from(attempt)));
-}
-
-/// The status is read here rather than by ureq's `http_status_as_error`, which
-/// reports the bare code: when the server rejects a photo it says why in the
-/// body ("image too large", "unknown question"), and that sentence is the only
-/// thing that makes a per-photo error actionable.
-fn post(
-  agent: &ureq::Agent,
-  endpoint: &str,
-  body: &Value,
-) -> Result<Value, Failure> {
-  let transport = |e: ureq::Error| Failure {
-    message: e.to_string(),
-    worth_retrying: retryable(None),
-  };
-  let mut resp =
-    agent.post(endpoint).send_json(body).map_err(transport)?;
-  let status = resp.status().as_u16();
-  if status >= 400 {
-    let detail = resp.body_mut().read_to_string().unwrap_or_default();
-    let detail = detail.trim();
-    let mut shown: String = detail.chars().take(400).collect();
-    if detail.chars().count() > 400 {
-      shown.push('…');
-    }
-    let message = if shown.is_empty() {
-      format!("http status: {status}")
-    } else {
-      format!("http status: {status}: {shown}")
-    };
-    return Err(Failure {
-      message,
-      worth_retrying: retryable(Some(status)),
-    });
-  }
-  // Only a 2xx body reaches here, so a failure is a truncated read rather
-  // than a rejected request.
-  resp.body_mut().read_json::<Value>().map_err(transport)
-}
-
-/// `[model].url` and `[describe].url` are the server's base URL, but pasting
-/// llama-server's OpenAI-compatible `/v1` prefix along with it is an easy mistake
-/// and a costly one: every photo in the run comes back 404, because the path
-/// built here is `{base}/v1/{path}`. Accepting both spellings costs three lines,
-/// and both endpoints (`systemone` for the decision model, `chat/completions` for
-/// the one that writes) go through it, so neither can forget to.
-pub(crate) fn endpoint(url: &str, path: &str) -> String {
-  let mut base = url.trim_end_matches('/');
-  while let Some(stripped) = base.strip_suffix("/v1") {
-    base = stripped;
-  }
-  format!("{base}/v1/{path}")
-}
-
-/// POST one JSON body and read one JSON reply, with the retry policy: trouble
-/// (no answer at all), 429 and 5xx are tried up to `ATTEMPTS` times, a 4xx is our
-/// payload's fault and will fail identically, so the operator hears about it once
-/// per photo instead of three times.
-///
-/// Shared by both models on purpose. The retry rule is a fact about HTTP and a
-/// stalled inference box, not a fact about decision-making versus captioning, and
-/// the two runs are otherwise slow enough that a divergent policy would go unseen
-/// for a library's worth of photos. `what` labels the retry line, so "model
-/// request failed" and "caption request failed" stay tellable apart in a log that
-/// interleaves them.
-pub(crate) fn post_json(
-  agent: &ureq::Agent,
-  url: &str,
-  path: &str,
-  body: &Value,
-  what: &str,
-) -> Result<Value> {
-  let endpoint = endpoint(url, path);
-  let mut attempt = 1u32;
-  loop {
-    match post(agent, &endpoint, body) {
-      Ok(v) => return Ok(v),
-      Err(f) if attempt < ATTEMPTS && f.worth_retrying => {
-        retry_now(&f.message, attempt, what);
-        attempt += 1;
-      }
-      Err(f) => {
-        return Err(
-          anyhow!(f.message).context(format!("POST {endpoint}")),
-        )
-      }
-    }
-  }
-}
-
-/// Ask the decision model about one JPEG. One request, one read per question,
-/// zero output tokens.
-pub fn ask(
-  agent: &ureq::Agent,
-  url: &str,
-  model: &str,
-  jpeg: &[u8],
-) -> Result<Answers> {
-  let body = body(model, jpeg)?;
-  let resp = post_json(agent, url, "systemone", &body, "model")?;
-  parse_answers(&resp)
-}
-
-/// The body sent to `/v1/systemone`, built apart from the request so its shape can
-/// be asserted — a wrong part name is a 400 on every single photo.
-///
-/// It is also where provenance comes off. `[model].url` is an arbitrary http(s) URL
-/// and a source path is the least shareable thing this tool writes, so the
-/// stripping lives here rather than at every call site: a caller cannot forget a
-/// step that does not exist. The bytes `encode_jpeg` hands `ask` were never stamped
-/// — the packet goes in on the way to disk — so today this is a no-op, and it is
-/// what keeps that true the week the encoder learns to carry metadata.
-fn body(model: &str, jpeg: &[u8]) -> Result<Value> {
-  use base64::{engine::general_purpose::STANDARD, Engine as _};
-  let jpeg = crate::provenance::strip_app1(jpeg)
-    .context("stripping provenance from the decision request")?;
-  let b64 = STANDARD.encode(&*jpeg);
-  Ok(json!({
-    // Required by llama-server's OpenAI-compatible layer, which rejects a
-    // request without it even though the value is never used.
-    "model": model,
-    // `lfm2-d1` — the architecture d1-2B serves as — is the one the endpoint
-    // allows a null state for: the image is the whole state.
-    "state": null,
-    "images": [format!("data:image/jpeg;base64,{b64}")],
-    "questions": questions(),
-  }))
 }
 
 #[cfg(test)]
@@ -1070,76 +942,6 @@ mod tests {
         ("portrait".to_string(), 1)
       ],
       "most common first, ties alphabetical"
-    );
-  }
-
-  #[test]
-  fn endpoint_accepts_a_base_url_or_a_v1_url() {
-    assert_eq!(
-      endpoint("http://192.0.2.50:8080", "systemone"),
-      "http://192.0.2.50:8080/v1/systemone"
-    );
-    assert_eq!(
-      endpoint("http://localhost:8080/v1/", "systemone"),
-      "http://localhost:8080/v1/systemone"
-    );
-    // The captioner is a second endpoint on the same base, and the trailing
-    // `/v1` mistake is made per URL the operator pastes, not per endpoint.
-    assert_eq!(
-      endpoint("http://localhost:8080/v1", "chat/completions"),
-      "http://localhost:8080/v1/chat/completions"
-    );
-  }
-
-  #[test]
-  fn only_trouble_is_worth_retrying() {
-    assert!(retryable(None));
-    assert!(retryable(Some(429)));
-    assert!(retryable(Some(503)));
-    assert!(!retryable(Some(400)));
-    assert!(!retryable(Some(404)));
-  }
-
-  /// The preamble's invariant reduced to one assertion, and the only thing
-  /// standing between a config change and thirty thousand source paths leaving the
-  /// machine: the bytes that go into the request are the bytes the encoder produced,
-  /// with no EXIF packet in them. `provenance::strip_app1` is what keeps that true,
-  /// and it runs here because a request builder is the last place a caller cannot
-  /// skip it.
-  #[test]
-  fn the_decision_request_carries_no_provenance() {
-    use crate::provenance::{self, Identity};
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let unstamped = provenance::fake_jpeg();
-    let prov = provenance::Provenance {
-      sha256: Some("a".repeat(64)),
-      taken: Some("20240714-143022".into()),
-      identity: Identity::Plain(
-        "/photos/source-c/DSC_0412.CR3".into(),
-      ),
-      ..Default::default()
-    };
-    let block = prov.to_exif().unwrap();
-    let stamped =
-      provenance::splice_app1(&unstamped, &block.tiff).unwrap();
-    assert_ne!(stamped, unstamped, "it does have a packet");
-
-    let body = body("d1-2B", &stamped).unwrap();
-    let data = body["images"][0]
-      .as_str()
-      .expect("one image")
-      .strip_prefix("data:image/jpeg;base64,")
-      .expect("a data url")
-      .to_string();
-    let sent = STANDARD.decode(data).unwrap();
-    assert_eq!(
-      sent, unstamped,
-      "exactly the bytes today's request carries"
-    );
-    let marker = b"Exif\0\0";
-    assert!(
-      !sent.windows(marker.len()).any(|w| w == marker),
-      "and nothing else's, either"
     );
   }
 }

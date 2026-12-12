@@ -1,6 +1,6 @@
 use crate::cluster;
 use crate::config::{Config, NearPolicy};
-use crate::decide::{self, Decision};
+use crate::decide::{self, Answers, Criteria, Decision};
 use crate::decode;
 use crate::decode::Format;
 use crate::describe;
@@ -10,13 +10,14 @@ use crate::manifest::{
   STATUS_ERROR, STATUS_EXCLUDED, STATUS_GONE, STATUS_PLACED,
   STATUS_UNSUPPORTED,
 };
+use crate::model::{Http, Judge, Prompt, Writer};
 use crate::naming;
 use crate::occasion;
 use crate::phash;
 use crate::provenance::{self, Identity, Reading};
 use crate::rebuild;
 use crate::walk::{self, Found};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::RgbImage;
 use sha2::{Digest, Sha256};
@@ -24,13 +25,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use ureq::Agent;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
   pub retry_errors: bool,
   pub dry_run: bool,
+  /// Never ask a model about anything: `--no-decide`.
+  ///
+  /// Read in one place — [`run`], which turns it and `[model].url` into the
+  /// judge a run has or does not have — so that nothing downstream has to agree
+  /// with it. `[model].url` being unset and this being set are the same fact
+  /// stated twice, and the last time they disagreed inside one run was the bug
+  /// that made `--re-ask --no-decide` a refused pair.
   pub no_decide: bool,
   /// Ask the model about photos that were already placed, and overwrite what it
   /// said. The probabilities are the whole record of why a photo is in the
@@ -177,7 +183,13 @@ struct Ctx<'a> {
   cfg: &'a Config,
   manifest: &'a Manifest,
   index: &'a Mutex<HashIndex>,
-  agent: &'a Agent,
+  /// The decision model, or nothing when this run was told not to ask one.
+  ///
+  /// One option rather than a `no_decide` flag plus a URL that may or may not be
+  /// there, because the two facts are the same fact: `run` settles them once, so
+  /// nothing inside a worker can disagree with itself about whether a photo is
+  /// about to be asked about.
+  judge: Option<&'a dyn Judge>,
   counters: &'a Counters,
   final_dir: &'a Path,
   review_dir: &'a Path,
@@ -187,10 +199,11 @@ struct Ctx<'a> {
   /// Output names handed out this run, so two workers cannot both settle on
   /// the same name and overwrite each other.
   claimed: &'a Mutex<HashSet<String>>,
-  no_decide: bool,
   /// What the operator considers a bad photo: the excluded question ids and the
-  /// thresholds. Built once per run, because `classify` and `reasons` must agree.
-  criteria: decide::Criteria,
+  /// thresholds. Borrowed from the one value [`ingest`] builds, because the
+  /// warning that counts hand overrules and the workers that place photos have to
+  /// be reading the same policy — `classify` and `reasons` certainly do.
+  criteria: &'a Criteria,
   /// The library's salt, read once from `meta` at startup rather than minted per
   /// file: a run that minted its own would write digests that no other run can
   /// reproduce, which is the one thing a salt is not allowed to do.
@@ -821,12 +834,85 @@ fn roots(cfg: &Config) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
   Ok((roots, missing))
 }
 
+/// An ingest, as the operator asked for it: the config and the flags turned into
+/// the two models a run is allowed to speak to, and then [`ingest`].
+///
+/// This is the only place either `[model].url` or `--no-decide` is read, which is
+/// what makes them one fact rather than two that can disagree. `Ctx` carries the
+/// option, so a worker asks when there is nobody to ask or does not, and cannot
+/// hold a flag saying one thing and a URL saying another.
 pub fn run(
   cfg: &Config,
   opts: Options,
   state_path: &Path,
 ) -> Result<Summary> {
   cfg.validate()?;
+  // A judge, or nothing to ask. The refusal is phrased as the two ways out,
+  // because both of them are real: point the tool at a server, or tell it not to
+  // decide anything.
+  let judge = match (opts.no_decide, cfg.model.url.as_deref()) {
+    (true, _) => None,
+    (false, None) => bail!(
+      "no model server: set [model].url or pass --server, or use --no-decide"
+    ),
+    (false, Some(url)) => Some(Http::deciding(url, &cfg.model.name)),
+  };
+  // These two flags contradict each other, and `--no-decide` would win in
+  // `process_one`: every placed photo would be re-encoded, moved to `review/`,
+  // and rewritten with no decision and no answers. Refusing costs nothing; the
+  // alternative costs the whole record of why the library looks as it does.
+  if opts.re_ask && opts.no_decide {
+    bail!(
+      "--re-ask asks the model again, --no-decide never asks it: pick one"
+    );
+  }
+  // `[describe].url` being unset is a perfectly normal library — nothing is
+  // captioned unless it is asked for — so `validate` does not require it. This
+  // does, because `--describe` was: asking for the pass and not having the model
+  // that writes it is the one configuration where every keeper fails. Better one
+  // startup error naming the key than thirty thousand identical ones, and better
+  // before the ingest has re-encoded anything than after.
+  //
+  // `--dry-run` is exempt because the guard's own reasoning does not apply to it:
+  // a dry run makes no requests and so cannot fail once per keeper, and quoting
+  // what the pass would cost is the one thing an operator wants *before* they
+  // have a server configured.
+  let writer = if opts.captions == Captions::Off || opts.dry_run {
+    None
+  } else {
+    let url = cfg.describe.url.as_deref().ok_or_else(|| {
+      anyhow!(
+        "--describe needs a vision-language model: set [describe].url \
+         (it is a different model from [model].url, which cannot write)"
+      )
+    })?;
+    Some(Http::writing(url, &cfg.describe.name))
+  };
+  ingest(
+    cfg,
+    opts,
+    state_path,
+    judge.as_ref().map(|http| http as &dyn Judge),
+    writer.as_ref().map(|http| http as &dyn Writer),
+  )
+}
+
+/// Everything an ingest does, with the two models handed in rather than read out
+/// of `[model]` and `[describe]`.
+///
+/// This is the seam. [`run`] is what a CLI calls; what a photo *lands in* is
+/// settled in here, and so is testable with a judge that answers a table of photos
+/// and a writer that names them. The alternative is a suite that can ask anything
+/// about the queue and nothing about the decision — which is what this file was
+/// for its first three phases: every one of these `run`s either skipped deciding
+/// or ran against a server with nothing behind it.
+fn ingest(
+  cfg: &Config,
+  opts: Options,
+  state_path: &Path,
+  judge: Option<&dyn Judge>,
+  writer: Option<&dyn Writer>,
+) -> Result<Summary> {
   let (roots, missing) = roots(cfg)?;
   for path in &missing {
     eprintln!(
@@ -854,39 +940,6 @@ pub fn run(
   // and pricing a run against a read-only destination is worth being able to do.
   if !opts.dry_run {
     export::prepare(cfg)?;
-  }
-
-  if !opts.no_decide && cfg.model.url.is_none() {
-    bail!("no model server: set [model].url or pass --server, or use --no-decide");
-  }
-  // These two flags contradict each other, and `--no-decide` would win in
-  // `process_one`: every placed photo would be re-encoded, moved to `review/`,
-  // and rewritten with no decision and no answers. Refusing costs nothing; the
-  // alternative costs the whole record of why the library looks as it does.
-  if opts.re_ask && opts.no_decide {
-    bail!(
-      "--re-ask asks the model again, --no-decide never asks it: pick one"
-    );
-  }
-  // `[describe].url` being unset is a perfectly normal library — nothing is
-  // captioned unless it is asked for — so `validate` does not require it. This
-  // does, because `--describe` was: asking for the pass and not having the model
-  // that writes it is the one configuration where every keeper fails. Better one
-  // startup error naming the key than thirty thousand identical ones, and better
-  // before the ingest has re-encoded anything than after.
-  //
-  // `--dry-run` is exempt because the guard's own reasoning does not apply to it:
-  // a dry run makes no requests and so cannot fail once per keeper, and quoting
-  // what the pass would cost is the one thing an operator wants *before* they
-  // have a server configured.
-  if !opts.dry_run
-    && opts.captions != Captions::Off
-    && cfg.describe.url.is_none()
-  {
-    bail!(
-      "--describe needs a vision-language model: set [describe].url \
-       (it is a different model from [model].url, which cannot write)"
-    );
   }
 
   let manifest = Manifest::open(state_path)?;
@@ -988,6 +1041,13 @@ pub fn run(
 
   let mut todo: Vec<(Found, Cause)> = Vec::new();
   let mut seen: Vec<String> = Vec::with_capacity(walked.files.len());
+  // How many of the photos about to be re-asked carry a hand overrule, which is
+  // the number `--re-ask` is about to overwrite — see [`overruled_by_a_hand`].
+  // The run's one `Criteria`, which the workers borrow too: a warning about
+  // overruled photos and the placements those photos landed under are the same
+  // policy's two answers, and must not be read off two builds of it.
+  let criteria = cfg.model.criteria();
+  let mut overruled = 0usize;
   // Move files out of the walk: cloning a &Found clones the reference, which
   // would borrow walked.files into the 'static worker closures.
   for f in walked.files {
@@ -1004,11 +1064,30 @@ pub fn run(
     // The reason a file is queued travels with it: rule 2 is allowed to answer a
     // file that is here because its row's cache key moved, and never one that is
     // here because the operator asked for something.
-    let why = cause(row.as_ref(), &f, opts);
+    let why = cause(row.as_ref(), &f, opts, judge.is_some());
     seen.push(key);
     if why != Cause::Skip {
+      if opts.re_ask
+        && row
+          .as_ref()
+          .is_some_and(|r| overruled_by_a_hand(r, &criteria))
+      {
+        overruled += 1;
+      }
       todo.push((f, why));
     }
+  }
+  // Said out loud rather than refused, because the flag's whole reason to exist is
+  // a library recorded under settings that have changed, and the same disagreement
+  // is what that looks like in a row. What it can also look like is forty receipts
+  // somebody rescued by hand — so the count is the operator's to act on, printed
+  // before the run spends an afternoon on it, and `--dry-run` says it too.
+  if overruled > 0 {
+    eprintln!(
+      "warning: {overruled} of the photos queued hold a decision that \
+       disagrees with the answers behind it — a hand overrule, or answers from \
+       before the thresholds moved; --re-ask overwrites both sides"
+    );
   }
 
   let mut summary = Summary {
@@ -1078,7 +1157,7 @@ pub fn run(
     // A run with nothing to *process* is the common way a caption pass gets
     // started — the library is already ingested, and tonight's job is the
     // captions — so this path runs it too, the same way it refreshes occasions.
-    describe_keepers(&manifest, cfg, opts.captions)?;
+    describe_keepers(&manifest, writer, cfg, opts.captions)?;
     return Ok(summary);
   }
 
@@ -1114,19 +1193,6 @@ pub fn run(
   let done = Arc::new(AtomicUsize::new(0));
   let claimed = Arc::new(Mutex::new(HashSet::new()));
 
-  // Connect and body timeouts, not just connect: without a body timeout one
-  // stalled inference server parks a worker forever. Statuses are handled by
-  // `decide` so the server's own error text reaches the operator.
-  let agent = Agent::new_with_config(
-    Agent::config_builder()
-      .http_status_as_error(false)
-      .timeout_connect(Some(Duration::from_secs(15)))
-      .timeout_send_body(Some(Duration::from_secs(60)))
-      .timeout_recv_response(Some(Duration::from_secs(300)))
-      .timeout_recv_body(Some(Duration::from_secs(300)))
-      .build(),
-  );
-
   let workers = worker_count(cfg);
   let total = todo.len();
   // Workers pull the next file from a shared queue. A std mpsc receiver
@@ -1135,64 +1201,79 @@ pub fn run(
   let queue = Arc::new(Mutex::new(todo));
   let scanned = Arc::new(scanned);
 
-  let mut handles = Vec::new();
-  for _ in 0..workers {
-    let queue = Arc::clone(&queue);
-    let index = Arc::clone(&index);
-    let manifest = Arc::clone(&manifest);
-    let counters = Arc::clone(&counters);
-    let done = Arc::clone(&done);
-    let claimed = Arc::clone(&claimed);
-    let cfg = cfg.clone();
-    let agent = agent.clone();
-    let final_dir = dirs.final_dir.clone();
-    let review_dir = dirs.review_dir.clone();
-    let exclude_dir = dirs.exclude_dir.clone();
-    let errors_dir = dirs.errors_dir.clone();
-    let salt = salt.clone();
-    let scanned = Arc::clone(&scanned);
-    handles.push(std::thread::spawn(move || {
-            let ctx = Ctx {
-                cfg: &cfg,
-                manifest: &manifest,
-                index: &index,
-                agent: &agent,
-                counters: &counters,
-                final_dir: &final_dir,
-                review_dir: &review_dir,
-                exclude_dir: &exclude_dir,
-                errors_dir: errors_dir.as_deref(),
-                claimed: &claimed,
-                no_decide: opts.no_decide,
-                criteria: cfg.model.criteria(),
-                salt: &salt,
-                scanned: &scanned,
-            };
-            loop {
-                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
-                let Some((f, why)) = next else { break };
-                process_file(&f, &ctx, why);
-                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                if n.is_multiple_of(100) || n == total {
-                    println!(
-                        "[{n}/{total}] placed={} dup_exact={} dup_near={} small={} keep={} review={} exclude={} errors={}",
-                        counters.placed.load(Ordering::Relaxed),
-                        counters.dup_exact.load(Ordering::Relaxed),
-                        counters.dup_near.load(Ordering::Relaxed),
-                        counters.too_small.load(Ordering::Relaxed),
-                        counters.keep.load(Ordering::Relaxed),
-                        counters.review.load(Ordering::Relaxed),
-                        counters.exclude.load(Ordering::Relaxed),
-                        counters.errors.load(Ordering::Relaxed),
-                    );
-                }
-            }
-        }));
-  }
-  for h in handles {
-    h.join()
-      .map_err(|_| anyhow::anyhow!("worker thread panicked"))?;
-  }
+  // Scoped, so a worker borrows the run's one judge and the run's one `Criteria`
+  // instead of each taking its own: neither the model nor the operator's policy is
+  // per-thread state. The reference is what makes that work twice over — a `move`
+  // closure copies the same `&Criteria`, where the value itself would go to the
+  // first thread and leave nothing for the second. Same reason `describe::drain`
+  // is scoped: the pool outlives none of what it points at.
+  let criteria = &criteria;
+  std::thread::scope(|scope| -> Result<()> {
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+      let queue = Arc::clone(&queue);
+      let index = Arc::clone(&index);
+      let manifest = Arc::clone(&manifest);
+      let counters = Arc::clone(&counters);
+      let done = Arc::clone(&done);
+      let claimed = Arc::clone(&claimed);
+      let cfg = cfg.clone();
+      let final_dir = dirs.final_dir.clone();
+      let review_dir = dirs.review_dir.clone();
+      let exclude_dir = dirs.exclude_dir.clone();
+      let errors_dir = dirs.errors_dir.clone();
+      let salt = salt.clone();
+      let scanned = Arc::clone(&scanned);
+      handles.push(scope.spawn(move || {
+        let ctx = Ctx {
+          cfg: &cfg,
+          manifest: &manifest,
+          index: &index,
+          judge,
+          counters: &counters,
+          final_dir: &final_dir,
+          review_dir: &review_dir,
+          exclude_dir: &exclude_dir,
+          errors_dir: errors_dir.as_deref(),
+          claimed: &claimed,
+          criteria,
+          salt: &salt,
+          scanned: &scanned,
+        };
+        loop {
+          let next = queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop();
+          let Some((f, why)) = next else { break };
+          process_file(&f, &ctx, why);
+          let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+          if n.is_multiple_of(100) || n == total {
+            println!(
+                            "[{n}/{total}] placed={} dup_exact={} dup_near={} small={} keep={} review={} exclude={} errors={}",
+                            counters.placed.load(Ordering::Relaxed),
+                            counters.dup_exact.load(Ordering::Relaxed),
+                            counters.dup_near.load(Ordering::Relaxed),
+                            counters.too_small.load(Ordering::Relaxed),
+                            counters.keep.load(Ordering::Relaxed),
+                            counters.review.load(Ordering::Relaxed),
+                            counters.exclude.load(Ordering::Relaxed),
+                            counters.errors.load(Ordering::Relaxed),
+                        );
+          }
+        }
+      }));
+    }
+    for h in handles {
+      // Waiting for every worker is the point: a run that returned while one was
+      // mid-file would leave a JPEG on disk and no row describing it. The message
+      // below is a formality — `thread::scope` re-raises a panicking worker's own
+      // payload as the scope unwinds, so `run` goes down naming the real failure
+      // rather than this one.
+      h.join().map_err(|_| anyhow!("a worker thread panicked"))?;
+    }
+    Ok(())
+  })?;
 
   summary.placed = counters.placed.load(Ordering::Relaxed);
   summary.dup_exact = counters.dup_exact.load(Ordering::Relaxed);
@@ -1225,7 +1306,7 @@ pub fn run(
   // the workers just placed, and a run that has not finished deciding should not
   // spend the night describing photos that the decision (or a human moving the
   // file tomorrow) is about to throw out.
-  describe_keepers(&manifest, cfg, opts.captions)?;
+  describe_keepers(&manifest, writer, cfg, opts.captions)?;
   Ok(summary)
 }
 
@@ -1267,14 +1348,29 @@ fn preview_captions(
 /// is not in this pass's remit, and never will be.
 fn describe_keepers(
   manifest: &Manifest,
+  writer: Option<&dyn Writer>,
   cfg: &Config,
   captions: Captions,
 ) -> Result<()> {
   if captions == Captions::Off {
     return Ok(());
   }
+  // Asking for captions with no model that can write them is refused by [`run`],
+  // before a photo is touched, in the CLI's own words about `[describe].url`.
+  // Getting here anyway means a caller drove `ingest` directly and handed it a
+  // pass it had no way to run, which is not the operator's mistake to be told
+  // about — so this says what is missing in the seam's terms rather than
+  // restating a startup guard nobody reached. A run that quietly captioned
+  // nothing is the failure this refuses to be.
+  let Some(writer) = writer else {
+    bail!(
+      "the caption pass was asked for with no writer: `ingest` takes one \
+       whenever `captions` is on"
+    );
+  };
   let pass = describe::run(
     manifest,
+    writer,
     &cfg.describe,
     captions == Captions::All,
   )?;
@@ -1353,7 +1449,17 @@ enum Cause {
 
 /// Decide whether a found file needs (re)processing, given its manifest row, and
 /// say *why* it does.
-fn cause(row: Option<&Record>, f: &Found, opts: Options) -> Cause {
+///
+/// `deciding` is "this run has somebody to ask", which is the fact the queue
+/// actually needs — not `--no-decide`, whose whole job is to answer it once, in
+/// [`run`]. A worker handed a judge and a flag saying not to use one is the
+/// disagreement this stops the rest of the file from being able to express.
+fn cause(
+  row: Option<&Record>,
+  f: &Found,
+  opts: Options,
+  deciding: bool,
+) -> Cause {
   let Some(r) = row else {
     // Never seen: new, or the same photo turned up under a name the manifest has
     // not heard. Rule 2 gets the first look at either.
@@ -1384,7 +1490,7 @@ fn cause(row: Option<&Record>, f: &Found, opts: Options) -> Cause {
     // no other way to notice, since "placed" is otherwise terminal.
     STATUS_PLACED => {
       opts.re_ask
-        || (r.decision.is_none() && !opts.no_decide)
+        || (r.decision.is_none() && deciding)
         || output_missing(r)
     }
     // Duplicates, unsupported files, and excluded photos stay as they
@@ -1406,16 +1512,44 @@ fn cause(row: Option<&Record>, f: &Found, opts: Options) -> Cause {
   }
 }
 
+/// Whether a row's `decision` disagrees with the `answers` sitting behind it.
+///
+/// Two things leave that mark, and a row alone cannot tell them apart: a hand
+/// moved the JPEG and the audit settled the folder it landed in (`decision`
+/// follows the folder, the model's probabilities never move), and answers
+/// recorded under `[model]` settings that have since moved. Both readings are
+/// honest here, because this counts a thing about to be *overwritten* rather than
+/// decides anything: with `--re-ask` the number is what a person needs in order to
+/// stop the run, and it is the one place the difference between the two costs them
+/// something.
+///
+/// A row with no decision — an undecided keeper, a photo the size floor excluded
+/// by rule — has nothing to disagree with and is never counted.
+fn overruled_by_a_hand(r: &Record, criteria: &Criteria) -> bool {
+  let (Some(decision), Some(answers)) =
+    (r.decision.as_deref(), r.answers.as_deref())
+  else {
+    return false;
+  };
+  let Some(a) = Answers::from_json(answers) else {
+    return false;
+  };
+  decide::classify(&a, criteria).as_str() != decision
+}
+
 /// Whether a found file needs (re)processing at all: [`cause`] with the reason
 /// flattened away. The queue asks for the reason; the tests below ask for the
 /// bool, and this is where the two questions meet.
+///
+/// `deciding` is spelled from `--no-decide` here because that is exactly what
+/// [`run`] does with it, and no production caller gets to spell it any other way.
 #[cfg(test)]
 fn needs_processing(
   row: Option<&Record>,
   f: &Found,
   opts: Options,
 ) -> bool {
-  cause(row, f, opts) != Cause::Skip
+  cause(row, f, opts, !opts.no_decide) != Cause::Skip
 }
 
 /// The manifest says this photo was placed, but the file is not there. Statting
@@ -1888,41 +2022,43 @@ fn process_one(
   // The decision, and the note when the tool spoke instead of the model.
   let (decision, answers, note) = if too_small {
     (None, None, Some(format!("too small: {w}x{h_px}")))
-  } else if ctx.no_decide {
-    (None, None, None)
-  } else {
-    let url = ctx
-      .cfg
-      .model
-      .url
-      .as_deref()
-      .context("no model server configured")?;
-    let a =
-      match decide::ask(ctx.agent, url, &ctx.cfg.model.name, &jpeg) {
-        Ok(a) => a,
-        Err(error) => {
-          // The conversion worked and only the decision failed, so keep
-          // what we have: a human can open the JPEG the server choked on
-          // instead of looking at an error string. A photo that already
-          // has an output has something to look at, so no second copy.
-          // It is stamped like any other file: an errored photo's identity and
-          // hashes come back out of it, and only the error text is lost.
-          let kept = match (ctx.errors_dir, previous) {
-            (Some(dir), None) => write_output(
-              dir,
-              None,
-              &stem,
-              &stamped(&jpeg, &prov, &f.path),
-              ctx.claimed,
-            )
-            .ok(),
-            _ => None,
-          };
-          return Err(AttemptFailed { error, kept });
-        }
-      };
-    let d = decide::classify(&a, &ctx.criteria);
+  } else if let Some(judge) = ctx.judge {
+    // The one place a photo is handed to a model. `Prompt` takes the provenance
+    // off in its constructor, so this is also the one place a source path could
+    // have left the machine, and cannot.
+    let prompt = Prompt::photo(&jpeg)
+      .context("asking the model about a photo")?;
+    let a = match judge.ask(&prompt) {
+      Ok(a) => a,
+      Err(error) => {
+        // The conversion worked and only the decision failed, so keep
+        // what we have: a human can open the JPEG the server choked on
+        // instead of looking at an error string. A photo that already
+        // has an output has something to look at, so no second copy.
+        // It is stamped like any other file: an errored photo's identity and
+        // hashes come back out of it, and only the error text is lost.
+        let kept = match (ctx.errors_dir, previous) {
+          (Some(dir), None) => write_output(
+            dir,
+            None,
+            &stem,
+            &stamped(&jpeg, &prov, &f.path),
+            ctx.claimed,
+          )
+          .ok(),
+          _ => None,
+        };
+        return Err(AttemptFailed { error, kept });
+      }
+    };
+    let d = decide::classify(&a, ctx.criteria);
     (Some(d), Some(a), None)
+  } else {
+    // There is nobody to ask: `--no-decide`, or no `[model].url`. The photo is
+    // converted and put where an undecided photo goes, and a later run with a
+    // model finishes it — which is why `cause` treats a placed row with no
+    // decision as unfinished work.
+    (None, None, None)
   };
   // The second of the two moments a payload is written: the answers did not exist
   // when the JPEG did.
@@ -2125,9 +2261,10 @@ mod tests {
   use super::*;
   use crate::config::{Paths, Workers};
   use crate::manifest::Listing;
+  use crate::model::{FakeJudge, FakeWriter};
   use crate::provenance::{dir_digest, Identity, IdentityForm};
   use std::fs::{FileTimes, OpenOptions};
-  use std::time::UNIX_EPOCH;
+  use std::time::{Duration, UNIX_EPOCH};
 
   /// Makes one temp dir per call, so no two tests can share a tree.
   static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
@@ -2286,11 +2423,71 @@ mod tests {
     }
   }
 
-  /// `--re-ask --no-decide` is not "re-encode everything without asking": the
-  /// `--no-decide` branch in `process_one` wins, so every placed photo would be
-  /// re-encoded, moved to `review/`, and rewritten with no decision and no
-  /// answers. Refusing the pair at startup costs one line; living with it costs
-  /// the record of why every photo is where it is.
+  /// The shape a hand overrule leaves in a row, and the only one: `decision`
+  /// follows the folder a JPEG was dragged into, the probabilities never move.
+  /// `--re-ask` counts these before it overwrites both sides of them, because it
+  /// is the one command that can erase forty rescues on an afternoon's
+  /// reasonable assumption that it was only re-reading the library.
+  #[test]
+  fn an_overrule_is_a_decision_that_disagrees_with_its_answers() {
+    let criteria = Criteria::new(vec!["blur".into()], 0.3, 0.7);
+    let decided = |decision: &str, answers: &str| Record {
+      decision: Some(decision.into()),
+      answers: Some(answers.into()),
+      ..Default::default()
+    };
+    // The model said blur and the library has a blur in `exclude/`: nothing was
+    // overruled, and a re-ask that re-confirms it costs a photo's worth of
+    // nothing but the truth.
+    assert!(!overruled_by_a_hand(
+      &decided("exclude", "{\"blur\":0.95}"),
+      &criteria
+    ));
+    // Somebody dragged that same photo out of `exclude/`, the audit settled
+    // `final/`, and the row is the only place the disagreement still exists.
+    assert!(overruled_by_a_hand(
+      &decided("keep", "{\"blur\":0.95}"),
+      &criteria
+    ));
+    // A row the model never answered has nothing to disagree with: an undecided
+    // keeper, and a photo the size floor excluded by rule, are both work owed
+    // rather than a judgement about to be lost.
+    assert!(
+      !overruled_by_a_hand(
+        &Record {
+          decision: Some("keep".into()),
+          answers: None,
+          ..Default::default()
+        },
+        &criteria
+      ),
+      "an answer that was never given cannot be contradicted"
+    );
+    assert!(
+      !overruled_by_a_hand(
+        &Record {
+          decision: None,
+          answers: Some("{\"blur\":0.95}".into()),
+          ..Default::default()
+        },
+        &criteria
+      ),
+      "a rule that placed a photo is not a decision a person could overrule"
+    );
+    // A reply that cannot be read says something about the read, which is the
+    // same rule that keeps `check` from calling an unreadable file an unstamped
+    // one: it warns about nothing rather than about the wrong thing.
+    assert!(!overruled_by_a_hand(
+      &decided("keep", "{not json"),
+      &criteria
+    ));
+  }
+
+  /// `--re-ask --no-decide` is not "re-encode everything without asking": the run
+  /// would have no judge, so every placed photo would be re-encoded, moved to
+  /// `review/`, and rewritten with no decision and no answers. Refusing the pair at
+  /// startup costs one line; living with it costs the record of why every photo is
+  /// where it is.
   #[test]
   fn re_asking_and_not_deciding_is_refused_before_anything_moves() {
     let src = TempDir::new("src");
@@ -2614,24 +2811,765 @@ mod tests {
     assert_eq!(std::fs::read_dir(&fx.r).unwrap().count(), 1);
   }
 
-  /// Write a 96x96 JPEG whose content depends on `mode`, so distinct modes
-  /// produce perceptually distinct images.
+  /// Low-frequency gradients: each mode projects the frame onto one direction, so
+  /// distinct modes are distinct photos — and
+  /// `fixture_photos_name_themselves_without_tripping_dedup` is the promise the
+  /// whole fake-judge apparatus rests on, checked rather than assumed. One entry
+  /// per photo a scenario can hold; `copy` spends none, so the count is of
+  /// *different* photos, not of files. This list is the binding limit — the green
+  /// channel has room for one more — and the panic in `fixture_jpeg` is what says
+  /// so when a scenario grows past it.
+  const PATTERNS: [(i32, i32); 10] = [
+    (1, 0),
+    (0, 1),
+    (1, 1),
+    (1, -1),
+    (2, 1),
+    (1, 2),
+    (3, 1),
+    (1, 3),
+    (2, -1),
+    (3, -2),
+  ];
+
+  /// The channel a fixture photo uses to say which photo it is, and the gap
+  /// between one number and the next: green rides `GREEN_BASE + GREEN_STEP *
+  /// mode`, and nothing else about the frame carries it. Twenty apart, starting
+  /// below a JPEG's floor noise, is what leaves [`mode_of`] half a step of slack
+  /// to read it back with — which is why the writer and the reader share these
+  /// two numbers instead of each holding its own copy of the encoding.
+  const GREEN_BASE: i32 = 40;
+  const GREEN_STEP: i32 = 20;
+
+  /// A JPEG identifying itself by `mode`, `side` pixels on a side.
+  ///
+  /// It says which photo it is twice over: in the *shape* of the pixels, which is
+  /// what dedup reads, and in a constant offset on the green channel, which is
+  /// what a fake judge reads.
+  ///
+  /// The offset being constant is what makes stamping the number free. `phash`
+  /// drops the DCT's DC term, so shifting every pixel's luma by the same amount
+  /// changes no photo's hash and no distance between two photos — the fixture's
+  /// self-identification is invisible to the one thing about a photo the scenarios
+  /// below are not testing.
+  ///
+  /// And a fake judge needs *some* channel: provenance comes off before a photo
+  /// reaches a model, so the picture is the only way a fixture can say which photo
+  /// this is. Reading it back is `mode_of`.
   fn make_jpeg(path: &Path, mode: u8) {
     make_jpeg_sized(path, mode, 96);
   }
 
   fn make_jpeg_sized(path: &Path, mode: u8, side: u32) {
-    let (w, h) = (side, side);
-    let img = RgbImage::from_fn(w, h, |x, y| {
-      match mode {
-        0 => image::Rgb([((x * 255) / w) as u8, 40, 200]), // horizontal gradient
-        _ => image::Rgb([((y * 255) / h) as u8, 40, 200]), // vertical gradient
-      }
+    std::fs::write(path, fixture_jpeg(mode, side)).unwrap();
+  }
+
+  /// The bytes `make_jpeg_sized` writes, for the tests that want to assert on a
+  /// fixture photo without a library around it.
+  fn fixture_jpeg(mode: u8, side: u32) -> Vec<u8> {
+    // Indexed, not taken modulo: two photos quietly sharing a pattern would make
+    // one a duplicate of the other, and every placement in a scenario would then
+    // be decided by a photo that was never asked about.
+    let Some(&(a, b)) = PATTERNS.get(usize::from(mode)) else {
+      panic!(
+        "a scenario holds {} distinct photos and this one wanted {} — add a \
+         direction to PATTERNS (green has room for \
+         {} of them, so a wider encoding is the other way out) and keep \
+         fixture_photos_name_themselves_without_tripping_dedup green",
+        PATTERNS.len(),
+        usize::from(mode) + 1,
+        (255 - GREEN_BASE) / GREEN_STEP + 1,
+      )
+    };
+    let green = GREEN_BASE + GREEN_STEP * i32::from(mode);
+    // Normalised over the direction's own range, so a diagonal fills the frame as
+    // fully as a horizontal one and the modes differ in shape, not in contrast.
+    let (w, h) = (side as i32, side as i32);
+    let (lo, hi) =
+      (a.min(0) * w + b.min(0) * h, a.max(0) * w + b.max(0) * h);
+    let img = RgbImage::from_fn(side, side, |x, y| {
+      let v = (a * x as i32 + b * y as i32 - lo) * 255 / (hi - lo);
+      image::Rgb([v as u8, green as u8, 200])
     });
     let mut buf = Vec::new();
     let mut enc = JpegEncoder::new_with_quality(&mut buf, 92);
     enc.encode_image(&img).unwrap();
-    std::fs::write(path, buf).unwrap();
+    buf
+  }
+
+  /// The `mode` a fixture photo was written with, read off the bytes a fake model
+  /// is actually handed — the resized, re-encoded JPEG, not the file on the source
+  /// drive. The other half of `make_jpeg_sized`, and the inverse of the green
+  /// channel's encoding rather than a second guess at it.
+  ///
+  /// The mean of a thousand pixels is why a lossy round trip costs the reading
+  /// nothing: one pixel's green is a rough guess at the number and a whole frame's
+  /// is an exact one.
+  fn mode_of(jpeg: &[u8]) -> u8 {
+    let img = image::load_from_memory(jpeg)
+      .expect("a model is handed a JPEG")
+      .to_rgb8();
+    let n = u32::from(img.width()) * u32::from(img.height());
+    let mean =
+      (img.pixels().map(|p| u32::from(p[1])).sum::<u32>() / n) as i32;
+    // The nearest step, not the floor of it: a mean that came back a little low
+    // still means the photo it was read off.
+    ((mean - GREEN_BASE + GREEN_STEP / 2) / GREEN_STEP).max(0) as u8
+  }
+
+  /// What the fake judge says about one photo.
+  #[derive(Clone, Copy)]
+  enum Verdict {
+    /// The questions named, and no others asked. Enough to place a photo:
+    /// `classify` reads the excluded questions and the ones with no number.
+    Say(&'static [(&'static str, f64)]),
+    /// No answer at all — a 500, a stalled box, a body that will not parse. What
+    /// happens to the photo then is the most expensive question in the tool:
+    /// "duplicate" is terminal, so a failure that keeps its claim on the dedup
+    /// index loses a whole burst for good.
+    Dead,
+  }
+
+  /// A keeper: nothing the default exclusion list objects to.
+  const KEEP: &[(&str, f64)] = &[("portrait", 0.9)];
+  /// Inside the default band, so a human has to look.
+  const UNSURE: &[(&str, f64)] = &[("blur", 0.5)];
+  /// Past the band, and on the default list, so the photo is out.
+  const BLUR: &[(&str, f64)] = &[("blur", 0.95)];
+  const RECEIPT: &[(&str, f64)] = &[("document", 0.99)];
+  /// Asked, and no probability came back. Not an unsure answer about this photo —
+  /// a read that failed, which is why it asks a human whatever the band says.
+  const NO_NUMBER: &[(&str, f64)] = &[("blur", f64::NAN)];
+
+  /// A library and the decision model that judges it, so a scenario reads as a
+  /// list of photos and the verdicts they get.
+  ///
+  /// Both halves are keyed by filename, which is the only spelling a scenario
+  /// should have to use: `blur.jpg` is the one the model calls a blur. The judge
+  /// recovers which photo it is being shown from the photo's own pixels
+  /// (`make_jpeg_sized`), because a source path is the one thing a model never
+  /// sees — and this tool is not about to leak one to make a test easier.
+  struct Scenario {
+    fx: Fixture,
+    photos: Mutex<HashMap<String, (u8, Verdict)>>,
+    /// How many photos reached the model. Some claims are about a count rather
+    /// than a folder, and a floor that quietly asked anyway looks exactly like a
+    /// floor that worked.
+    asked: AtomicUsize,
+    /// The next mode to hand out, so two photos are never the same photo.
+    next: u8,
+  }
+
+  impl Scenario {
+    fn new() -> Self {
+      Self {
+        fx: Fixture::new("decide"),
+        photos: Mutex::new(HashMap::new()),
+        asked: AtomicUsize::new(0),
+        next: 0,
+      }
+    }
+
+    /// One source photo, answered with `verdict` whenever the model is asked.
+    fn photo(&mut self, name: &str, verdict: Verdict) -> &mut Self {
+      self.sized(name, 96, verdict)
+    }
+
+    /// One source photo `side` pixels on a side. The size floor is judged on the
+    /// original, so this is how a thumbnail gets into a scenario.
+    fn sized(
+      &mut self,
+      name: &str,
+      side: u32,
+      verdict: Verdict,
+    ) -> &mut Self {
+      let mode = self.next;
+      self.next += 1;
+      make_jpeg_sized(&self.fx.s.join(name), mode, side);
+      self
+        .photos
+        .lock()
+        .unwrap()
+        .insert(name.into(), (mode, verdict));
+      self
+    }
+
+    /// A byte-identical copy of a photo already in the library, answered the same
+    /// way. Exact duplicates are where a claim on the dedup index matters most.
+    fn copy(&mut self, name: &str, of: &str) -> &mut Self {
+      let (mode, verdict) =
+        *self.photos.lock().unwrap().get(of).unwrap();
+      std::fs::copy(self.fx.s.join(of), self.fx.s.join(name))
+        .unwrap();
+      self
+        .photos
+        .lock()
+        .unwrap()
+        .insert(name.into(), (mode, verdict));
+      self
+    }
+
+    /// Change what the model says about a photo already in the library, without
+    /// touching the file: `--re-ask` is about the answer moving, not the photo.
+    fn say(
+      &mut self,
+      name: &str,
+      answers: &'static [(&'static str, f64)],
+    ) {
+      let mut photos = self.photos.lock().unwrap();
+      let (_, verdict) = photos.get_mut(name).expect("a known photo");
+      *verdict = Verdict::Say(answers);
+    }
+
+    /// The config this library is configured for: four folders, one worker, and
+    /// no size floor unless a test puts one back.
+    fn config(&self) -> Config {
+      self.fx.config()
+    }
+
+    /// A run over this library, with this scenario's judge and no description
+    /// model — the ordinary case, and the one the plan says has never been
+    /// executed: a decision made by a model, in a test.
+    fn run(&self, cfg: &Config, opts: Options) -> Result<Summary> {
+      self.judged(cfg, opts, None)
+    }
+
+    /// The same run with a description model in the room too: `--describe`,
+    /// driven by whatever the scenario wants said about whatever the pass asks.
+    fn judged(
+      &self,
+      cfg: &Config,
+      opts: Options,
+      writer: Option<&dyn Writer>,
+    ) -> Result<Summary> {
+      // `run` validates and `ingest` trusts, which is the right split for
+      // production and the wrong one for a scenario: an `exclude_categories`
+      // typo matches no question, so nothing is excluded and a test blames the
+      // classifier. The seam's premise is that these criteria are the ones the
+      // fixture's verdicts mean, so check that here.
+      cfg.validate()?;
+      let judge = FakeJudge(|jpeg: &[u8]| {
+        let mode = mode_of(jpeg);
+        let answering = self.asked.fetch_add(1, Ordering::Relaxed);
+        let verdict = self
+          .photos
+          .lock()
+          .unwrap()
+          .values()
+          .find(|(m, _)| *m == mode)
+          .map(|(_, v)| *v);
+        match verdict {
+          Some(Verdict::Say(answers)) => {
+            Ok(Answers::named(answers))
+          }
+          Some(Verdict::Dead) => {
+            Err(anyhow!("the model refused this photo"))
+          }
+          None => Err(anyhow!(
+            "asked about mode {mode} (photo {answering}), which is no photo \
+             in this scenario"
+          )),
+        }
+      });
+      ingest(cfg, opts, &self.fx.db, Some(&judge), writer)
+    }
+
+    /// How many photos reached the model, across every run of this scenario.
+    fn asked(&self) -> usize {
+      self.asked.load(Ordering::Relaxed)
+    }
+
+    /// The manifest's row for one photo, as written.
+    fn row(&self, name: &str) -> Record {
+      let key = self.fx.s.join(name).to_string_lossy().into_owned();
+      Manifest::open(&self.fx.db)
+        .unwrap()
+        .get(&key)
+        .unwrap()
+        .unwrap_or_else(|| panic!("no row for {name}"))
+    }
+
+    /// Which folder a photo's JPEG ended up in — the whole question this tool
+    /// answers — or `none` when it wrote no file at all.
+    fn landed_in(&self, name: &str) -> &'static str {
+      let Some(out) = self.row(name).out_path else {
+        return "none";
+      };
+      let parent = Path::new(&out).parent().unwrap();
+      for (dir, folder) in [
+        (&self.fx.f, "final"),
+        (&self.fx.r, "review"),
+        (&self.fx.x, "exclude"),
+        (&self.fx.e, "errors"),
+      ] {
+        if parent == dir.as_path() {
+          return folder;
+        }
+      }
+      panic!("{} is in none of the four folders", out);
+    }
+  }
+
+  /// What a folder holds, sorted: what an operator sees when they open it.
+  fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+      .unwrap()
+      .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+      .collect();
+    names.sort();
+    names
+  }
+
+  /// The promise the fake judge is built on, in both directions: a photo's pixels
+  /// still say which photo they are after the resize and the re-encode a model is
+  /// handed, and no two fixture modes are the same photo to dedup.
+  ///
+  /// The second half is the one worth keeping. If two modes hashed alike, a
+  /// scenario's `dup_near` counter would be a fixture artefact and every placement
+  /// below would be decided by a photo that was never asked about.
+  #[test]
+  fn fixture_photos_name_themselves_without_tripping_dedup() {
+    let mut hashes: Vec<(u8, u64)> = Vec::new();
+    for mode in 0..PATTERNS.len() as u8 {
+      let jpeg = fixture_jpeg(mode, 96);
+      assert_eq!(
+        mode_of(&jpeg),
+        mode,
+        "a fixture photo has to tell a fake model which photo it is"
+      );
+      // The judge is handed the resized JPEG, not the 96px original.
+      let resized = fixture_jpeg(mode, 32);
+      assert_eq!(
+        mode_of(&resized),
+        mode,
+        "and still at the size it sees"
+      );
+      let img = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+      hashes.push((mode, phash::phash(&img)));
+    }
+    for (a, ah) in &hashes {
+      for (b, bh) in &hashes {
+        if a < b {
+          assert!(
+            phash::hamming(*ah, *bh) > 6,
+            "modes {a} and {b} are closer than the default near threshold, so a \
+             scenario with both would file one as a duplicate of the other"
+          );
+        }
+      }
+    }
+  }
+
+  /// The claim this tool is built on, executed at last: sixteen probabilities go
+  /// in and a folder comes out. A keeper, an answer inside the band, and two on
+  /// the exclusion list, in one run, judged by one model.
+  #[test]
+  fn an_answer_is_what_puts_a_photo_in_a_folder() {
+    let mut sc = Scenario::new();
+    sc.photo("portrait.jpg", Verdict::Say(KEEP));
+    sc.photo("wobbly.jpg", Verdict::Say(UNSURE));
+    sc.photo("blur.jpg", Verdict::Say(BLUR));
+    sc.photo("receipt.jpg", Verdict::Say(RECEIPT));
+    let cfg = sc.config();
+
+    let summary = sc.run(&cfg, DECIDING).unwrap();
+    assert_eq!(
+      (
+        summary.placed,
+        summary.keep,
+        summary.review,
+        summary.exclude
+      ),
+      (4, 1, 1, 2)
+    );
+    assert_eq!(
+      sc.asked(),
+      4,
+      "every photo that reached the library was asked"
+    );
+    assert_eq!(sc.landed_in("portrait.jpg"), "final");
+    assert_eq!(sc.landed_in("wobbly.jpg"), "review");
+    assert_eq!(sc.landed_in("blur.jpg"), "exclude");
+    assert_eq!(sc.landed_in("receipt.jpg"), "exclude");
+    // One file per photo, in the pile the folders are for: the folders are what a
+    // human reads, so a stray file is as wrong as a missing one.
+    assert_eq!(listing(&sc.fx.f).len(), 1);
+    assert_eq!(listing(&sc.fx.r).len(), 1);
+    assert_eq!(listing(&sc.fx.x).len(), 2);
+
+    // And the row agrees with the folder, in the words `review` prints. An
+    // exclusion is terminal the moment it is written, so it is a status of its
+    // own and not merely `placed` with a decision on it.
+    let row = sc.row("blur.jpg");
+    assert_eq!(row.status, STATUS_EXCLUDED);
+    assert_eq!(row.decision.as_deref(), Some("exclude"));
+    assert_eq!(
+      decide::explain(
+        row.decision.as_deref(),
+        row
+          .answers
+          .as_deref()
+          .and_then(decide::Answers::from_json)
+          .as_ref(),
+        &cfg.model.criteria(),
+      )
+      .as_deref(),
+      Some("exclude(blur)"),
+      "an exclusion names the question that objected, derived from the stored \
+       probabilities rather than recorded beside them"
+    );
+  }
+
+  /// `exclude_categories = []` is a setting and not a typo for "throw everything
+  /// out": nothing leaves on the strength of what a photo *is*. The size floor is
+  /// not a decision, so it is not on the list either, and it still applies.
+  #[test]
+  fn an_empty_exclusion_list_throws_nothing_out_on_content() {
+    let mut sc = Scenario::new();
+    sc.photo("blur.jpg", Verdict::Say(BLUR));
+    sc.sized("thumb.jpg", 40, Verdict::Say(KEEP));
+    let mut cfg = sc.config();
+    cfg.model.exclude_categories = vec![];
+    cfg.output.min_long_side = 64;
+
+    let summary = sc.run(&cfg, DECIDING).unwrap();
+    assert_eq!(
+      (summary.exclude, summary.too_small, summary.placed),
+      (0, 1, 2),
+      "`exclude` counts the model's decisions and nothing excluded this; the one \
+       photo out of the library is the thumbnail, and it is counted as the rule \
+       that threw it out"
+    );
+    assert_eq!(
+      sc.landed_in("blur.jpg"),
+      "final",
+      "a blur nobody objected to is a photo"
+    );
+    assert_eq!(sc.landed_in("thumb.jpg"), "exclude");
+    let row = sc.row("blur.jpg");
+    assert_eq!(row.status, STATUS_PLACED);
+    assert_eq!(row.decision.as_deref(), Some("keep"));
+    // The thumbnail was excluded by a rule, and says so in the rule's own words
+    // rather than as a decision the model made.
+    let thumb = sc.row("thumb.jpg");
+    assert_eq!(thumb.status, STATUS_EXCLUDED);
+    assert_eq!(thumb.decision, None, "a rule is not a decision");
+    assert_eq!(thumb.error.as_deref(), Some("too small: 40x40"));
+  }
+
+  /// A question the model failed to answer is not a low score. Both go to a human
+  /// — and the manifest keeps the *absence* as a `null`, because a review nobody
+  /// can explain is a review nobody acts on.
+  #[test]
+  fn a_question_answered_with_no_probability_is_not_a_low_score() {
+    let mut sc = Scenario::new();
+    sc.photo("unreadable.jpg", Verdict::Say(NO_NUMBER));
+    sc.photo("sharp.jpg", Verdict::Say(&[("blur", 0.05)]));
+    let cfg = sc.config();
+
+    let summary = sc.run(&cfg, DECIDING).unwrap();
+    assert_eq!(
+      (summary.review, summary.keep, summary.exclude),
+      (1, 1, 0),
+      "no number asks a human; a confident no is a keeper"
+    );
+    assert_eq!(sc.landed_in("unreadable.jpg"), "review");
+    assert_eq!(sc.landed_in("sharp.jpg"), "final");
+
+    let failed = sc.row("unreadable.jpg").answers.expect("asked");
+    assert!(
+      failed.contains("\"blur\":null"),
+      "the row keeps the absence instead of dropping the question: {failed}"
+    );
+    assert!(
+      !sc.row("sharp.jpg").answers.unwrap().contains("null"),
+      "a low score is a number like any other, and reads back as one"
+    );
+  }
+
+  /// The folders outrank the model, and the record says who spoke. A person
+  /// drags a photo out of `exclude/` and into `final/`: an ordinary run reads the
+  /// folder, and leaves the model's probabilities where they are — which is the
+  /// only way a later reader can tell an overrule from an agreement.
+  #[test]
+  fn a_hand_move_outlasts_the_model_that_put_it_in_a_folder() {
+    let mut sc = Scenario::new();
+    sc.photo("may.jpg", Verdict::Say(BLUR));
+    let cfg = sc.config();
+    sc.run(&cfg, DECIDING).unwrap();
+    assert_eq!(sc.landed_in("may.jpg"), "exclude");
+
+    // What a person does with a file manager, and the run that reads it.
+    let out = PathBuf::from(sc.row("may.jpg").out_path.unwrap());
+    move_to(&out.to_string_lossy(), &sc.fx.f);
+    sc.run(&cfg, DECIDING).unwrap();
+
+    let kept = sc.row("may.jpg");
+    assert_eq!(sc.landed_in("may.jpg"), "final");
+    assert_eq!(kept.decision.as_deref(), Some("keep"));
+    assert_eq!(
+      kept.answers.as_deref(),
+      Some("{\"blur\":0.95}"),
+      "the model's word survives the overrule, so the two can be shown apart"
+    );
+    // Nothing was re-encoded to settle it either: the file the run moved is the
+    // file the row points at, which is the whole reason accepting a pile is free.
+    assert_eq!(
+      sc.run(&cfg, DECIDING).unwrap().todo,
+      0,
+      "an accepted photo is finished work, not a row waiting to be re-made"
+    );
+  }
+
+  /// What `--re-ask` does to that same overrule, written down because the plan
+  /// claimed the opposite and the code says otherwise.
+  ///
+  /// A re-ask revisits every *placed* photo, and the audit has already made an
+  /// accepted photo a placed one, so the model gets the last word and the photo
+  /// goes back to `exclude/`. Kept, not fixed: the flag's own reason to exist is a
+  /// library whose stored answers were recorded under settings that have changed,
+  /// and "the row's decision disagrees with its answers" — the only signal a row
+  /// carries — is exactly what *that* looks like too. Refusing to re-ask would
+  /// break the flag to save a rescue nobody asked about. What it has instead is
+  /// `overruled_by_a_hand`: the run counts those photos and says so before it
+  /// spends the afternoon, and `--dry-run` says it too.
+  #[test]
+  fn re_asking_hands_the_last_word_back_to_the_model() {
+    let mut sc = Scenario::new();
+    sc.photo("may.jpg", Verdict::Say(BLUR));
+    let cfg = sc.config();
+    sc.run(&cfg, DECIDING).unwrap();
+    let out = PathBuf::from(sc.row("may.jpg").out_path.unwrap());
+    move_to(&out.to_string_lossy(), &sc.fx.f);
+    sc.run(&cfg, DECIDING).unwrap();
+    assert_eq!(sc.landed_in("may.jpg"), "final");
+    // Both halves of the warning's condition, in order: the settled overrule is
+    // the thing at risk, and the re-ask is what spends it.
+    let criteria = cfg.model.criteria();
+    assert!(
+      overruled_by_a_hand(&sc.row("may.jpg"), &criteria),
+      "keep over a 0.95 blur is the disagreement `--re-ask` counts and warns about"
+    );
+
+    sc.run(&cfg, RE_ASKING).unwrap();
+    assert_eq!(
+      sc.landed_in("may.jpg"),
+      "exclude",
+      "a photo the model called a blur and a person kept goes back out on a \
+       re-ask — see this test's comment"
+    );
+    assert!(
+      !overruled_by_a_hand(&sc.row("may.jpg"), &criteria),
+      "and the evidence of the overrule is gone with it: decision and answers \
+       agree again, so no later reader can tell the two apart"
+    );
+  }
+
+  /// The size floor runs before the model, and a count is the only way to know it:
+  /// a floor that quietly asked anyway looks, from the folders, exactly like a
+  /// floor that worked.
+  #[test]
+  fn a_photo_under_the_size_floor_never_reaches_the_judge() {
+    let mut sc = Scenario::new();
+    sc.sized("thumb.jpg", 40, Verdict::Say(KEEP));
+    sc.photo("real.jpg", Verdict::Say(KEEP));
+    let mut cfg = sc.config();
+    cfg.output.min_long_side = 64;
+
+    let summary = sc.run(&cfg, DECIDING).unwrap();
+    assert_eq!((summary.too_small, summary.keep), (1, 1));
+    assert_eq!(
+      sc.asked(),
+      1,
+      "the thumbnail is excluded before a request is built for it"
+    );
+  }
+
+  /// A judge that cannot answer must give back its claim on the dedup index:
+  /// "duplicate" is terminal, so a failure that keeps it files the rest of a burst
+  /// as duplicates of a photo that was never placed. Two byte-identical files and
+  /// a model that refuses both is the only way to watch the claim be given back.
+  #[test]
+  fn a_judge_that_fails_gives_back_its_claim_on_the_index() {
+    let mut sc = Scenario::new();
+    sc.photo("a.jpg", Verdict::Dead);
+    sc.copy("b.jpg", "a.jpg");
+    let cfg = sc.config();
+
+    let summary = sc.run(&cfg, DECIDING).unwrap();
+    assert_eq!(summary.errors, 2, "both were asked and both failed");
+    assert_eq!(
+      summary.dup_exact, 0,
+      "the second was not filed as a duplicate of a photo that was never placed"
+    );
+    assert_eq!(summary.placed, 0);
+    assert_eq!(sc.landed_in("a.jpg"), "errors");
+    assert_eq!(sc.landed_in("b.jpg"), "errors");
+    assert_eq!(
+      (listing(&sc.fx.f).len(), listing(&sc.fx.r).len()),
+      (0, 0),
+      "a failure leaves nothing in the library's folders"
+    );
+    // Both rows own the copy they left behind, which is what lets a later success
+    // clear it: an unowned JPEG in `errors/` is a file nobody can account for.
+    assert_eq!(summary.error_jpegs, 2);
+    for name in ["a.jpg", "b.jpg"] {
+      let row = sc.row(name);
+      assert_eq!(row.status, STATUS_ERROR);
+      assert!(
+        row.out_path.is_some(),
+        "{name} converted, so its JPEG is where a human can look at it"
+      );
+    }
+    assert_eq!(
+      sc.asked(),
+      2,
+      "and neither was skipped as a duplicate"
+    );
+  }
+
+  /// Retrying one of those is what the error row is for: `--retry-errors` gets the
+  /// photo placed for real once the model answers, and the copy it was holding
+  /// goes away.
+  #[test]
+  fn a_judge_that_starts_answering_finishes_the_job() {
+    let mut sc = Scenario::new();
+    sc.photo("a.jpg", Verdict::Dead);
+    let cfg = sc.config();
+    assert_eq!(sc.run(&cfg, DECIDING).unwrap().errors, 1);
+
+    sc.say("a.jpg", KEEP);
+    let retried = sc.run(&cfg, RETRYING).unwrap();
+    assert_eq!(retried.placed, 1);
+    assert_eq!(sc.landed_in("a.jpg"), "final");
+    assert_eq!(
+      listing(&sc.fx.e).len(),
+      0,
+      "the copy held for a human is removed once the photo is placed"
+    );
+  }
+
+  /// The answers are written into the JPEG as well as the row, and `--re-ask`
+  /// moves both. That is the whole point of the packet: it is what `rebuild` reads
+  /// back when the manifest is gone, so a stale packet is a stale library.
+  #[test]
+  fn answers_reach_the_jpeg_and_re_ask_overwrites_them() {
+    let mut sc = Scenario::new();
+    sc.photo("a.jpg", Verdict::Say(KEEP));
+    let cfg = sc.config();
+    sc.run(&cfg, DECIDING).unwrap();
+
+    let packet = |sc: &Scenario| {
+      let out = sc.row("a.jpg").out_path.expect("placed");
+      provenance::from_exif(&std::fs::read(out).unwrap())
+        .unwrap()
+        .expect("a keeper is stamped")
+        .answers
+        .expect("and carries the answers it was decided on")
+    };
+    let first = packet(&sc);
+    assert!(first.contains("portrait"), "{first}");
+    assert_eq!(
+      first,
+      sc.row("a.jpg").answers.expect("the row says it too"),
+      "the file and the row agree, or one of them is a lie"
+    );
+
+    // The same library, and a model that has changed its mind about one photo.
+    sc.say("a.jpg", BLUR);
+    let again = sc.run(&cfg, DECIDING).unwrap();
+    assert_eq!(
+      again.todo, 0,
+      "a decided photo is not reopened by an ordinary run"
+    );
+
+    let asked = sc.run(&cfg, RE_ASKING).unwrap();
+    assert_eq!(
+      asked.todo, 1,
+      "--re-ask is how a changed answer reaches a library"
+    );
+    assert_eq!(sc.landed_in("a.jpg"), "exclude");
+    let second = packet(&sc);
+    assert!(second.contains("blur"), "{second}");
+    assert!(
+      !second.contains("portrait"),
+      "the answers it wrote are overwritten, not appended to: {second}"
+    );
+    assert_eq!(
+      second,
+      sc.row("a.jpg").answers.expect("in the row as well"),
+      "and the two still agree afterwards"
+    );
+  }
+
+  /// The second model, through the same seam: a keeper gets the sentence the
+  /// writer wrote, in its row and in its JPEG, and a photo the decision threw out
+  /// is never described at all — which is the whole reason the pass runs after
+  /// triage rather than during it.
+  ///
+  /// The caption is named off the photo's own pixels, so the one under test is
+  /// provably the sentence written about *this* keeper: a pass that mixed two
+  /// files up would still put a plausible sentence somewhere.
+  #[test]
+  fn a_caption_lands_on_the_keeper_and_nowhere_else() {
+    let mut sc = Scenario::new();
+    sc.photo("keeper.jpg", Verdict::Say(KEEP));
+    sc.photo("blur.jpg", Verdict::Say(BLUR));
+    let mut cfg = sc.config();
+    cfg.describe.workers = 1;
+
+    let writer = FakeWriter::new(|_, prompt| {
+      let jpeg = prompt.jpeg().expect(
+        "a caption is written about a photo, not a paragraph",
+      );
+      let mode = mode_of(jpeg);
+      Ok(format!("ALT: caption number {mode}\nLANDMARK: none"))
+    });
+    sc.judged(
+      &cfg,
+      Options {
+        captions: Captions::Missing,
+        ..DECIDING
+      },
+      Some(&writer),
+    )
+    .unwrap();
+
+    let keeper = sc.row("keeper.jpg");
+    assert_eq!(
+      writer.asked(),
+      1,
+      "the photo in `exclude/` was not described, and was not even asked about"
+    );
+
+    // In the file, merged with the packet that was already there: the merge is
+    // what keeps the most expensive fact in a library readable without the tool,
+    // and the rule is that adding a caption costs nothing that was already in it.
+    let out = keeper.out_path.expect("a keeper has a JPEG");
+    let packet = provenance::from_exif(&std::fs::read(&out).unwrap())
+      .unwrap()
+      .expect("a keeper is stamped");
+    assert_eq!(packet.alt.as_deref(), Some("caption number 0"));
+    assert_eq!(
+      packet.answers, keeper.answers,
+      "the decision the caption was written on top of is still in the file"
+    );
+
+    // And on the row, which is what the next `--describe` resumes from — the
+    // column is the marker, so a pass that wrote the file and not the row would
+    // show up here as a keeper still waiting to be described. Landmarks are a
+    // column rather than a packet field, and the prompt's `none` is a decline and
+    // not a claim, so nothing in the library names a place.
+    let m = Manifest::open(&sc.fx.db).unwrap();
+    let counts = m.caption_counts().unwrap();
+    assert_eq!(
+      (counts.keepers, counts.described, counts.landmarks),
+      (1, 1, 0)
+    );
+    assert!(
+      m.caption_targets(false).unwrap().is_empty(),
+      "the keeper is finished, so an overnight pass has nothing left to ask"
+    );
   }
 
   struct TempDir(PathBuf);

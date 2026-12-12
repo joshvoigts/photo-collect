@@ -23,16 +23,14 @@
 //! human says otherwise, which is why `suggested` and `name` are two columns rather
 //! than one, and why nothing but `occasions --name` writes the second.
 
-use crate::config::{Describe, Occasions};
-use crate::decide;
+use crate::config::Occasions;
 use crate::describe;
 use crate::manifest::{Manifest, Session, SessionText};
+use crate::model::{Prompt, Writer};
 use crate::naming;
-use anyhow::{anyhow, bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{anyhow, bail, Result};
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use ureq::Agent;
 
 /// Offsets from UTC are whole hours or fractions of a quarter-hour (India is
 /// +5:30, Nepal +5:45), so the difference between an EXIF stamp and the same
@@ -349,9 +347,9 @@ pub fn session_filter(raw: &str) -> String {
 
 /// The prompt that proposes a session's label.
 ///
-/// A `const` for the same reason `describe::PROMPT` is one: two runs over the same
-/// library have to say the same thing, and a change of wording belongs in a diff
-/// rather than in somebody's config file.
+/// A `const` for the same reason [`crate::describe::PROMPT`] is one: two runs over
+/// the same library have to say the same thing, and a change of wording belongs in
+/// a diff rather than in somebody's config file.
 ///
 /// It asks for a note in a calendar rather than a title, and it refuses proper
 /// nouns on purpose. The model is told what the photos are of and never who was
@@ -468,28 +466,25 @@ fn wanted(sessions: &[Session], sweep: Sweep) -> Vec<&Session> {
     .collect()
 }
 
-/// Walk the queue, asking `generate` for each label and storing whatever comes
+/// Walk the queue, asking `writer` for each label and storing whatever comes
 /// back.
 ///
 /// Split from the transport for the reason `describe::drain` is: the interesting
 /// part here is which rows a success writes, what a failure leaves, and when the
 /// whole thing gives up — and none of that should need a server, a port, or a
-/// sandbox that allows `bind`. `generate` is handed the finished brief, so the
-/// prompt assembly stays on this side of the seam too.
+/// sandbox that allows `bind`. The brief is assembled on this side of the seam
+/// too, so what a test reads is the words the model was shown.
 ///
 /// Sequential on purpose. `[describe].workers` exists because a caption backfill
 /// is tens of thousands of requests sharing one inference box; a library's
 /// sessions number in the hundreds, and one by one keeps the requests arriving in
 /// the order the queue is in and makes the giving-up rule a loop counter rather
 /// than two atomics.
-fn ask_each<Generate>(
+fn ask_each(
   manifest: &Manifest,
   queue: &[&Session],
-  mut generate: Generate,
-) -> Result<Suggestions>
-where
-  Generate: FnMut(&str) -> Result<String>,
-{
+  writer: &dyn Writer,
+) -> Result<Suggestions> {
   let mut out = Suggestions::default();
   let total = queue.len();
   for (n, s) in queue.iter().enumerate() {
@@ -499,7 +494,7 @@ where
     // which is the one to distrust — but only once there is a label to distrust,
     // so this is remembered here and counted where the write happens.
     let blind = text.captions.is_empty();
-    match generate(&brief(s, &text)) {
+    match named(writer, &brief(s, &text)) {
       Ok(label) => {
         manifest.set_suggestion(&s.id, &label)?;
         out.written += 1;
@@ -529,6 +524,22 @@ where
   Ok(out)
 }
 
+/// One ask, one label: the brief in, six usable words out.
+///
+/// A reply that says nothing is a failure rather than an empty suggestion, and it
+/// is one here rather than in the transport because *this* is where six words are
+/// what was asked for. A stored nothing would retire the session from every future
+/// sweep, since `suggested` is the resume marker.
+fn named(writer: &dyn Writer, brief: &str) -> Result<String> {
+  let reply = writer.say(&Prompt::text(brief))?;
+  parse_label(&reply).ok_or_else(|| {
+    anyhow!(
+      "the model returned no label: {}",
+      describe::brief_text(&reply)
+    )
+  })
+}
+
 /// Ask the description model to label these sessions, and store what it says as a
 /// *suggestion* — never as a name.
 ///
@@ -537,13 +548,10 @@ where
 /// human's `--name` outranks it for good.
 pub fn suggest(
   manifest: &Manifest,
-  cfg: &Describe,
+  writer: &dyn Writer,
   sessions: &[Session],
   sweep: Sweep,
 ) -> Result<Suggestions> {
-  let url = cfg.url.as_deref().context(
-    "no description model: set [describe].url, or drop --suggest",
-  )?;
   let queue = wanted(sessions, sweep);
   if queue.is_empty() {
     return Ok(Suggestions::default());
@@ -558,74 +566,7 @@ pub fn suggest(
       queue.len()
     );
   }
-  let agent = describe::agent();
-  ask_each(manifest, &queue, |brief| {
-    ask(&agent, url, &cfg.name, brief)
-  })
-}
-
-/// Ceiling on what one label generation may write into the manifest. The reason
-/// is the caption step's: it bounds a runaway reply rather than trusting one.
-const MAX_TOKENS: u32 = 40;
-
-/// The body sent to `/v1/chat/completions` for one session label, built apart from
-/// the request so its shape can be asserted, which is why `describe::request` is
-/// split out too. A missing `model` or a wrong part name is a 400 or 404 on every
-/// session in the sweep, which is exactly the class of mistake that should not
-/// have to be discovered by paying for a run to find it.
-fn label_request(model: &str, brief: &str) -> Value {
-  json!({
-    // Required by llama-server's OpenAI-compatible layer, like the caption
-    // request's: a server that routes on the field 404s a name it is not serving.
-    "model": model,
-    // Greedy, like the caption pass: the same library has to yield the same
-    // labels, so a re-run is a diff and not a fresh roll.
-    "temperature": 0.0,
-    // Six words, with room for a model that dresses them up and a ceiling on
-    // what one runaway generation can write into the manifest.
-    "max_tokens": MAX_TOKENS,
-    "stream": false,
-    // Text and no image, and so a plain string rather than the caption step's
-    // typed content parts: the frames were already looked at, by the pass that
-    // wrote the captions this brief quotes. That is what makes naming cheap
-    // enough to run over a whole library — it is reading the library, not
-    // re-examining 312 photographs.
-    "messages": [{ "role": "user", "content": brief }],
-  })
-}
-
-/// One request: the brief in, a label out.
-///
-/// Text and no image — the frames were already looked at, by the pass that wrote
-/// the captions this brief quotes. That is what makes naming cheap enough to run
-/// over a whole library and good enough to accept: it is reading the library, not
-/// re-examining 312 photographs.
-fn ask(
-  agent: &Agent,
-  url: &str,
-  model: &str,
-  brief: &str,
-) -> Result<String> {
-  let body = label_request(model, brief);
-  let resp = decide::post_json(
-    agent,
-    url,
-    "chat/completions",
-    &body,
-    "label",
-  )?;
-  let reply = describe::content(&resp).ok_or_else(|| {
-    anyhow!(
-      "response has no message content: {}",
-      decide::brief(&resp)
-    )
-  })?;
-  parse_label(&reply).ok_or_else(|| {
-    anyhow!(
-      "the model returned no label: {}",
-      describe::brief_text(&reply)
-    )
-  })
+  ask_each(manifest, &queue, writer)
 }
 
 /// The text a suggestion is made of: the prompt, and what the library already
@@ -868,8 +809,9 @@ mod tests {
   use crate::manifest::{
     Listing, Manifest, Record, STATUS_EXCLUDED, STATUS_PLACED,
   };
-  use std::cell::Cell;
+  use crate::model::FakeWriter;
   use std::path::Path;
+  use std::sync::Mutex;
 
   const HOUR: i64 = 3600;
 
@@ -1681,9 +1623,13 @@ mod tests {
     let list = m.sessions(&page(), 0.5).unwrap();
     let queue = wanted(&list.sessions, Sweep::Untitled);
     assert!(queue.is_empty());
-    let pass = ask_each(&m, &queue, |_| {
-      unreachable!("an answered session is never asked")
-    })
+    let pass = ask_each(
+      &m,
+      &queue,
+      &FakeWriter::new(|_, _| {
+        unreachable!("an answered session is never asked")
+      }),
+    )
     .unwrap();
     assert_eq!(
       (pass.written, pass.failed, pass.stopped),
@@ -1754,14 +1700,19 @@ mod tests {
     let list = m.sessions(&page(), 0.5).unwrap();
     let queue = wanted(&list.sessions, Sweep::Untitled);
     assert_eq!(queue.len(), 1, "only the unnamed, unguessed session");
-    let pass = ask_each(&m, &queue, |brief| {
-      // The brief is the interesting input, so assert on it from in here: the
-      // categories, and the captions the session actually has.
-      assert!(brief.contains("occasion 3"), "{brief}");
-      assert!(brief.contains("Caption number 0"), "{brief}");
-      assert!(brief.contains("the old lighthouse"), "{brief}");
-      Ok("birthday party, backyard".to_string())
-    })
+    let pass = ask_each(
+      &m,
+      &queue,
+      &FakeWriter::new(|_, prompt| {
+        let brief = prompt.instruction();
+        // The brief is the interesting input, so assert on it from in here: the
+        // categories, and the captions the session actually has.
+        assert!(brief.contains("occasion 3"), "{brief}");
+        assert!(brief.contains("Caption number 0"), "{brief}");
+        assert!(brief.contains("the old lighthouse"), "{brief}");
+        Ok("birthday party, backyard".to_string())
+      }),
+    )
     .unwrap();
     assert_eq!(
       (pass.written, pass.failed, pass.blind, pass.stopped),
@@ -1796,14 +1747,19 @@ mod tests {
     let queue = wanted(&list.sessions, Sweep::Untitled);
     assert_eq!(queue[0].id, bare);
 
-    let mut said = None;
-    let pass = ask_each(&m, &queue, |brief| {
-      said = Some(brief.to_string());
-      Ok("family, indoors".to_string())
-    })
+    let said = Mutex::new(Vec::<String>::new());
+    let pass = ask_each(
+      &m,
+      &queue,
+      &FakeWriter::new(|_, prompt| {
+        said.lock().unwrap().push(prompt.instruction().into());
+        Ok("family, indoors".to_string())
+      }),
+    )
     .unwrap();
     assert_eq!((pass.written, pass.blind), (1, 1));
-    let brief = said.expect("one brief");
+    let brief =
+      said.lock().unwrap().first().expect("one brief").clone();
     assert!(
       brief.contains("nobody has described"),
       "the model is told it is working without captions: {brief}"
@@ -1835,12 +1791,9 @@ mod tests {
     let queue = wanted(&list.sessions, Sweep::Untitled);
     assert_eq!(queue.len(), 20);
 
-    let asked = Cell::new(0usize);
-    let pass = ask_each(&m, &queue, |_| {
-      asked.set(asked.get() + 1);
-      Err(anyhow!("connection refused"))
-    })
-    .unwrap();
+    let dead =
+      FakeWriter::new(|_, _| Err(anyhow!("connection refused")));
+    let pass = ask_each(&m, &queue, &dead).unwrap();
     assert!(
       pass.stopped,
       "nothing worked, so the pass said so and quit"
@@ -1851,7 +1804,7 @@ mod tests {
       "eight requests is the bill for discovering the server is not there"
     );
     assert_eq!(
-      asked.get(),
+      dead.asked(),
       8,
       "and it stopped asking rather than trying the other twelve"
     );
@@ -1868,15 +1821,17 @@ mod tests {
     // The conjunction is what makes the guard safe: one failure among many
     // successes is a session the model could not label, and the rest still get
     // their guesses.
-    let n = Cell::new(0usize);
-    let pass = ask_each(&m, &queue, |_| {
-      let i = n.replace(n.get() + 1);
-      if i == 0 {
-        Err(anyhow!("one unreadable row"))
-      } else {
-        Ok("afternoon, outdoors".to_string())
-      }
-    })
+    let pass = ask_each(
+      &m,
+      &queue,
+      &FakeWriter::new(|n, _| {
+        if n == 0 {
+          Err(anyhow!("one unreadable row"))
+        } else {
+          Ok("afternoon, outdoors".to_string())
+        }
+      }),
+    )
     .unwrap();
     assert!(
       !pass.stopped,
@@ -1958,27 +1913,6 @@ mod tests {
     // so nothing wrong is stored and the next run asks again, and `--name` writes
     // it directly — which is the direction this whole step errs in.
     assert_eq!(parse_label("NAME: no party, just dinner"), None);
-  }
-
-  /// The one thing about this request that fails the whole sweep rather than one
-  /// session, so it is asserted the way `describe::request` is: a server that
-  /// routes on `model` answers 404 to a name it is not serving, and a body with
-  /// no `model` at all is refused outright.
-  #[test]
-  fn the_label_request_carries_the_name_and_no_image() {
-    let body = label_request("lfm-vl", "the finished brief");
-    assert_eq!(body["model"], "lfm-vl");
-    assert_eq!(body["temperature"], 0.0);
-    assert_eq!(body["max_tokens"], MAX_TOKENS);
-    assert_eq!(body["stream"], false);
-    assert_eq!(body["messages"][0]["role"], "user");
-    // Text, not the caption step's typed content parts: naming reads the
-    // library, and an image here would be the whole cost of the step.
-    assert_eq!(body["messages"][0]["content"], "the finished brief");
-    assert!(
-      body["messages"][0]["content"].as_array().is_none(),
-      "no multimodal parts: a label costs one short text generation"
-    );
   }
 
   /// A session id typed from memory arrives with the punctuation of a date, and

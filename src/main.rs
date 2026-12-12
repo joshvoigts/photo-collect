@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,7 @@ mod decode;
 mod describe;
 mod export;
 mod manifest;
+mod model;
 mod naming;
 mod occasion;
 mod phash;
@@ -19,6 +20,7 @@ mod walk;
 
 use decide::Answers;
 use manifest::{DecisionFilter, Manifest, Record};
+use model::Http;
 use occasion::Sweep;
 use pipeline::Captions;
 
@@ -688,17 +690,23 @@ fn main() -> Result<()> {
       }
       // A suggestion costs a generation per session, so it is checked the way
       // `--describe` is — once, here, naming the key — rather than once per
-      // session with a URL that goes nowhere.
-      if suggest {
+      // session with a URL that goes nowhere. And the writer is built in the same
+      // breath it is checked in: `--suggest` is the only thing here that speaks to
+      // a model, so there is one place that decides whether there is somebody to
+      // ask, and nothing downstream has to agree with it.
+      let writer = if suggest {
         cfg.validate()?;
-        if cfg.describe.url.is_none() {
-          bail!(
+        let url = cfg.describe.url.as_deref().ok_or_else(|| {
+          anyhow!(
             "--suggest needs a vision-language model: set \
              [describe].url (it is the model that can write, not the \
              [model].url that only decides)"
-          );
-        }
-      }
+          )
+        })?;
+        Some(Http::writing(url, &cfg.describe.name))
+      } else {
+        None
+      };
       if let Some(label) = name.as_deref().map(str::trim) {
         if label.is_empty() {
           bail!("--name wants a label: `--name \"Sample wedding\"`");
@@ -749,7 +757,7 @@ fn main() -> Result<()> {
       if suggest {
         let pass = occasion::suggest(
           &m,
-          &cfg.describe,
+          writer.as_ref().expect("checked above"),
           &list.sessions,
           if listing.session.is_some() {
             // One session asked about by id: re-asking is the point.
