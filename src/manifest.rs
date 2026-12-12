@@ -358,6 +358,29 @@ pub struct HashIndex {
   pub sha: HashMap<String, String>,
 }
 
+/// One row as the cluster pass needs it: the two links that make a duplicate, the
+/// hash a name is built out of, and whatever file the row claims.
+///
+/// Its own struct rather than [`Record`], for the same reason [`OccasionRow`] is:
+/// a pass that reads four columns and writes none of them should not be handed a
+/// row-shaped thing that looks writable.
+#[derive(Debug)]
+pub struct ClusterRow {
+  pub src_path: String,
+  pub status: String,
+  /// The source's own content hash, which is the half of a `dup=` line that still
+  /// matches after the source has been renamed, moved, or copied without its
+  /// timestamps.
+  pub sha256: Option<String>,
+  /// The row this one was filed as a duplicate of — the link a cluster is made of,
+  /// and not the keeper. See [`crate::cluster`].
+  pub near_of: Option<String>,
+  /// Set on a near-duplicate and NULL on an exact one, which is why one pair of
+  /// columns carries both what a duplicate was and how far off it was.
+  pub near_dist: Option<i64>,
+  pub out_path: Option<String>,
+}
+
 /// Which decision a listing should show: all of them, one of the three the
 /// model can produce, or the rows nothing has decided yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -620,6 +643,42 @@ impl Manifest {
       index.sha.insert(hex, path);
     }
     Ok(index)
+  }
+
+  /// Every row the cluster pass can stand on, in one read.
+  ///
+  /// Two kinds, and the `WHERE` says which. Rows that name a source they duplicate:
+  /// every link of every chain, whatever they have become since, because a
+  /// duplicate that errored or went `gone` on a later run still carries the `near_of`
+  /// the next link points at. And rows that claim a file: the only places a chain
+  /// can land, `gone` ones included — a keeper whose source walked off the library
+  /// has to read as *gone*, which is a finding, rather than as a row that never
+  /// existed, which is a dead end with nothing to say about itself.
+  ///
+  /// Everything else is neither a link nor a landing, and a library of seventy-five
+  /// thousand photos has no reason to hand over seventy-five thousand rows to answer
+  /// a question about the ten thousand that were folded into something.
+  pub fn cluster_rows(&self) -> Result<Vec<ClusterRow>> {
+    let conn = self.conn();
+    let mut stmt = conn.prepare(
+      "SELECT src_path, status, sha256, near_of, near_dist, out_path \
+         FROM photos \
+        WHERE near_of IS NOT NULL OR out_path IS NOT NULL",
+    )?;
+    let rows = stmt
+      .query_map([], |r| {
+        Ok(ClusterRow {
+          src_path: r.get(0)?,
+          status: r.get(1)?,
+          sha256: r.get(2)?,
+          near_of: r.get(3)?,
+          near_dist: r.get(4)?,
+          out_path: r.get(5)?,
+        })
+      })?
+      .filter_map(|r| r.ok())
+      .collect();
+    Ok(rows)
   }
 
   /// Mark rows under `root` whose source file vanished as `gone`. Outputs

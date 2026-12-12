@@ -372,6 +372,12 @@ pub(crate) fn no_claim(text: &str) -> bool {
 pub struct Pass {
   /// Captions written this run.
   pub described: usize,
+  /// Keepers whose file already said exactly what the model said, so no JPEG was
+  /// rewritten. `--re-describe` over a library whose prompt has not moved is all
+  /// of these and none of the writing, which is the number that proves it: the pass
+  /// that can rewrite the library is the one that should never change it without
+  /// meaning to.
+  pub unchanged: usize,
   /// Photos whose generation failed. Their rows are untouched — `alt` is still
   /// NULL — so the next `--describe` tries them again, which is the only reason a
   /// failure here is recoverable rather than permanent.
@@ -401,6 +407,9 @@ impl Pass {
         self.counts.described, self.counts.keepers
       ),
     ];
+    if self.unchanged > 0 {
+      parts.push(format!("{} files already said it", self.unchanged));
+    }
     if self.counts.landmarks > 0 {
       parts
         .push(format!("{} claim a landmark", self.counts.landmarks));
@@ -606,6 +615,7 @@ pub fn run(
   if targets.is_empty() {
     return Ok(Pass {
       described: 0,
+      unchanged: 0,
       failed: 0,
       abandoned: 0,
       counts,
@@ -623,16 +633,28 @@ pub fn run(
   let url = url.to_string();
   let model = cfg.name.clone();
   let workers = cfg.workers.min(targets.len());
+  // Not a fourth `Outcome`: the queue's three states are about the row and the
+  // generation, and whether the *file* changed is a fact about the JPEG beside
+  // them, so `drain` stays about the queue. Counted on the arm that says the row
+  // took the caption, so a keeper that went away mid-generation is not in both
+  // numbers and the counts a pass prints still add up to the keepers it worked on.
+  let unchanged = AtomicUsize::new(0);
   let drained = drain(targets, workers, |target| {
     match describe_one(&agent, &url, &model, &target.out_path) {
-      Ok((shot, rest)) => {
-        note_packet(&target.out_path, &rest);
+      Ok(out) => {
+        let rewrote = out.rewrote;
+        note_packet(&target.out_path, &out.rest);
         match manifest.set_caption(
           &target.src_path,
-          &shot.alt,
-          shot.landmark.as_deref(),
+          &out.shot.alt,
+          out.shot.landmark.as_deref(),
         ) {
-          Ok(true) => Outcome::Described,
+          Ok(true) => {
+            if !rewrote {
+              unchanged.fetch_add(1, Ordering::Relaxed);
+            }
+            Outcome::Described
+          }
           // The row went away mid-generation: nothing is broken, but the caption
           // was written for a photo that is no longer here. It is in the JPEG too
           // now, which is the better of the two places to have left it.
@@ -675,6 +697,7 @@ pub fn run(
   let counts = manifest.caption_counts()?;
   Ok(Pass {
     described: drained.described,
+    unchanged: unchanged.load(Ordering::Relaxed),
     failed: drained.failed,
     abandoned: drained.abandoned,
     counts,
@@ -700,12 +723,19 @@ pub fn run(
 /// where the opposite order loses a caption forever and quietly, because the column
 /// would already say the photo had been described. It is the same instinct as
 /// `try_process` discarding an old output only once the new one has landed.
+///
+/// And the bytes are compared before they are written, which is the cluster pass's
+/// rule adopted here: `--re-describe` exists to push a changed prompt through a
+/// library, and a library whose prompt has *not* changed should come out of it
+/// exactly as it went in. Restamping a packet that already says this produces the
+/// same bytes, so "same bytes" is the honest test of "nothing to say", and the one
+/// that cannot be fooled by a caption that merely looks the same length.
 fn describe_one(
   agent: &Agent,
   url: &str,
   model: &str,
   out_path: &str,
-) -> Result<(Caption, provenance::Restamped)> {
+) -> Result<Described> {
   let path = Path::new(out_path);
   let jpeg = std::fs::read(path)
     .with_context(|| format!("reading {}", path.display()))?;
@@ -714,20 +744,24 @@ fn describe_one(
   let (stamped, rest) =
     provenance::restamp(&jpeg, |prov| prov.alt = Some(alt))
       .context("merging the caption into the packet already there")?;
-  write_back(path, &stamped)?;
-  Ok((shot, rest))
+  let rewrote = stamped != jpeg;
+  if rewrote {
+    provenance::write_stamped(path, &stamped)?;
+  }
+  Ok(Described {
+    shot,
+    rewrote,
+    rest,
+  })
 }
 
-/// Replace a keeper with the restamped bytes, by way of a `.part` file so a run
-/// killed mid-write leaves the old JPEG standing rather than a truncated one that
-/// looks described. The same pattern as `pipeline::write_output`, for the case
-/// where the name is already chosen and only the bytes change.
-fn write_back(path: &Path, jpeg: &[u8]) -> Result<()> {
-  let tmp = path.with_extension("jpg.part");
-  std::fs::write(&tmp, jpeg)
-    .with_context(|| format!("writing {}", tmp.display()))?;
-  std::fs::rename(&tmp, path)
-    .with_context(|| format!("replacing {}", path.display()))
+/// One keeper the caption pass finished with.
+struct Described {
+  shot: Caption,
+  /// Whether the JPEG changed at all. `false` is the caption the file already
+  /// carried, which is a generation spent and no write owed.
+  rewrote: bool,
+  rest: provenance::Restamped,
 }
 
 /// The one line per keeper worth telling the operator about, and only when there is
@@ -1092,14 +1126,17 @@ mod tests {
   /// overnight, so the denominator is part of the contract.
   #[test]
   fn the_pass_reports_where_the_library_stands() {
-    let pass = |described, failed, abandoned, counts| Pass {
-      described,
-      failed,
-      abandoned,
-      counts,
-    };
+    let pass =
+      |described, unchanged, failed, abandoned, counts| Pass {
+        described,
+        unchanged,
+        failed,
+        abandoned,
+        counts,
+      };
     let line = pass(
       1204,
+      0,
       0,
       0,
       CaptionCounts {
@@ -1116,8 +1153,13 @@ mod tests {
       !line.contains("failed"),
       "a quiet run does not grow a zero: {line}"
     );
+    assert!(
+      !line.contains("already said it"),
+      "nor of the files it did not touch: {line}"
+    );
     // A failure is provisional — the photo is retried — but never invisible.
     let line = pass(
+      0,
       0,
       3,
       2,
@@ -1134,6 +1176,26 @@ mod tests {
       !line.contains("claim a landmark"),
       "no claim, no clause: {line}"
     );
+  }
+
+  /// `--re-describe` over a prompt that has not moved: every generation paid for,
+  /// not one JPEG rewritten, and the line says so rather than printing a number of
+  /// writes that never happened.
+  #[test]
+  fn a_re_describe_that_changed_its_own_mind_says_so() {
+    let line = Pass {
+      described: 3402,
+      unchanged: 3402,
+      failed: 0,
+      abandoned: 0,
+      counts: CaptionCounts {
+        keepers: 3402,
+        described: 3402,
+        landmarks: 0,
+      },
+    }
+    .line();
+    assert!(line.contains("3402 files already said it"), "{line}");
   }
 
   /// The stop is keyed on *nothing having succeeded* on purpose: eight bad

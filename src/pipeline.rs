@@ -1,3 +1,4 @@
+use crate::cluster;
 use crate::config::{Config, NearPolicy};
 use crate::decide::{self, Decision};
 use crate::decode;
@@ -11,7 +12,7 @@ use crate::manifest::{
 use crate::naming;
 use crate::occasion;
 use crate::phash;
-use crate::provenance::{self, Identity, IdentityForm, Reading};
+use crate::provenance::{self, Identity, Reading};
 use crate::walk::{self, Found};
 use anyhow::{bail, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
@@ -385,11 +386,7 @@ fn disagrees(
   // The one function that knows how each form is spelled is what renders it,
   // which is also what makes a `dir=` that no longer resolves — a lost salt, a
   // remounted share — show up here as the disagreement that it is.
-  let form = match prov.identity {
-    Identity::Content => None,
-    Identity::Plain(_) => Some(IdentityForm::Plain),
-    Identity::Name { .. } => Some(IdentityForm::Name),
-  };
+  let form = prov.identity.form();
   if let Some(form) = form {
     let claim = form.identity(salt, Path::new(&row.src_path));
     if !same_identity(&prov.identity, &claim) {
@@ -926,6 +923,10 @@ pub fn run(
   if todo.is_empty() {
     println!("nothing to do{}", skipped_note(summary.skipped_roots));
     settle_occasions(&manifest, cfg)?;
+    // A cluster is assembled from what the rows say, not from what this run did,
+    // so a run with nothing to process still has work for this pass — and the run
+    // that first reaches an already-ingested library is exactly such a run.
+    stamp_clusters(&manifest, cfg, &salt)?;
     // A run with nothing to *process* is the common way a caption pass gets
     // started — the library is already ingested, and tonight's job is the
     // captions — so this path runs it too, the same way it refreshes occasions.
@@ -1038,6 +1039,11 @@ pub fn run(
   summary.errors = counters.errors.load(Ordering::Relaxed);
   summary.error_jpegs = counters.error_jpegs.load(Ordering::Relaxed);
   settle_occasions(&manifest, cfg)?;
+  // The cluster before the captions: it is the cheap of the two — one query and a
+  // header read per keeper with duplicates — and captions stay last for the reason
+  // below, which is that a run should not spend the night describing photos the
+  // decision, or a hand tomorrow, is about to throw out.
+  stamp_clusters(&manifest, cfg, &salt)?;
   // Captions last: they are the slow pass by a wide margin, they read the JPEGs
   // the workers just placed, and a run that has not finished deciding should not
   // spend the night describing photos that the decision (or a human moving the
@@ -1118,6 +1124,31 @@ fn settle_occasions(manifest: &Manifest, cfg: &Config) -> Result<()> {
       r.changed,
       occasion::offset_note(r.offset, r.agreed)
     );
+  }
+  Ok(())
+}
+
+/// Write every duplicate's name into the JPEG that stands in for it.
+///
+/// After placement and after the folders have been settled, because a cluster is
+/// assembled from what the rows and the folders say *now*: a keeper a hand dragged
+/// into `exclude/` this morning still owns its duplicates, and one whose file went
+/// missing owns nothing until a later run re-creates it. Cheap enough to run on
+/// every run — one query, and one 64 KiB read per keeper that has duplicates at
+/// all, compared against what the file already says before a byte is written — which
+/// is what makes it a pass rather than a command somebody has to remember.
+///
+/// It writes names into files and nothing else. Placement stays the folders'
+/// business, and no photo is a duplicate of anything because of what this pass
+/// wrote; it is written the other way round.
+fn stamp_clusters(
+  manifest: &Manifest,
+  cfg: &Config,
+  salt: &str,
+) -> Result<()> {
+  let pass = cluster::refresh(manifest, cfg.output.identity, salt)?;
+  if !pass.is_quiet() {
+    println!("{}", pass.line());
   }
   Ok(())
 }
@@ -3267,6 +3298,150 @@ mod tests {
     assert_eq!(
       prov.answers, None,
       "nothing was decided, so nothing was said"
+    );
+  }
+
+  /// The two rows a source and a byte-identical copy produce, in whichever order
+  /// the workers reached them: one JPEG, and the duplicate folded into it.
+  fn keeper_and_dup(fx: &Fixture) -> (Record, Record) {
+    let m = Manifest::open(&fx.db).unwrap();
+    let a = m.get(&key(fx, "a.jpg")).unwrap().expect("a row");
+    let b = m.get(&key(fx, "b.jpg")).unwrap().expect("b row");
+    let exact = a.status == STATUS_DUP_EXACT;
+    let (keeper, dup) = if exact { (b, a) } else { (a, b) };
+    assert_eq!(keeper.status, STATUS_PLACED);
+    assert_eq!(dup.status, STATUS_DUP_EXACT);
+    (keeper, dup)
+  }
+
+  /// What a JPEG on disk says about the sources folded into it.
+  fn names_in(out: &str) -> Vec<String> {
+    provenance::from_exif(&std::fs::read(out).unwrap())
+      .unwrap()
+      .expect("the output carries a packet")
+      .dup
+  }
+
+  /// Step 4 end to end: the JPEG a run leaves in a folder also names the copies it
+  /// stands in for. A duplicate has no file, so without this its whole origin is lost
+  /// the moment the manifest is, and "read the JPEGs" would leak a tenth of the
+  /// library back into every run.
+  #[test]
+  fn a_keeper_names_the_copy_folded_into_it() {
+    let fx = Fixture::new("cluster");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    std::fs::copy(fx.s.join("a.jpg"), fx.s.join("b.jpg")).unwrap();
+
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    let (keeper, dup) = keeper_and_dup(&fx);
+    let out = keeper.out_path.expect("the keeper's JPEG");
+    let names = names_in(&out);
+    assert_eq!(names.len(), 1, "one copy, one name");
+    assert!(
+      names[0].starts_with(dup.sha256.as_deref().unwrap()),
+      "the sha leads, because it is what still matches after a rename: {}",
+      names[0]
+    );
+    let basename = Path::new(&dup.src_path)
+      .file_name()
+      .unwrap()
+      .to_string_lossy()
+      .into_owned();
+    assert!(
+      names[0].ends_with(&format!(";name={basename}")),
+      "{}",
+      names[0]
+    );
+  }
+
+  /// A cluster whose chain ends with no live keeper is reported rather than written
+  /// into whichever JPEG looks most like the owner — and how this test reaches that
+  /// state is worth knowing, because the hole it lands in is in the tool today rather
+  /// than in this pass.
+  ///
+  /// Delete a keeper's JPEG and the next run takes the photo up again. But
+  /// `load_hashes` keys a sha by *whichever row it read last*, and duplicate rows
+  /// carry a sha too, so the bytes can answer to the copy instead: the keeper comes
+  /// back filed `dup_exact` of a row that has no file, and the two rows point at each
+  /// other. Nobody owns the cluster now, and the pass says so rather than picking a
+  /// JPEG out of the group. Step 6's cascade — resolve a source by sha against a row
+  /// that has a live output — is what turns the whole outcome into a rename.
+  #[test]
+  fn a_cluster_that_loses_every_keeper_is_reported_and_written_nowhere(
+  ) {
+    let fx = Fixture::new("cluster-orphaned");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    std::fs::copy(fx.s.join("a.jpg"), fx.s.join("b.jpg")).unwrap();
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    let (keeper, _) = keeper_and_dup(&fx);
+    let out = keeper.out_path.expect("the keeper's JPEG");
+    std::fs::remove_file(&out).unwrap();
+    let again =
+      run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    let m = Manifest::open(&fx.db).unwrap();
+    for name in ["a.jpg", "b.jpg"] {
+      assert_eq!(
+        m.get(&key(&fx, name)).unwrap().unwrap().status,
+        STATUS_DUP_EXACT,
+        "both copies now answer to the other: {name}"
+      );
+    }
+    assert_eq!(
+      again.placed, 0,
+      "nothing was placed, so nothing to stamp"
+    );
+    // The *reported* half of the name, asserted rather than printed where a test
+    // cannot see it: the pass is asked directly, and the two rows that answer to
+    // each other are one dead end and not two.
+    let pass =
+      cluster::refresh(&m, IdentityForm::Name, &salt_of(&fx.db))
+        .unwrap();
+    assert_eq!(
+      (pass.stamped, pass.orphaned),
+      (0, 1),
+      "{}",
+      pass.line()
+    );
+    // And no JPEG anywhere claims a cluster it cannot stand behind — which here
+    // means no JPEG at all: the folder lost the photo along with the record of it.
+    for dir in [&fx.r, &fx.f, &fx.x] {
+      for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "jpg") {
+          assert!(
+            names_in(&path.to_string_lossy()).is_empty(),
+            "{} names a cluster nobody owns",
+            path.display()
+          );
+        }
+      }
+    }
+  }
+
+  /// The pass runs on every run, so an unchanged library has to come out of it
+  /// untouched — not merely unchanged in meaning, unchanged in bytes. This is that
+  /// claim end to end, from the source walk through to the splice.
+  #[test]
+  fn a_second_run_rewrites_no_keeper_just_to_say_the_same_thing() {
+    let fx = Fixture::new("cluster-quiet");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    std::fs::copy(fx.s.join("a.jpg"), fx.s.join("b.jpg")).unwrap();
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    let (keeper, _) = keeper_and_dup(&fx);
+    let out = keeper.out_path.expect("the keeper's JPEG");
+    let before = std::fs::read(&out).unwrap();
+
+    let again =
+      run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    assert_eq!(again.todo, 0, "nothing to process");
+    assert_eq!(
+      std::fs::read(&out).unwrap(),
+      before,
+      "and nothing rewritten to say what it already said"
     );
   }
 }

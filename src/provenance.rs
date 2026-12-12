@@ -134,6 +134,23 @@ pub enum Identity {
   Content,
 }
 
+impl Identity {
+  /// Which spelling of "where it came from" this is, told by the keys present.
+  ///
+  /// The reading half of the rule [`IdentityForm`] exists to be written by: a
+  /// caller asking *what should I write* wants `[output] identity`, and a caller
+  /// asking *what did this file write* wants this. `None` is the answer when the
+  /// identity spells nothing at all — the `none` form, or a path with no basename
+  /// in it — and a caller that has to pick something then falls back to config.
+  pub fn form(&self) -> Option<IdentityForm> {
+    match self {
+      Identity::Plain(_) => Some(IdentityForm::Plain),
+      Identity::Name { .. } => Some(IdentityForm::Name),
+      Identity::Content => None,
+    }
+  }
+}
+
 /// `[output] identity`, and `--identity`: which of the three forms a *newly
 /// stamped* file is written in.
 ///
@@ -317,10 +334,20 @@ pub struct Provenance {
   pub alt: Option<String>,
   /// The other sources folded into this photo by dedup, one line each.
   ///
-  /// The spelling of an entry is the cluster pass's business; here they are opaque
-  /// lines whose only jobs are to come back out in the order they went in and to
-  /// be the last thing given up when the payload is too long — an unlisted source
-  /// looks new, gets read, and is caught by the perceptual hash.
+  /// The spelling of an entry is [`crate::cluster`]'s business; here they are
+  /// opaque lines whose only jobs are to come back out in the order they went in
+  /// and to be the last thing given up when the payload is too long — an unlisted
+  /// source looks new, gets read, and is caught by the perceptual hash.
+  ///
+  /// Written as a whole list and never appended to, which is the only way the
+  /// cluster pass can take a name back out when the source it named leaves the
+  /// library.
+  ///
+  /// One line of it may not be a name: a list the caps shortened ends with
+  /// `+N more`, and anything matching a source against these lines has to skip
+  /// that one first. Nothing here does, and nothing here can be fooled either way
+  /// — a name leads with sixty-four hex digits of sha, which is the whole reason
+  /// the sha is written first in every identity form.
   pub dup: Vec<String>,
   pub identity: Identity,
 }
@@ -1161,6 +1188,22 @@ pub fn restamp(
       dropped: block.dropped,
     },
   ))
+}
+
+/// Put stamped bytes back into the file they came from.
+///
+/// By way of a `.part` file, so a run killed mid-write leaves the old JPEG
+/// standing rather than a truncated one that looks stamped — the same pattern as
+/// `pipeline::write_output`, for the case where the name is already chosen and
+/// only the bytes change. Both passes that revisit a keeper write through here:
+/// "one function owns every stamped byte" is a claim about files as well as about
+/// the packet inside them, and a half-written JPEG is the way that claim breaks.
+pub fn write_stamped(path: &Path, jpeg: &[u8]) -> Result<()> {
+  let tmp = path.with_extension("jpg.part");
+  std::fs::write(&tmp, jpeg)
+    .with_context(|| format!("writing {}", tmp.display()))?;
+  std::fs::rename(&tmp, path)
+    .with_context(|| format!("replacing {}", path.display()))
 }
 
 /// How much of a file a provenance read looks at before it decides anything.
