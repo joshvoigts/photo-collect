@@ -60,7 +60,7 @@ pub struct Question {
 /// photo having been taken at one. The rest of an occasion — the four hundred
 /// shots of a stranger's elbow by the buffet — is not in any frame; it comes out
 /// of capture times clustering, which is derived rather than asked (see the
-/// occasions step in PLAN.md).
+/// occasions step in docs/plan-v2.md).
 ///
 /// Categories overlap on purpose. A child's birthday is `child`, `occasion` and
 /// probably `food` at once, which is what makes independent yes/no questions

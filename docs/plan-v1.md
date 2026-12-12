@@ -2,7 +2,7 @@
 
 > What v1 is and why it is shaped this way: walk, convert, dedupe, decide, place, with
 > sixteen category questions standing in for the original three. It shipped. The next phase —
-> faces, occasions, descriptions — lives in `PLAN.md`. Where this record and the code
+> faces, occasions, descriptions — lives in `plan-v2.md`. Where this record and the code
 > disagree, the code wins; it was kept current as the question set changed, including the
 > `answers` column migration and `--re-ask`.
 
@@ -75,7 +75,7 @@ One request per unique photo, sixteen `noul` questions with `criteria` pinning d
 | **category** (14) | `portrait`, `child`, `selfie`, `pet`, `nature`, `urban`, `architecture`, `vehicle`, `occasion`, `sports`, `food`, `art`, `screenshot`, `document` | metadata: one of the categories a human browses by |
 | **condition** (2) | `blur`, `sensitive` | a judgement about the photo rather than about what is in it, so it is never listed as a category |
 
-Every question must be answerable from the frame alone by someone who has never met the photographer. That rule is what shaped the list: no `travel`, because the same beach is a holiday or a Tuesday and only the photographer knows which; `occasion` about a celebration being *visible* (cake and candles, decorations, a gown, a stage, medals) rather than about the photo having been taken at one; `pet` kept separate from `nature`, whose criteria take in wild animals; `vehicle` added because a car, boat or plane otherwise has no question at all. Where a fact is not in the frame it is not a question — the rest of an occasion is derived from capture times instead (see `../PLAN.md`).
+Every question must be answerable from the frame alone by someone who has never met the photographer. That rule is what shaped the list: no `travel`, because the same beach is a holiday or a Tuesday and only the photographer knows which; `occasion` about a celebration being *visible* (cake and candles, decorations, a gown, a stage, medals) rather than about the photo having been taken at one; `pet` kept separate from `nature`, whose criteria take in wild animals; `vehicle` added because a car, boat or plane otherwise has no question at all. Where a fact is not in the frame it is not a question — the rest of an occasion is derived from capture times instead (see `plan-v2.md`).
 
 Response is `P(true)` per question, zero generated tokens, one read per question. No question answers "keep"; the decision reads only the questions you excluded on, all config-driven:
 
@@ -173,4 +173,4 @@ Keys: `[paths] sources/final/review/exclude/errors`, `[model] url/name/exclude_c
 
 ## Out of scope for v1
 
-Video, deleting anything, writing back to originals, live camera/phone ingest, GUI, automatic promotion out of `review/`. Faces, occasions and descriptions were judged out of scope for v1 and became the next phase: see `../PLAN.md`.
+Video, deleting anything, writing back to originals, live camera/phone ingest, GUI, automatic promotion out of `review/`. Faces, occasions and descriptions were judged out of scope for v1 and became the next phase: see `plan-v2.md`.

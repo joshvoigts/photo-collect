@@ -4345,7 +4345,7 @@ mod tests {
   /// all "a rendering, so it cannot disagree" has to mean in order to be true — and
   /// it is what lets step 6's `rebuild` read this file instead of the database.
   ///
-  /// PLAN.md phrases this as deleting the *manifest*; `export` renders the manifest,
+  /// `docs/plan-v3.md` phrases this as deleting the *manifest*; `export` renders the manifest,
   /// so what is deleted here is the record, and what is asserted is that the run's
   /// bytes and the command's bytes are the same bytes.
   #[test]
