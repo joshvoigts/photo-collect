@@ -29,11 +29,12 @@ use anyhow::{anyhow, bail, Context as _, Error, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 use std::fs::File;
 use std::io::{Cursor, Error as IoError, Read};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
 use std::str::FromStr;
 
@@ -160,8 +161,7 @@ impl Identity {
 /// a mounted source tree turns every digest back into a path without reading a
 /// file, and anything written after that carries whatever is configured now.
 /// `Plain` → `Name` does not undo itself — the paths are already inside every
-/// JPEG, and the ones mailed out in spring are still mailed. (`rebuild` is step
-/// 6's and unbuilt, so today the loose direction is the only one that has a route.)
+/// JPEG, and the ones mailed out in spring are still mailed.
 ///
 /// It decides what gets *written*, and nothing else: reading a file keys on which
 /// lines are present, so a library stamped under one form reads correctly under
@@ -283,9 +283,10 @@ impl TryFrom<String> for IdentityForm {
 ///
 /// What that costs is a remount tax: moving or renaming the share changes every
 /// digest. The bill is bounded and paid once per move — the cascade resolves it
-/// by `sha=`, so it is one pass of reads, no decode, no encode, no model call.
-/// That pass is step 6's and does not exist yet, so today the tax is not
-/// deferrable at all: a remount leaves every digest simply unresolved.
+/// by `sha=`, so it is one pass of reads, no decode, no encode, no model call —
+/// and a library whose sources are not mounted at all still gets a route out:
+/// `rebuild` keys those rows by the digest itself, and the next run with the tree
+/// back turns every one of them into a path.
 pub(crate) fn dir_digest(salt: &str, parent: &str) -> String {
   let mut hasher = Sha256::new();
   hasher.update(salt.as_bytes());
@@ -1207,6 +1208,197 @@ pub fn write_stamped(path: &Path, jpeg: &[u8]) -> Result<()> {
     .with_context(|| format!("replacing {}", path.display()))
 }
 
+/// Change the source a stamped file names, and nothing else.
+///
+/// Asked when the *row* a keeper belongs to has moved: the JPEG stays in `final/`
+/// under the same name while the photo it came from lives somewhere else now, and
+/// the packet would go on naming a path that no longer exists. `source` is the new
+/// spelling of the same file, so this is a correction, not a rewrite of history.
+///
+/// Three things it deliberately does not do.
+///
+/// **It keeps the file's own form.** A packet that says `src=` gets a new whole
+/// path and one that says `dir=` and `name=` gets a new digest and the same
+/// basename; `[output] identity` is not consulted, because a file's form is told by
+/// the file. Loosening a library is still a re-encode (`--re-ask`) and nothing here
+/// takes that decision away from the operator — least of all as a side effect of a
+/// directory rename.
+///
+/// **It writes nothing when it has nothing to say.** A packet in the `none` form
+/// claims nothing about where the photo came from, so there is nothing to correct;
+/// a file with no packet at all is left exactly as it is, because a pass that
+/// starts from a finished JPEG cannot compute a `sha=` and seeding one here would
+/// duplicate what the cluster pass already does with the row in hand.
+///
+/// **It compares before it writes.** The rename of a parent directory can touch
+/// thirty thousand sources at once, and after the first run every one of their
+/// packets already says the new path. `wrote == false` means these bytes already
+/// told the truth, which is what makes a run that learned nothing leave the
+/// library's timestamps alone.
+///
+/// `size=` and `mtime=` are left alone even when they have gone stale. They are a
+/// hint for a rebuild with no source tree mounted, and the row holds the live cache
+/// key; rewriting every keeper in the library to keep a *hint* current on a night
+/// an rsync moved mtimes about is exactly the write-for-nothing this function's
+/// whole design argues against. A rebuild that reads stale ones back costs one read
+/// pass on the next run, which is the same bounded tax the salt is worth.
+///
+/// A rename is the one packet edit that can make a payload *longer*, so it is the one
+/// that can cause a drop on its own account — a `plain` path twice the length of the
+/// old one pushes `ans` or `alt` over the ceiling. Those come back in [`Retitled`] for
+/// the caller to say out loud: degrading is the designed outcome, silence is not.
+pub fn retitle(
+  path: &Path,
+  source: &str,
+  salt: &str,
+) -> Result<Retitled> {
+  let jpeg = std::fs::read(path)
+    .with_context(|| format!("reading {}", path.display()))?;
+  let Some(prov) = from_exif(&jpeg)? else {
+    return Ok(Retitled::default());
+  };
+  // The form the file is in, or nothing to correct.
+  let Some(form) = prov.identity.form() else {
+    return Ok(Retitled::default());
+  };
+  let want = form.identity(salt, Path::new(source));
+  if prov.identity == want {
+    return Ok(Retitled::default());
+  }
+  let (stamped, rest) =
+    restamp(&jpeg, |p| p.identity = want.clone())?;
+  if stamped == jpeg {
+    return Ok(Retitled {
+      dropped: rest.dropped,
+      ..Default::default()
+    });
+  }
+  write_stamped(path, &stamped)?;
+  Ok(Retitled {
+    wrote: true,
+    dropped: rest.dropped,
+  })
+}
+
+/// What [`retitle`] did to one keeper.
+#[derive(Default)]
+pub struct Retitled {
+  /// Whether the file was rewritten at all.
+  pub wrote: bool,
+  /// Fields that no longer fit once the new identity went in. Written rather than
+  /// hidden: the photo still exists and still routes the same, but the packet is
+  /// shorter than the manifest, and `check` is the only other thing that could say so.
+  pub dropped: Vec<(&'static str, Dropped)>,
+}
+
+/// The one character a `src_path` starts with when it is not a path at all.
+///
+/// A real path starts with `/` (or a drive letter), so this prefix cannot collide
+/// with one, cannot match the root prefixes `mark_gone` compares against, and is
+/// obvious in a `.tsv`, a `check` listing or a `sqlite3` prompt as the thing it is:
+/// a photo whose source this tool has not been able to name *yet*.
+pub const PENDING: char = '#';
+
+/// Whether this `src_path` is a placeholder rather than a place.
+///
+/// The cascade treats the two differently on purpose: a real path that has gone
+/// missing has to be inside a folder the run read to prove a move, while a
+/// placeholder is an admission that nothing is known, so any real path is an
+/// improvement on it. See [`crate::pipeline`]'s rename rule.
+pub fn is_pending(src: &str) -> bool {
+  src.starts_with(PENDING)
+}
+
+impl Identity {
+  /// The path this identity names, given a way to turn a `dir=` digest back into
+  /// the directory it was made from.
+  ///
+  /// `plain` needs nothing — the path *is* the claim — and `none` can never answer,
+  /// which is that mode's named cost rather than a bug to work around.
+  ///
+  /// This is step 6's other direction: a directory digest resolving to a real path
+  /// "without reading a single file", because the digest was computed over the
+  /// spelled-out directory and the caller is standing in it.
+  pub fn source(
+    &self,
+    dirs: &HashMap<String, PathBuf>,
+  ) -> Option<String> {
+    match self {
+      Identity::Plain(path) => Some(path.clone()),
+      Identity::Name { dir, name } => dirs
+        .get(dir)
+        .map(|parent| parent.join(name))
+        .map(|path| path.to_string_lossy().into_owned()),
+      Identity::Content => None,
+    }
+  }
+
+  /// What a row is keyed by when this identity cannot be turned into a path.
+  ///
+  /// A row needs a unique key and a `rebuild` with no source tree mounted has only
+  /// what the JPEG says, which in the default form is a digest and a basename. So
+  /// the digest goes into the key verbatim, and the cascade — which resolves sources
+  /// by content hash, and is allowed to rename a row keyed by a placeholder precisely
+  /// because a placeholder claims nothing — turns it into a path the first time it
+  /// sees the real one with a mount available. That is the whole of "the row is
+  /// rebuilt carrying the digest and the cascade fills in the path on the next run".
+  ///
+  /// `sha` is the fallback for the `none` form, which says nothing about where a
+  /// photo came from: identity is content only, so content is what the key holds.
+  /// `None` only for a `plain` identity, which always resolves and so never needs
+  /// one.
+  pub fn pending(&self, sha: Option<&str>) -> Option<String> {
+    match self {
+      Identity::Plain(_) => None,
+      Identity::Name { dir, name } if name.is_empty() => {
+        Some(format!("{PENDING}dir={dir}"))
+      }
+      Identity::Name { dir, name } => {
+        Some(format!("{PENDING}dir={dir}/{name}"))
+      }
+      Identity::Content => {
+        sha.map(|sha| format!("{PENDING}sha={sha}"))
+      }
+    }
+  }
+}
+
+/// An identity read back out of its `;`-joined spelling: `src=<path>`, or
+/// `dir=<digest>` and `name=<basename>`.
+///
+/// The same two spellings the packet writes, which is what makes this worth one
+/// function rather than two: a `dup=` line's tail and a `decisions.tsv` identity cell
+/// are the same text, and a reader that drifts from the writer would quietly stop
+/// matching its own files. The `d=<hamming>` field a cluster line carries is ignored
+/// here — it is the distance, not the identity — and so is any key this build does
+/// not know.
+///
+/// `None` when the text names nothing at all, which is the `none` form and not a
+/// parse failure. A basename containing `;` is the one input that does not survive
+/// the round trip; the writer has the same limit, so a file and a record built from
+/// it are wrong the same way rather than differently.
+pub fn parse_identity(text: &str) -> Identity {
+  if let Some(path) = text.strip_prefix("src=") {
+    return Identity::Plain(path.to_string());
+  }
+  let mut dir = None;
+  let mut name = None;
+  for field in text.split(';') {
+    match field.split_once('=') {
+      Some(("dir", value)) => dir = Some(value.to_string()),
+      Some(("name", value)) => name = Some(value.to_string()),
+      _ => {}
+    }
+  }
+  match dir {
+    Some(dir) => Identity::Name {
+      dir,
+      name: name.unwrap_or_default(),
+    },
+    None => Identity::Content,
+  }
+}
+
 /// How much of a file a provenance read looks at before it decides anything.
 ///
 /// The APP1 sits inside the first sixty-odd bytes — SOI, a twenty-byte JFIF APP0,
@@ -1885,6 +2077,80 @@ mod tests {
     assert_eq!(exif_packets(&again), 1, "and still one packet");
   }
 
+  /// A rename corrects one claim and no others, in the form the file is already in.
+  ///
+  /// This is the only pass that edits a keeper's packet with no source to read and no
+  /// re-encode to hide behind, so each way it could do damage is asserted: loosening a
+  /// library written in `name` because config currently says `plain`, losing the
+  /// caption and cluster that rode along, and stamping the whole library a second time
+  /// on the run *after* the renamed folder, when every packet already tells the truth.
+  #[test]
+  fn retitling_corrects_the_source_and_nothing_else() {
+    let salt = "0123456789abcdef0123456789abcdef";
+    let old = "/photos/event-a/DSC_0412.CR3";
+    let new =
+      "/photos/event-d/DSC_0412.CR3";
+
+    let p = Provenance {
+      dup: vec![format!("{};dir=aaaa;name=b.jpg", "c".repeat(64))],
+      identity: IdentityForm::Name.identity(salt, Path::new(old)),
+      ..prov()
+    };
+    let file =
+      TempFile::new("retitle.jpg", &stamp_of(&p, &real_jpeg(48)));
+
+    let did = retitle(&file.0, new, salt).unwrap();
+    assert!(did.wrote, "the packet named a path that is gone");
+    assert!(did.dropped.is_empty(), "{:?}", did.dropped);
+
+    let back = from_exif(&std::fs::read(&file.0).unwrap())
+      .unwrap()
+      .expect("still stamped");
+    assert_eq!(
+      back.identity,
+      IdentityForm::Name.identity(salt, Path::new(new)),
+      "a new digest, the same basename, and no `src=` because config said so"
+    );
+    assert_eq!(back.alt, p.alt, "a rename does not cost a caption");
+    assert_eq!(back.dup, p.dup, "nor the cluster it stands for");
+    assert_eq!(back.sha256, p.sha256);
+    assert_eq!(back.taken, p.taken);
+
+    // The run after the rename finds every packet already correct, and writes none of
+    // them: `false` is what keeps a folder rename at one pass over the library rather
+    // than one per run forever after.
+    let bytes = std::fs::read(&file.0).unwrap();
+    let again = retitle(&file.0, new, salt).unwrap();
+    assert!(!again.wrote, "these bytes already told the truth");
+    assert_eq!(std::fs::read(&file.0).unwrap(), bytes);
+
+    // The `none` form claims nothing about where a photo came from, so there is
+    // nothing to correct, and correcting it would invent an identity the library
+    // deliberately does not carry.
+    let bare = Provenance {
+      identity: Identity::Content,
+      ..prov()
+    };
+    let none = TempFile::new(
+      "retitle-none.jpg",
+      &stamp_of(&bare, &real_jpeg(48)),
+    );
+    let before = std::fs::read(&none.0).unwrap();
+    assert!(!retitle(&none.0, new, salt).unwrap().wrote);
+    assert_eq!(std::fs::read(&none.0).unwrap(), before);
+
+    // And a keeper written before there were packets gets none from a rename: a pass
+    // that starts from a finished JPEG cannot compute a `sha=`, and half a packet is
+    // worse than none.
+    let unstamped = TempFile::new("retitle-bare.jpg", &real_jpeg(48));
+    assert!(!retitle(&unstamped.0, new, salt).unwrap().wrote);
+    assert_eq!(
+      std::fs::read(&unstamped.0).unwrap(),
+      real_jpeg(48),
+      "untouched, not merely unchanged"
+    );
+  }
+
   /// A keeper written before there were packets has nothing to merge into, and a
   /// caption pass still has somewhere to put its answer. What it cannot do is invent
   /// a `sha=` — so it says the packet is new, and the caller says so out loud rather
@@ -2202,5 +2468,116 @@ mod tests {
       read_provenance(&file.0),
       Reading::Unreadable(_)
     ));
+  }
+
+  /// Each form turns back into the path it was made from, given the digests of the
+  /// directories that were walked — and the `none` form does not, which is the mode's
+  /// named cost rather than a bug to work around.
+  #[test]
+  fn an_identity_resolves_to_a_path_only_when_the_tree_is_mounted() {
+    let salt = "0123456789abcdef0123456789abcdef";
+    let zoo =
+      Path::new("/photos/event-b");
+    let file = zoo.join("DSC_0412.CR3");
+    let name = IdentityForm::Name.identity(salt, &file);
+    assert_eq!(name.source(&HashMap::new()), None, "nothing mounted");
+
+    let mut dirs = HashMap::new();
+    dirs.insert(
+      dir_digest(salt, &zoo.to_string_lossy()),
+      zoo.to_path_buf(),
+    );
+    assert_eq!(
+      name.source(&dirs).as_deref(),
+      Some(
+        "/photos/event-b/DSC_0412.CR3"
+      ),
+      "and the digest names the folder it was standing in"
+    );
+
+    // `plain` never needs a map, because its identity is the path.
+    let plain = IdentityForm::Plain.identity(salt, &file);
+    assert_eq!(
+      plain.source(&HashMap::new()).as_deref(),
+      Some(
+        "/photos/event-b/DSC_0412.CR3"
+      )
+    );
+    // `none` cannot answer at any mount.
+    assert_eq!(
+      IdentityForm::None.identity(salt, &file).source(&dirs),
+      None
+    );
+  }
+
+  /// What a row is keyed by when its file cannot name a path — and the guarantee the
+  /// cascade leans on, that such a key is never mistaken for one.
+  #[test]
+  fn a_row_with_no_source_is_keyed_by_what_it_does_know() {
+    let salt = "0123456789abcdef0123456789abcdef";
+    let file = Path::new("/photos/source-b/Pictures/IMG_1234.HEIC");
+    let name = IdentityForm::Name.identity(salt, file);
+    let key = name.pending(Some("ab12")).unwrap();
+    assert!(is_pending(&key), "{key}");
+    assert!(key.starts_with("#dir="), "{key}");
+    // A path-shaped key would let `mark_gone` retire a row under a root it was never
+    // inside, and let the cascade's "did this path vanish?" test answer a question
+    // the row never asked.
+    assert!(!Path::new(&key).starts_with("/"));
+    assert!(
+      !key.contains("/photos/source-b"),
+      "the digest, not the tree"
+    );
+
+    // The `none` form falls back to content, which is all it has.
+    assert_eq!(
+      Identity::Content.pending(Some("ab12")).as_deref(),
+      Some("#sha=ab12")
+    );
+    assert_eq!(
+      Identity::Content.pending(None),
+      None,
+      "no path and no hash is nothing to key by, and inventing one is worse"
+    );
+    // `plain` always resolves, so it never needs one.
+    assert_eq!(
+      Identity::Plain("/mnt/share/a.jpg".into()).pending(None),
+      None
+    );
+  }
+
+  /// The two spellings an export cell and a `dup=` line share come back out the way
+  /// they went in — including a `plain` path that holds both a space and an `=`.
+  #[test]
+  fn an_identity_cell_round_trips_through_its_own_spelling() {
+    let salt = "0123456789abcdef0123456789abcdef";
+    for path in [
+      "/photos/event-a/DSC_0412.CR3",
+      "/mnt/share/source-folder/example-event/IMG_1.HEIC",
+      "/mnt/share/Καλημέρα/φωτο.jpg",
+    ] {
+      let file = Path::new(path);
+      for form in [IdentityForm::Plain, IdentityForm::Name] {
+        let want = form.identity(salt, file);
+        let cell = match &want {
+          Identity::Plain(p) => format!("src={p}"),
+          Identity::Name { dir, name } => {
+            format!("dir={dir};name={name}")
+          }
+          Identity::Content => unreachable!(),
+        };
+        assert_eq!(parse_identity(&cell), want, "{cell}");
+      }
+    }
+    // The `none` form's empty cell, and the `d=<hamming>` field a cluster line
+    // carries, which is a distance and not part of the identity.
+    assert_eq!(parse_identity(""), Identity::Content);
+    assert_eq!(
+      parse_identity("d=3;dir=aaaa;name=b.jpg"),
+      Identity::Name {
+        dir: "aaaa".into(),
+        name: "b.jpg".into()
+      }
+    );
   }
 }

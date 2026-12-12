@@ -14,6 +14,7 @@ use crate::naming;
 use crate::occasion;
 use crate::phash;
 use crate::provenance::{self, Identity, Reading};
+use crate::rebuild;
 use crate::walk::{self, Found};
 use anyhow::{bail, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
@@ -38,6 +39,14 @@ pub struct Options {
   pub re_ask: bool,
   /// Whether to write alt text over the keepers after placement.
   pub captions: Captions,
+  /// Build the dedup index by reading the output folders instead of the manifest.
+  ///
+  /// The manifest is a cache, and this is the switch for the week you have reason to
+  /// doubt it: every entry then comes from a JPEG's own packet rather than from a row
+  /// somebody or some bug has written. It changes only the *index* — the rows are
+  /// still read and written as usual, because they hold the decisions and the captions
+  /// and there is no cheaper place for them.
+  pub from_files: bool,
 }
 
 /// Which keepers a run describes, if any.
@@ -78,6 +87,47 @@ pub struct Summary {
   pub errors: usize,
   /// Failures that left a JPEG behind in the errors folder.
   pub error_jpegs: usize,
+  /// Rows the cascade moved to a new path: the same photo, renamed parent,
+  /// restored copy. A rename asks the model nothing and, for a row that already has
+  /// its JPEG, encodes nothing either. A row that was still owed a photo keeps that
+  /// debt and this run pays it, so a rename can show up under `placed` as well — and
+  /// a run that only moved rows shows `renamed` with no `placed` at all.
+  pub renamed: usize,
+  /// Rows whose `(size, mtime)` was refreshed because the content hash said these
+  /// are the bytes the row already had. What a touched tree costs instead of a
+  /// re-ingest, which is the number that says rule 1 and rule 2 did their job.
+  pub retouched: usize,
+  /// Keepers whose packet was rewritten to name the path their source moved to.
+  /// The only files the cascade writes, and the only thing a rename costs a library
+  /// that has already been stamped: one full read and one full write each, which is
+  /// why a renamed share is worth knowing about even when nothing was re-encoded.
+  pub restamped: usize,
+}
+
+/// The tail an ingest's summary line grows when the cascade moved rows: printed
+/// only when it did, because a line that prints on every run is a line that stops
+/// being read, and because `renamed 0` next to `gone 0` would read like two things
+/// that nearly happened rather than one that did not need to.
+///
+/// `re-stamped` rides along only when packets were rewritten, which is the run where
+/// the library's files changed as well as its rows — the one an operator comparing a
+/// backup against last night's would otherwise have no way to account for.
+pub fn cascade_note(
+  renamed: usize,
+  retouched: usize,
+  restamped: usize,
+) -> String {
+  let mut parts: Vec<String> = Vec::new();
+  for (count, word) in [
+    (renamed, "renamed"),
+    (retouched, "re-keyed"),
+    (restamped, "re-stamped"),
+  ] {
+    if count > 0 {
+      parts.push(format!("{count} {word}"));
+    }
+  }
+  parts.join(" · ")
 }
 
 /// The tail a run's summary line gets when it could not scan every root. Empty
@@ -101,6 +151,12 @@ struct Counters {
   too_small: AtomicUsize,
   errors: AtomicUsize,
   error_jpegs: AtomicUsize,
+  /// Rows the cascade moved to a new source path.
+  renamed: AtomicUsize,
+  /// Rows whose cache key was refreshed and nothing else happened.
+  touched: AtomicUsize,
+  /// Keepers whose packet was rewritten to name a source that moved.
+  restamped: AtomicUsize,
 }
 
 /// A failed attempt. `kept` is set when the photo was already converted: its
@@ -139,13 +195,28 @@ struct Ctx<'a> {
   /// file: a run that minted its own would write digests that no other run can
   /// reproduce, which is the one thing a salt is not allowed to do.
   salt: &'a str,
+  /// The source roots this run walked *and* found photos under, canonicalized, or
+  /// nothing at all when the scan could not be completed.
+  ///
+  /// The evidence the cascade needs before it calls a missing path a move: silence
+  /// from a folder this run never read is not evidence that the folder is empty,
+  /// which is the same reason `mark_gone` refuses to retire rows under a root that
+  /// is unmounted or bare. Empty is therefore "no source moved this run, as far as
+  /// anything can be proved", and every file that needs work gets it.
+  scanned: &'a [PathBuf],
 }
 
 /// Where a photo's JPEG is. The folder a file is in *is* the human's answer
 /// about it, so these three double as the gestures a person can make with a
 /// file manager.
+///
+/// `errors/` is deliberately not one of these: a photo in it is not an answer
+/// about the photo, it is a failure awaiting a retry, and `audit` must not read a
+/// gesture into it. `rebuild` reads that folder anyway — an errored photo's JPEG is
+/// stamped, so its identity and hashes are recoverable even when its decision is
+/// not — and says so with its own kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Folder {
+pub enum Folder {
   Final,
   Review,
   Exclude,
@@ -387,6 +458,16 @@ fn disagrees(
   // The one function that knows how each form is spelled is what renders it,
   // which is also what makes a `dir=` that no longer resolves — a lost salt, a
   // remounted share — show up here as the disagreement that it is.
+  //
+  // A row keyed by a `provenance::pending` placeholder is exempt, and it is the
+  // same exemption one level up: such a row is a keeper `rebuild` found with no
+  // source tree mounted, and it says so in its own key. Rendering a placeholder
+  // through `dir=` would report every one of them as a swapped file, which is the
+  // noise that teaches an operator to skip the audit — and the placeholder is not
+  // wrong, it is waiting for the run that has the share mounted.
+  if provenance::is_pending(&row.src_path) {
+    return fields;
+  }
   let form = prov.identity.form();
   if let Some(form) = form {
     let claim = form.identity(salt, Path::new(&row.src_path));
@@ -443,20 +524,25 @@ impl Report {
 }
 
 /// The output folders, spelled the way rows record them.
-struct Dirs {
-  final_dir: PathBuf,
-  review_dir: PathBuf,
+///
+/// Shared with [`crate::rebuild`], which reads the same three folders plus
+/// `errors/` and needs the same canonical spelling the rows use: two resolvers of
+/// `[paths]` would disagree about where the library is, and a rebuild that reads a
+/// different folder than an ingest writes is a rebuild that reports an empty library.
+pub struct Dirs {
+  pub final_dir: PathBuf,
+  pub review_dir: PathBuf,
   /// Where excluded photos live, whoever excluded them.
-  exclude_dir: PathBuf,
+  pub exclude_dir: PathBuf,
   /// Absent when `[paths].errors` is unset: failures then leave no file.
-  errors_dir: Option<PathBuf>,
+  pub errors_dir: Option<PathBuf>,
 }
 
 impl Dirs {
   /// Resolve without creating, so an audit can run against a library whose
   /// folders are missing. A path that cannot be canonicalized is used as
   /// given; that only happens when it does not exist yet.
-  fn resolve(cfg: &Config) -> Result<Self> {
+  pub fn resolve(cfg: &Config) -> Result<Self> {
     let final_dir = cfg.paths.final_dir.as_ref().context(
       "no final directory: set [paths].final or pass --final",
     )?;
@@ -492,7 +578,9 @@ impl Dirs {
     })
   }
 
-  fn present(&self) -> impl Iterator<Item = &Path> {
+  /// Every folder config names, including the optional errors folder. What
+  /// `rebuild` reads, and what a run creates, sweeps, and audits for orphans.
+  pub fn present(&self) -> impl Iterator<Item = &Path> {
     std::iter::once(self.final_dir.as_path())
       .chain(std::iter::once(self.review_dir.as_path()))
       .chain(std::iter::once(self.exclude_dir.as_path()))
@@ -515,7 +603,9 @@ impl Dirs {
   }
 }
 
-fn canonical(path: &Path) -> PathBuf {
+/// The canonical spelling of a path, or the path as given when it cannot be
+/// canonicalized — which is only when it does not exist yet.
+pub fn canonical(path: &Path) -> PathBuf {
   std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -610,9 +700,10 @@ fn audit(dirs: &Dirs, manifest: &Manifest) -> Result<Audit> {
 }
 
 /// How many threads a pass gets: `[workers].count`, or one per CPU. The same
-/// number for the ingest workers and for `check`'s sweep, because what both are
-/// bound by is how fast the shares answer.
-fn worker_count(cfg: &Config) -> usize {
+/// number for the ingest workers and for every sweep that reads one 64 KiB prefix
+/// per file (`check`, `rebuild`), because what all three are bound by is how fast
+/// the shares answer.
+pub fn worker_count(cfg: &Config) -> usize {
   cfg.workers.count.filter(|n| *n > 0).unwrap_or_else(|| {
     std::thread::available_parallelism()
       .map(|n| n.get())
@@ -895,7 +986,7 @@ pub fn run(
     }
   }
 
-  let mut todo = Vec::new();
+  let mut todo: Vec<(Found, Cause)> = Vec::new();
   let mut seen: Vec<String> = Vec::with_capacity(walked.files.len());
   // Move files out of the walk: cloning a &Found clones the reference, which
   // would borrow walked.files into the 'static worker closures.
@@ -903,17 +994,20 @@ pub fn run(
     let key = f.path.to_string_lossy().into_owned();
     let mut row = manifest.get(&key)?;
     // Judge the photo by where its file actually is, not by what the row
-    // said before this run settled the folders. A dry run applies nothing,
-    // so the plan is folded in here instead.
+    // said before this run settled the folders. A dry run applies nothing, so
+    // the plan is folded in here instead.
     if let (Some(r), Some(mv)) =
       (row.as_mut(), planned.get(key.as_str()))
     {
       mv.apply_to(r);
     }
-    let process = needs_processing(row.as_ref(), &f, opts);
+    // The reason a file is queued travels with it: rule 2 is allowed to answer a
+    // file that is here because its row's cache key moved, and never one that is
+    // here because the operator asked for something.
+    let why = cause(row.as_ref(), &f, opts);
     seen.push(key);
-    if process {
-      todo.push(f);
+    if why != Cause::Skip {
+      todo.push((f, why));
     }
   }
 
@@ -934,8 +1028,44 @@ pub fn run(
     preview_captions(&manifest, opts.captions)?;
     return Ok(summary);
   }
+
+  // The roots whose silence counts as evidence, which is every root this run read
+  // from end to end and found photos under. A file missing from an unmounted share
+  // is a share that is away, not a photo that moved, so an incomplete scan takes
+  // this away entirely and every file that needs work is simply given it.
+  let scanned: Vec<PathBuf> = if walked.unreadable.is_empty() {
+    populated.iter().map(|root| root.to_path_buf()).collect()
+  } else {
+    Vec::new()
+  };
+
+  // Retirements happen after the workers, not before them, and the order is the
+  // cascade's. A source that turned up under a new path is that row's *own* file
+  // arrived at a new name; retiring the old row first would have the run report a
+  // photo as lost and found in the same line, and would leave the row `gone` for a
+  // file the walk did see.
+  let retire = |manifest: &Manifest| -> Result<usize> {
+    if !walked.unreadable.is_empty() {
+      return Ok(0);
+    }
+    let mut n = 0;
+    for root in &populated {
+      n += manifest.mark_gone(&root.to_string_lossy(), &seen)?;
+    }
+    Ok(n)
+  };
+
   if todo.is_empty() {
-    println!("nothing to do{}", skipped_note(summary.skipped_roots));
+    summary.gone = retire(&manifest)?;
+    println!(
+      "nothing to do{}{}",
+      skipped_note(summary.skipped_roots),
+      if summary.gone > 0 {
+        format!(" · {} recorded gone", summary.gone)
+      } else {
+        String::new()
+      }
+    );
     settle_occasions(&manifest, cfg)?;
     // A cluster is assembled from what the rows say, not from what this run did,
     // so a run with nothing to process still has work for this pass — and the run
@@ -952,19 +1082,33 @@ pub fn run(
     return Ok(summary);
   }
 
-  // Only trust deletions when the scan was complete, and only for the roots
-  // this run actually walked and found photos under: a share that is gone, or
-  // a mountpoint with nothing mounted on it, is not a folder you emptied.
-  if walked.unreadable.is_empty() {
-    for root in &populated {
-      summary.gone +=
-        manifest.mark_gone(&root.to_string_lossy(), &seen)?;
-    }
-  }
-
   let dirs = dirs.prepare()?;
 
-  let index = Arc::new(Mutex::new(manifest.load_hashes()?));
+  // The dedup index, from the manifest or from the folders — see
+  // [`Options::from_files`]. Reading it off the files is the same 64 KiB-per-keeper
+  // sweep `check` pays for and `rebuild` pays for, so it is a flag rather than a
+  // default: an ordinary run answers the question from one indexed column, and asks
+  // the files only when the operator has said the column is the thing in doubt.
+  let index = if opts.from_files {
+    let (index, unnamed) =
+      rebuild::index(cfg, &dirs, &salt, worker_count(cfg))?;
+    // The second number is not subtracted from the first: an unnamed keeper is
+    // still in the index, keyed by the placeholder its packet resolves to, because
+    // leaving it out would re-encode the library the flag was meant to fall back
+    // on. It says how much of what was read stands in for a source under a name
+    // nothing has mounted yet.
+    println!(
+      "index: {} sources read out of the output folders · {} files could not \
+       name their source and stand in for themselves under a placeholder key \
+       (a `none` library, or a `dir=` digest with nothing mounted to resolve it)",
+      index.sha.len(),
+      unnamed
+    );
+    index
+  } else {
+    manifest.load_hashes()?
+  };
+  let index = Arc::new(Mutex::new(index));
   let manifest = Arc::new(manifest);
   let counters = Arc::new(Counters::default());
   let done = Arc::new(AtomicUsize::new(0));
@@ -989,6 +1133,7 @@ pub fn run(
   // cannot be shared, and dynamic pulling beats static chunking when one
   // worker draws a handful of large RAWs.
   let queue = Arc::new(Mutex::new(todo));
+  let scanned = Arc::new(scanned);
 
   let mut handles = Vec::new();
   for _ in 0..workers {
@@ -1005,6 +1150,7 @@ pub fn run(
     let exclude_dir = dirs.exclude_dir.clone();
     let errors_dir = dirs.errors_dir.clone();
     let salt = salt.clone();
+    let scanned = Arc::clone(&scanned);
     handles.push(std::thread::spawn(move || {
             let ctx = Ctx {
                 cfg: &cfg,
@@ -1020,11 +1166,12 @@ pub fn run(
                 no_decide: opts.no_decide,
                 criteria: cfg.model.criteria(),
                 salt: &salt,
+                scanned: &scanned,
             };
             loop {
                 let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
-                let Some(f) = next else { break };
-                process_file(&f, &ctx);
+                let Some((f, why)) = next else { break };
+                process_file(&f, &ctx, why);
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_multiple_of(100) || n == total {
                     println!(
@@ -1056,6 +1203,13 @@ pub fn run(
   summary.too_small = counters.too_small.load(Ordering::Relaxed);
   summary.errors = counters.errors.load(Ordering::Relaxed);
   summary.error_jpegs = counters.error_jpegs.load(Ordering::Relaxed);
+  summary.renamed = counters.renamed.load(Ordering::Relaxed);
+  summary.retouched = counters.touched.load(Ordering::Relaxed);
+  summary.restamped = counters.restamped.load(Ordering::Relaxed);
+  // Retirements, now that the cascade has had its say: a row whose source turned up
+  // under another name was moved by the pass above and is in `seen` under the new
+  // one, so nothing here retires it.
+  summary.gone = retire(&manifest)?;
   settle_occasions(&manifest, cfg)?;
   // The cluster before the captions: it is the cheap of the two — one query and a
   // header read per keeper with duplicates — and captions stay last for the reason
@@ -1176,41 +1330,92 @@ fn stamp_clusters(
   Ok(())
 }
 
-/// Decide whether a found file needs (re)processing, given its manifest row.
+/// Why a found file is on the list at all.
+///
+/// Two of these are today's answers and the third is the cascade's whole
+/// position: `Cache` means the only thing that disagrees is the row's *cache key*
+/// — `(size, mtime)`, a pair of numbers about the container rather than the photo —
+/// so the cheap question ("have these bytes been seen?") is worth asking before the
+/// expensive one. `Work` means an operator or a missing JPEG asked for something a
+/// matching hash cannot answer, and it is never talked out of it: a rule that fired
+/// for `--re-ask` too would make that flag do nothing at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+  /// Nothing to do: the row's cache key matches the file and its state is terminal.
+  Skip,
+  /// No row, or a row whose `(size, mtime)` is not the file's. Same photo, new
+  /// container, and new content are indistinguishable from here — which is what
+  /// the content hash is for.
+  Cache,
+  /// A retry, a decision, a JPEG that is not there: real work.
+  Work,
+}
+
+/// Decide whether a found file needs (re)processing, given its manifest row, and
+/// say *why* it does.
+fn cause(row: Option<&Record>, f: &Found, opts: Options) -> Cause {
+  let Some(r) = row else {
+    // Never seen: new, or the same photo turned up under a name the manifest has
+    // not heard. Rule 2 gets the first look at either.
+    return Cause::Cache;
+  };
+  // `gone` is the one status whose whole meaning is a claim about the *source* — it
+  // is not here — so a source that is here again is the cascade's case rather than
+  // the model's: the only question left is whether the bytes came back the same, and
+  // a hash answers that for one read. If the JPEG went missing along with the
+  // source, re-encoding is the job after all.
+  if r.status == STATUS_GONE {
+    return if output_present(r) {
+      Cause::Cache
+    } else {
+      Cause::Work
+    };
+  }
+  let owed = match r.status.as_str() {
+    STATUS_ERROR => opts.retry_errors,
+    // A build without HEIC recorded those files as unsupported; once
+    // the feature is compiled in they are worth another attempt. With
+    // it still off, retrying would only repeat the same outcome.
+    STATUS_UNSUPPORTED => heic_supported(),
+    // Placed but never decided came from a --no-decide pass: a run that
+    // does have a model should finish the job instead of skipping it.
+    // Either way, a row whose JPEG is no longer on disk is worth doing
+    // again: outputs get moved or deleted by hand, and the manifest has
+    // no other way to notice, since "placed" is otherwise terminal.
+    STATUS_PLACED => {
+      opts.re_ask
+        || (r.decision.is_none() && !opts.no_decide)
+        || output_missing(r)
+    }
+    // Duplicates, unsupported files, and excluded photos stay as they
+    // are: nothing will place them any differently. `--re-ask` deliberately
+    // does not touch exclusions either — an excluded photo's file may have
+    // been deleted on purpose, and re-creating it would undo that.
+    _ => false,
+  };
+  if owed {
+    return Cause::Work;
+  }
+  // Size or mtime changed. The photo may not have: a restore, a `cp -p` that
+  // preserved nothing, and a share that re-exported a folder all move one number
+  // and leave the pixels alone.
+  if r.size != f.size || r.mtime_ns != f.mtime_ns {
+    Cause::Cache
+  } else {
+    Cause::Skip
+  }
+}
+
+/// Whether a found file needs (re)processing at all: [`cause`] with the reason
+/// flattened away. The queue asks for the reason; the tests below ask for the
+/// bool, and this is where the two questions meet.
+#[cfg(test)]
 fn needs_processing(
   row: Option<&Record>,
   f: &Found,
   opts: Options,
 ) -> bool {
-  match row {
-    None => true,
-    // Size or mtime changed: reprocess.
-    Some(r) if r.size != f.size || r.mtime_ns != f.mtime_ns => true,
-    Some(r) => match r.status.as_str() {
-      STATUS_ERROR => opts.retry_errors,
-      // gone means it reappeared.
-      STATUS_GONE => true,
-      // A build without HEIC recorded those files as unsupported; once
-      // the feature is compiled in they are worth another attempt. With
-      // it still off, retrying would only repeat the same outcome.
-      STATUS_UNSUPPORTED => heic_supported(),
-      // Placed but never decided came from a --no-decide pass: a run that
-      // does have a model should finish the job instead of skipping it.
-      // Either way, a row whose JPEG is no longer on disk is worth doing
-      // again: outputs get moved or deleted by hand, and the manifest has
-      // no other way to notice, since "placed" is otherwise terminal.
-      STATUS_PLACED => {
-        opts.re_ask
-          || (r.decision.is_none() && !opts.no_decide)
-          || output_missing(r)
-      }
-      // Duplicates, unsupported files, and excluded photos stay as they
-      // are: nothing will place them any differently. `--re-ask` deliberately
-      // does not touch exclusions either — an excluded photo's file may have
-      // been deleted on purpose, and re-creating it would undo that.
-      _ => false,
-    },
-  }
+  cause(row, f, opts) != Cause::Skip
 }
 
 /// The manifest says this photo was placed, but the file is not there. Statting
@@ -1220,6 +1425,12 @@ fn output_missing(r: &Record) -> bool {
   r.out_path
     .as_deref()
     .is_some_and(|p| !Path::new(p).exists())
+}
+
+/// The other answer to the same question: a row that claims a JPEG and a JPEG that
+/// is where the row says it is.
+fn output_present(r: &Record) -> bool {
+  r.out_path.as_deref().is_some_and(|p| Path::new(p).exists())
 }
 
 /// Remove `.part` files a killed run left in an output folder.
@@ -1235,9 +1446,202 @@ fn sweep_parts(dir: &Path) {
   }
 }
 
-fn process_file(f: &Found, ctx: &Ctx<'_>) {
+/// Rule 2 of the cascade: a row exists somewhere under a path this walk did not
+/// find — so move it rather than filing a duplicate of a ghost.
+///
+/// Returns what it did, which is the whole point of the pass: a renamed parent
+/// directory used to be a silent loss. The source arrived at a new path with the
+/// same bytes, the dedup index answered to the row under the *old* path, and the
+/// photo was filed `dup_exact` of a row that `mark_gone` then retired — leaving the
+/// JPEG in `final/` owned by a `gone` row, invisible to `stats`, `occasions` and
+/// `grep`, and unrecoverable by `--re-ask` because duplicate rows are terminal. One
+/// read and one `UPDATE` is the whole cost of not losing it.
+///
+/// Two things have to be true, and each one is a way this could otherwise be
+/// wrong:
+///
+/// **The old path has to be gone, and gone somewhere we looked.** A source that
+/// exists in two places is a duplicate, which is the next rule's business; only an
+/// old path this run *searched and did not find* is evidence of a move. That is the
+/// same evidence `mark_gone` demands — a root that is unmounted, or exists with
+/// nothing mounted on it, is not a folder the photos left. A row whose key is a
+/// [`provenance::pending`] placeholder is exempt: it says outright that it does not
+/// know where its source is, which is why a real path is always an improvement.
+///
+/// **The name breaks the tie.** A content hash is not an identity: a keeper and the
+/// copies folded into it carry the same sha, so asking the hash alone hands the
+/// row — and the JPEG standing behind it — to whichever of them the walk happened to
+/// reach first. Renaming a folder is what this rule exists for, and a folder's
+/// rename changes every directory and nobody's file name, so the row that ends in
+/// the same name is the row the file left. A photo renamed *as a file* still moves:
+/// with nothing sharing its name the sha is the only evidence, and it is enough.
+///
+/// What the row already owes is deliberately *not* one of the conditions. An earlier
+/// version of this rule only moved a row that was finished — one holding its JPEG, or
+/// one whose status never has a file — and that left a hole exactly as wide as the one
+/// this pass exists to close: a photo whose only row was an `error` with no JPEG (the
+/// default, since `[paths].errors` is optional) moved its folder, declined the rename
+/// for want of a file to show, fell through to the dedup index, and was filed
+/// `dup_exact` of that very row a moment before `mark_gone` retired it. So a provable
+/// move is always taken, and the row's state decides only what happens *next*: whether
+/// the rename is the whole answer ([`Moved::Done`]) or just the part that keeps the
+/// row from being lost while rule 3 writes the file it owes ([`Moved::Renamed`]).
+///
+/// And when a row does move, only the row moves. Nothing is re-decided by this pass,
+/// and the row's hashes, caption and session travel with it — which is the other
+/// reason to move rather than re-derive: filing the source `dup_exact` of a keeper
+/// throws away a caption to save a re-encode.
+fn relocate(
+  f: &Found,
+  ctx: &Ctx<'_>,
+  key: &str,
+  sha: &str,
+) -> Result<Moved> {
+  /// A row that owns no JPEG by design, so its having none is not a hole to fill.
+  fn owns_no_output(status: &str) -> bool {
+    matches!(
+      status,
+      STATUS_DUP_EXACT
+        | STATUS_DUP_NEAR
+        | STATUS_EXCLUDED
+        | STATUS_UNSUPPORTED
+    )
+  }
+
+  let rows = ctx.manifest.rows_for_sha(sha)?;
+  if rows.is_empty() {
+    return Ok(Moved::No);
+  }
+  let output_of = |r: &Record| -> Option<PathBuf> {
+    r.out_path
+      .as_deref()
+      .filter(|p| !p.is_empty())
+      .map(Path::new)
+      .filter(|p| p.exists())
+      .map(Path::to_path_buf)
+  };
+  // Whether the rename is the end of the story for this row: it either stands behind
+  // a JPEG that is on disk, or its status never has a file. Anything else is a row
+  // that owes a photo, and follows its source only so that the pass below writes it
+  // against the right row instead of losing the old one.
+  let settled = |r: &Record, out: &Option<PathBuf>| {
+    out.is_some() || owns_no_output(&r.status)
+  };
+
+  // The row keyed by this very path is the photo's own, and only its cache key went
+  // stale. Refresh it and stop: this is what a touched tree costs. When the row is
+  // *not* settled nothing is refreshed — it is about to be written whole by the pass
+  // below, which owns the fresh `(size, mtime)`, and counting a re-key the run did not
+  // end up needing would put the same photo under `re-keyed` and `placed` at once.
+  if let Some(row) = rows.iter().find(|r| r.src_path == key) {
+    let out = output_of(row);
+    if !settled(row, &out) {
+      return Ok(Moved::No);
+    }
+    ctx.manifest.relocate(key, key, f.size, f.mtime_ns)?;
+    ctx.counters.touched.fetch_add(1, Ordering::Relaxed);
+    return Ok(Moved::Done(out));
+  }
+
+  let name = Path::new(key).file_name();
+  // How much a row says "I am the one that moved", best first: it was called the
+  // same thing here, and it has a JPEG or a status that never does.
+  let claim = |r: &Record| -> u8 {
+    let same =
+      usize::from(Path::new(&r.src_path).file_name() == name);
+    let file = usize::from(output_of(r).is_some());
+    (same * 2 + file) as u8
+  };
+  let owner = rows
+    .iter()
+    .filter(|r| {
+      provenance::is_pending(&r.src_path)
+        || (ctx
+          .scanned
+          .iter()
+          .any(|root| Path::new(&r.src_path).starts_with(root))
+          && !Path::new(&r.src_path).exists())
+    })
+    .max_by_key(|r| claim(r));
+
+  let Some(owner) = owner else {
+    return Ok(Moved::No);
+  };
+  let from = owner.src_path.as_str();
+  let out = output_of(owner);
+  if !ctx.manifest.relocate(from, key, f.size, f.mtime_ns)? {
+    // Lost the race to another copy of the same photo. It goes on to rule 3,
+    // where the index — read after the first rename — files it as the duplicate
+    // it is, against a row that exists.
+    return Ok(Moved::No);
+  }
+  {
+    let mut idx = ctx.index.lock().unwrap_or_else(|e| e.into_inner());
+    let phash = owner
+      .phash
+      .as_deref()
+      .and_then(|h| u64::from_str_radix(h, 16).ok());
+    idx.repoint(from, key, sha, phash);
+  }
+  ctx.counters.renamed.fetch_add(1, Ordering::Relaxed);
+  // The packet names the source it came from, and that just changed. Its own form
+  // decides how, so a rename never quietly loosens a library written in `name` or
+  // `none`; a keeper that carries no packet at all is left alone, since a pass
+  // starting from a finished JPEG has no sha to put in one.
+  if let Some(out) = &out {
+    match provenance::retitle(out, key, ctx.salt) {
+      Ok(renamed) => {
+        if renamed.wrote {
+          ctx.counters.restamped.fetch_add(1, Ordering::Relaxed);
+        }
+        // A longer path can push fields out of the packet, and a keeper that lost
+        // its `alt=` to a rename is a caption paid for and thrown away.
+        if !renamed.dropped.is_empty() {
+          eprintln!(
+            "retitled {} to {key} and left out {}; the file will not \
+             match the manifest until it is re-encoded",
+            out.display(),
+            provenance::omitted(&renamed.dropped)
+          );
+        }
+      }
+      Err(error) => eprintln!(
+        "renamed {from} to {key} but could not rewrite what {} says about \
+         it: {error:#}; `check` will report it as disagreeing until it is \
+         re-encoded",
+        out.display()
+      ),
+    }
+  }
+  Ok(if settled(owner, &out) {
+    Moved::Done(out)
+  } else {
+    Moved::Renamed
+  })
+}
+
+/// What rule 2 did with a file.
+enum Moved {
+  /// Nothing provable moved: the file needs the work it was queued for.
+  No,
+  /// A row followed the file here, and that is the whole answer. `Some` is the JPEG
+  /// it owns, which must not be deleted; `None` is a row that owns no JPEG by
+  /// design — a duplicate's row that followed its folder, or an exclusion whose file
+  /// a human emptied out. Both are finished, which is why they need nothing written
+  /// and no model asked.
+  Done(Option<PathBuf>),
+  /// A row followed the file here and still owes a JPEG: an errored photo whose
+  /// failure left no file behind, a keeper a hand deleted alongside its source. The
+  /// row is safe now — keyed by this path, answered for in the index, and still
+  /// holding its decision, its hashes and its caption — so the pass goes on and
+  /// rule 3 writes the photo against the row it belongs to rather than filing a
+  /// duplicate of a row about to be retired.
+  Renamed,
+}
+
+fn process_file(f: &Found, ctx: &Ctx<'_>, cause: Cause) {
   let key = f.path.to_string_lossy().into_owned();
-  if let Err(fail) = try_process(f, ctx, &key) {
+  if let Err(fail) = try_process(f, ctx, &key, cause) {
     ctx.counters.errors.fetch_add(1, Ordering::Relaxed);
     // Give back the place this photo reserved in the dedup index. Leaving
     // it there means every later copy is recorded as a duplicate of a file
@@ -1288,6 +1692,7 @@ fn try_process(
   f: &Found,
   ctx: &Ctx<'_>,
   key: &str,
+  cause: Cause,
 ) -> Result<Option<PathBuf>, AttemptFailed> {
   // Take the row's output path only if the file is still there. A path whose
   // file is gone is why this photo is being processed again at all, and
@@ -1297,7 +1702,7 @@ fn try_process(
     .get(key)?
     .and_then(|r| r.out_path)
     .filter(|p| Path::new(p).exists());
-  let placed = process_one(f, ctx, key, previous.as_deref())?;
+  let placed = process_one(f, ctx, key, previous.as_deref(), cause)?;
   if let Some(old) = &previous {
     if placed.as_deref() != Some(Path::new(old)) {
       let _ = std::fs::remove_file(old);
@@ -1307,13 +1712,16 @@ fn try_process(
 }
 
 /// `previous` is a live output an earlier run placed for this photo, if any; it
-/// is ours to reuse as an output name. Returns the path written, or `None` when
-/// the file produced no output (duplicate or unsupported format).
+/// is ours to reuse as an output name. `cause` is why this file is here at all,
+/// which decides whether a content hash is allowed to answer for it — see
+/// [`relocate`]. Returns the path written, or `None` when the file produced no
+/// output (duplicate or unsupported format).
 fn process_one(
   f: &Found,
   ctx: &Ctx<'_>,
   key: &str,
   previous: Option<&str>,
+  cause: Cause,
 ) -> Result<Option<PathBuf>, AttemptFailed> {
   let format = decode::format_for_ext(&f.path)
     .context("unrecognized photo format")?;
@@ -1336,10 +1744,23 @@ fn process_one(
     .with_context(|| format!("reading {}", f.path.display()))?;
   let sha = provenance::hex(&Sha256::digest(&bytes));
 
+  // Rule 2 of the cascade, and the only thing allowed to answer a file without
+  // decoding, encoding or asking anything. See [`relocate`].
+  if cause == Cause::Cache {
+    match relocate(f, ctx, key, &sha)? {
+      Moved::Done(out) => return Ok(out),
+      // `Renamed` falls through on purpose: the row is no longer in danger, but
+      // the photo it stands for still has no JPEG, and writing it is rule 3.
+      Moved::No | Moved::Renamed => {}
+    }
+  }
+
   // Exact-duplicate check. The hash is reserved under the lock so two
   // workers can never both claim the same bytes. The index has an entry for
   // this photo too — being seen before is why it is being reprocessed — so a
-  // photo must not be reported as a duplicate of itself.
+  // photo must not be reported as a duplicate of itself. (A row that rule 2 just
+  // followed here is covered by the same guard: `repoint` left this path behind
+  // the hash, so the entry answers with `key` and is filtered away.)
   let exact_of = {
     let mut idx = ctx.index.lock().unwrap_or_else(|e| e.into_inner());
     idx
@@ -1414,6 +1835,7 @@ fn process_one(
           out_path: None,
           out_bytes: 0,
           error: None,
+          ..Default::default()
         };
         ctx.manifest.upsert(&rec)?;
         ctx.counters.dup_near.fetch_add(1, Ordering::Relaxed);
@@ -1545,6 +1967,9 @@ fn process_one(
     out_path: Some(out_path.to_string_lossy().into_owned()),
     out_bytes,
     error: note,
+    // `alt` is never written here: a re-encode keeps the caption the row already
+    // has, which is the asymmetry `upsert`'s column list is built to express.
+    ..Default::default()
   };
   ctx.manifest.upsert(&rec)?;
 
@@ -1701,53 +2126,54 @@ mod tests {
   use crate::config::{Paths, Workers};
   use crate::manifest::Listing;
   use crate::provenance::{dir_digest, Identity, IdentityForm};
+  use std::fs::{FileTimes, OpenOptions};
+  use std::time::UNIX_EPOCH;
 
   /// Makes one temp dir per call, so no two tests can share a tree.
   static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 
-  /// A run with a model configured.
-  const DECIDING: Options = Options {
+  /// Every flag off. Everything below is one departure from it, which is what keeps a
+  /// new flag from meaning an edit in six places — and what makes an option that
+  /// *should* have been on in one of them visible as the exception it is.
+  const OFF: Options = Options {
     retry_errors: false,
     dry_run: false,
     no_decide: false,
     re_ask: false,
     captions: Captions::Off,
+    from_files: false,
   };
+  /// A run with a model configured.
+  const DECIDING: Options = OFF;
   const RETRYING: Options = Options {
     retry_errors: true,
-    dry_run: false,
-    no_decide: false,
-    re_ask: false,
-    captions: Captions::Off,
+    ..OFF
   };
   const SKIPPING_DECISIONS: Options = Options {
-    retry_errors: false,
-    dry_run: false,
     no_decide: true,
-    re_ask: false,
-    captions: Captions::Off,
+    ..OFF
   };
   const RE_ASKING: Options = Options {
-    retry_errors: false,
-    dry_run: false,
-    no_decide: false,
     re_ask: true,
-    captions: Captions::Off,
+    ..OFF
   };
   /// A run asked for the overnight pass. The fixtures never have a
   /// `[describe].url`, so what these tests exercise is the pass being *off* —
   /// `run` refuses the combination long before it reaches the pass.
   const DESCRIBING: Options = Options {
-    retry_errors: false,
-    dry_run: false,
     no_decide: true,
-    re_ask: false,
     captions: Captions::Missing,
+    ..OFF
   };
   /// `--describe --dry-run`: asked what it would cost, not asked to pay.
   const PRICING_DESCRIBING: Options = Options {
     dry_run: true,
     ..DESCRIBING
+  };
+  /// The dedup index read off the output folders instead of the manifest.
+  const FROM_FILES: Options = Options {
+    from_files: true,
+    ..SKIPPING_DECISIONS
   };
 
   fn found(size: i64, mtime: i64) -> Found {
@@ -1885,11 +2311,9 @@ mod tests {
     let err = run(
       &cfg,
       Options {
-        retry_errors: false,
-        dry_run: false,
         no_decide: true,
         re_ask: true,
-        captions: Captions::Off,
+        ..OFF
       },
       &db,
     )
@@ -2273,11 +2697,9 @@ mod tests {
     let dry = run(
       &cfg,
       Options {
-        retry_errors: false,
         dry_run: true,
         no_decide: true,
-        re_ask: false,
-        captions: Captions::Off,
+        ..OFF
       },
       &db,
     )
@@ -2620,10 +3042,8 @@ mod tests {
       &cfg,
       Options {
         retry_errors: true,
-        dry_run: false,
         no_decide: true,
-        re_ask: false,
-        captions: Captions::Off,
+        ..OFF
       },
       &fx.db,
     )
@@ -2671,6 +3091,329 @@ mod tests {
   /// The key a row is filed under.
   fn key(fx: &Fixture, name: &str) -> String {
     fx.s.join(name).to_string_lossy().into_owned()
+  }
+
+  /// Move a file's clock without touching its bytes: what a restore that preserved
+  /// nothing, a `cp` without `-p`, or a share that re-exported a folder leaves behind.
+  fn touch(path: &Path, secs: u64) {
+    let file = OpenOptions::new().write(true).open(path).unwrap();
+    file
+      .set_times(
+        FileTimes::new()
+          .set_modified(UNIX_EPOCH + Duration::from_secs(secs)),
+      )
+      .unwrap();
+  }
+
+  /// Rule 1: a source whose mtime moved is re-keyed, not re-encoded.
+  ///
+  /// The whole of the plan's cheapness claim, and the one that would be silently lost
+  /// by a rule that fired on `Work` as well as on `Cache` — which is also why
+  /// `--re-ask` still re-encodes: an operator who asked for a new decision is not
+  /// answered by a matching hash.
+  #[test]
+  fn touching_a_source_re_keys_it_rather_than_re_encoding_it() {
+    let fx = Fixture::new("touched");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    let out = out_path_of(&fx, "a.jpg");
+    let bytes = std::fs::read(&out).unwrap();
+
+    touch(&fx.s.join("a.jpg"), 1_700_000_000);
+    let again =
+      run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    assert_eq!(
+      again.todo, 1,
+      "the cache key did move, so it was looked at"
+    );
+    assert_eq!(
+      again.placed, 0,
+      "and the content hash answered for it"
+    );
+    assert_eq!(
+      again.dup_exact, 0,
+      "which is not the same as being a duplicate"
+    );
+    assert_eq!(again.retouched, 1, "{}", again.todo);
+    assert_eq!(
+      std::fs::read(&out).unwrap(),
+      bytes,
+      "the keeper is the same bytes it was, name and all"
+    );
+    assert_eq!(
+      Manifest::open(&fx.db)
+        .unwrap()
+        .get(&key(&fx, "a.jpg"))
+        .unwrap()
+        .unwrap()
+        .mtime_ns,
+      1_700_000_000 * 1_000_000_000,
+      "and the row now matches the file, so the next run does not look again"
+    );
+    assert_eq!(
+      run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap().todo,
+      0
+    );
+  }
+
+  /// Rule 2: a renamed parent directory is a rename, not a loss.
+  ///
+  /// Before the cascade this was the silent one. The source arrived at a new path with
+  /// the same bytes, the dedup index answered to the row under the *old* path, the
+  /// photo was filed `dup_exact` of it, `mark_gone` then retired that row — and the
+  /// JPEG in the output folder was left owned by a `gone` row: missing from `stats`,
+  /// `occasions` and `grep`, visible in `check` only as a file nobody claims, and
+  /// unrecoverable with `--re-ask` because a duplicate row is terminal.
+  #[test]
+  fn a_renamed_parent_directory_renames_the_row() {
+    let fx = Fixture::new("renamed");
+    let before_dir = fx.s.join("example-event-a");
+    std::fs::create_dir_all(&before_dir).unwrap();
+    make_jpeg(&before_dir.join("a.jpg"), 0);
+    std::fs::copy(
+      before_dir.join("a.jpg"),
+      before_dir.join("a-copy.jpg"),
+    )
+    .unwrap();
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    let old = Manifest::open(&fx.db)
+      .unwrap()
+      .get(&key(&fx, "example-event-a/a.jpg"))
+      .unwrap()
+      .expect("row");
+    let out = out_path_of(&fx, "example-event-a/a.jpg");
+
+    // The folder is renamed. Nothing about the photo changed; only the string the
+    // row is keyed by stopped existing.
+    let after_dir = fx.s.join("example-event-b");
+    std::fs::rename(&before_dir, &after_dir).unwrap();
+    let again =
+      run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    assert_eq!(
+      again.renamed, 2,
+      "the keeper moved, and so did the copy that shared its bytes"
+    );
+    assert_eq!(again.placed, 0, "and no JPEG was written for either");
+    assert_eq!(
+      again.dup_exact, 0,
+      "neither was filed as a duplicate of its own about-to-be-gone row"
+    );
+    assert_eq!(again.gone, 0, "and nothing was recorded as lost");
+
+    let m = Manifest::open(&fx.db).unwrap();
+    assert!(m
+      .get(&key(&fx, "example-event-a/a.jpg"))
+      .unwrap()
+      .is_none());
+    let moved = m
+      .get(&key(&fx, "example-event-b/a.jpg"))
+      .unwrap()
+      .expect("the same row, under the new path");
+    assert_eq!(moved.out_path.as_deref(), Some(out.as_str()));
+    assert_eq!(moved.sha256, old.sha256);
+    assert_eq!(moved.taken_at, old.taken_at);
+
+    // The tie the content hash cannot break on its own: two rows carry one sha, and
+    // each of the two files took the row that was called the same thing. Without the
+    // name in it, the walk would hand the keeper's row — and the JPEG behind it — to
+    // whichever of the two it reached first.
+    let copy = m
+      .get(&key(&fx, "example-event-b/a-copy.jpg"))
+      .unwrap()
+      .expect("the duplicate's row followed its own file");
+    assert_eq!(copy.status, STATUS_DUP_EXACT);
+    assert!(
+      copy.out_path.is_none(),
+      "a duplicate has no file of its own"
+    );
+    assert_eq!(
+      copy.near_of.as_deref(),
+      Some(
+        key(&fx, "example-event-b/a.jpg").as_str()
+      ),
+      "and it names the keeper by the keeper's new path"
+    );
+
+    // The packet says where the photo comes from now — in the form the file was
+    // already written in, which is step 2's rule and not this pass's to bend.
+    assert_eq!(again.restamped, 1);
+    let in_file =
+      provenance::from_exif(&std::fs::read(&out).unwrap())
+        .unwrap()
+        .expect("the keeper carries a packet");
+    assert_eq!(
+      in_file.identity,
+      IdentityForm::Name.identity(
+        &salt_of(&fx.db),
+        Path::new(&key(
+          &fx,
+          "example-event-b/a.jpg"
+        ))
+      )
+    );
+    // And the cluster still stands: the duplicate's `near_of` followed the rename, so
+    // the pass finds its keeper instead of reporting the pair as ownerless.
+    let pass =
+      cluster::refresh(&m, IdentityForm::Name, &salt_of(&fx.db))
+        .unwrap();
+    assert_eq!(pass.orphaned, 0, "{}", pass.line());
+
+    // The sentence the operator gets for free: after the run that renamed everything,
+    // the audit has nothing to complain about.
+    let report = check(&fx.config(), &fx.db).unwrap();
+    assert!(report.is_empty(), "{report:#?}");
+  }
+
+  /// A moved photo whose only row is a failure still follows its source, and then
+  /// gets the JPEG it owes.
+  ///
+  /// This is the third route to the outcome rule 2 exists to remove, and the one an
+  /// earlier version of the rule left open by insisting a row be *finished* before it
+  /// could be moved: a row that owns no JPEG had nothing to show and stayed put, while
+  /// the dedup index answered for its bytes with that very row — so the photo was filed
+  /// `dup_exact` of a row `mark_gone` retired a moment later, and duplicate rows are
+  /// terminal. `[paths].errors` is optional and unset by default, so "a failure with no
+  /// JPEG" is the ordinary shape of a failure, not an exotic one.
+  ///
+  /// The rename is not the whole answer here: the photo has no file and must get one.
+  /// So the row moves, keeps what it knows, and the pass carries on.
+  #[test]
+  fn a_moved_failure_moves_and_is_then_repaired() {
+    let fx = Fixture::new("moved-error");
+    let before = fx.s.join("example-event-a");
+    std::fs::create_dir_all(&before).unwrap();
+    make_jpeg(&before.join("a.jpg"), 0);
+
+    // Placed once, so the row has a content hash — which is what the dedup index
+    // would otherwise answer with, against the row under the old path.
+    let mut cfg = fx.config();
+    // The default: a failure leaves no file behind, so the row ends up owning nothing.
+    cfg.paths.errors = None;
+    run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    let out = out_path_of(&fx, "example-event-a/a.jpg");
+    let sha = Manifest::open(&fx.db)
+      .unwrap()
+      .get(&key(&fx, "example-event-a/a.jpg"))
+      .unwrap()
+      .unwrap()
+      .sha256
+      .expect("a placed photo has a sha");
+
+    // A hand deletes the JPEG and the model is unreachable: the row is now an `error`
+    // with no file to show for itself.
+    std::fs::remove_file(&out).unwrap();
+    cfg.model.url = Some("http://127.0.0.1:1".into());
+    let failed = run(&cfg, DECIDING, &fx.db).unwrap();
+    assert_eq!(failed.errors, 1);
+    let row = Manifest::open(&fx.db)
+      .unwrap()
+      .get(&key(&fx, "example-event-a/a.jpg"))
+      .unwrap()
+      .expect("the failed row");
+    assert_eq!(row.status, STATUS_ERROR);
+    assert!(
+      !row
+        .out_path
+        .as_deref()
+        .is_some_and(|p| Path::new(p).exists()),
+      "the row owns nothing: {row:?}"
+    );
+
+    // The folder is renamed. The failed row owns no JPEG, and that is no longer a
+    // reason to leave it where its source is not.
+    std::fs::rename(&before, fx.s.join("example-event-d"))
+      .unwrap();
+    let mut fixed = fx.config();
+    fixed.paths.errors = None;
+    let again = run(&fixed, SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    assert_eq!(
+      again.dup_exact, 0,
+      "not filed as a duplicate of a row this run retires"
+    );
+    assert_eq!(again.gone, 0, "and that row is not retired at all");
+    assert_eq!(
+      again.renamed, 1,
+      "the failed row followed its source"
+    );
+    assert_eq!(
+      again.placed, 1,
+      "and the photo it stands for got the JPEG it owed"
+    );
+
+    let m = Manifest::open(&fx.db).unwrap();
+    assert!(m
+      .get(&key(&fx, "example-event-a/a.jpg"))
+      .unwrap()
+      .is_none());
+    let after = "example-event-d/a.jpg";
+    let moved = m
+      .get(&key(&fx, after))
+      .unwrap()
+      .expect("the row, moved and repaired");
+    assert_eq!(moved.status, STATUS_PLACED);
+    assert_eq!(
+      moved.sha256.as_deref(),
+      Some(sha.as_str()),
+      "and it is recognisably the same photo"
+    );
+    let written = moved.out_path.expect("a JPEG at last");
+    assert!(Path::new(&written).exists(), "{written}");
+    // The `check` the operator would run next has nothing to say: the row is under
+    // the source's new path, the JPEG it owns is on disk, and the packet inside it
+    // was written from that source.
+    let report = check(&fx.config(), &fx.db).unwrap();
+    assert!(report.is_empty(), "{report:#?}");
+  }
+
+  /// The other direction on the same rule: a path the run cannot vouch for is not
+  /// evidence of a move.
+  ///
+  /// A root that is unmounted, or that exists with nothing mounted on it, holds every
+  /// path in it "missing" as far as this run can see. Renaming rows on that reading
+  /// would move a library's records to wherever the last copy of a photo happened to
+  /// be found, so an unread scan takes the proof away and the file is simply
+  /// processed, the way it was before this step existed. And note what the run must
+  /// *not* do either: the quiet root's row stays where it was, because the same
+  /// silence that forbids the rename forbids retiring it.
+  #[test]
+  fn a_root_that_was_never_read_is_no_evidence_of_a_move() {
+    let fx = Fixture::new("rename-blind");
+    let (share, _keep) = extra_root("rename-blind-share");
+    let mut cfg = fx.config();
+    cfg.paths.sources = vec![fx.s.clone(), share.clone()];
+    make_jpeg(&share.join("a.jpg"), 0);
+    run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    // The share goes quiet — the mountpoint is there and nothing is on it — and the
+    // same bytes turn up under the drive that is mounted.
+    let bytes = std::fs::read(share.join("a.jpg")).unwrap();
+    std::fs::remove_file(share.join("a.jpg")).unwrap();
+    std::fs::write(fx.s.join("a.jpg"), &bytes).unwrap();
+
+    let again = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    assert_eq!(again.renamed, 0, "an unread root proves nothing");
+    assert_eq!(again.gone, 0, "and it retires nothing either");
+    assert_eq!(
+      again.placed + again.dup_exact,
+      1,
+      "the file is processed, which is what it was before rule 2 existed"
+    );
+    let m = Manifest::open(&fx.db).unwrap();
+    let kept = m
+      .get(&format!("{}/a.jpg", share.display()))
+      .unwrap()
+      .expect("the row under the quiet share is untouched");
+    assert_eq!(kept.status, STATUS_PLACED);
+    assert!(m
+      .get(&key(&fx, "a.jpg"))
+      .unwrap()
+      .is_some_and(
+        |r| r.status == STATUS_DUP_EXACT || r.status == STATUS_PLACED
+      ));
   }
 
   /// Where a photo's JPEG is right now, per the manifest.
@@ -3378,21 +4121,20 @@ mod tests {
     );
   }
 
-  /// A cluster whose chain ends with no live keeper is reported rather than written
-  /// into whichever JPEG looks most like the owner — and how this test reaches that
-  /// state is worth knowing, because the hole it lands in is in the tool today rather
-  /// than in this pass.
+  /// A keeper whose JPEG was deleted by hand comes back as the keeper, not as a
+  /// duplicate of its own copy.
   ///
-  /// Delete a keeper's JPEG and the next run takes the photo up again. But
-  /// `load_hashes` keys a sha by *whichever row it read last*, and duplicate rows
-  /// carry a sha too, so the bytes can answer to the copy instead: the keeper comes
-  /// back filed `dup_exact` of a row that has no file, and the two rows point at each
-  /// other. Nobody owns the cluster now, and the pass says so rather than picking a
-  /// JPEG out of the group. Step 6's cascade — resolve a source by sha against a row
-  /// that has a live output — is what turns the whole outcome into a rename.
+  /// This is the second outcome step 6 removes, and the easier of the two to hit by
+  /// accident. `load_hashes` used to key a sha by *whichever row it read last*, and
+  /// duplicate rows carry a sha too — so the re-created photo could come back filed
+  /// `dup_exact` of one of its own copies, a row with no file, with the two rows
+  /// pointing at each other, nobody standing behind the cluster, and the photo gone
+  /// from the output folders for good. `rows_for_sha` answers with the rows that have
+  /// a JPEG on disk before it answers with any that do not, so the bytes are
+  /// recognised as needing a keeper and get one: the cluster survives its keeper, and
+  /// the pass writes the names straight back into the file that replaced it.
   #[test]
-  fn a_cluster_that_loses_every_keeper_is_reported_and_written_nowhere(
-  ) {
+  fn a_keeper_deleted_by_hand_comes_back_owning_its_cluster() {
     let fx = Fixture::new("cluster-orphaned");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     std::fs::copy(fx.s.join("a.jpg"), fx.s.join("b.jpg")).unwrap();
@@ -3404,44 +4146,78 @@ mod tests {
     let again =
       run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
 
+    assert_eq!(
+      again.placed, 1,
+      "the photo is re-placed rather than filed against its own copy"
+    );
+    assert_eq!(
+      again.dup_exact, 0,
+      "and no second row is written for a source that did not change"
+    );
+
     let m = Manifest::open(&fx.db).unwrap();
-    for name in ["a.jpg", "b.jpg"] {
-      assert_eq!(
-        m.get(&key(&fx, name)).unwrap().unwrap().status,
-        STATUS_DUP_EXACT,
-        "both copies now answer to the other: {name}"
-      );
-    }
-    assert_eq!(
-      again.placed, 0,
-      "nothing was placed, so nothing to stamp"
+    let (keeper, dup) = keeper_and_dup(&fx);
+    let out = keeper.out_path.expect("the new keeper's JPEG");
+    assert!(
+      Path::new(&out).exists(),
+      "the cluster has a live file behind it again"
     );
-    // The *reported* half of the name, asserted rather than printed where a test
-    // cannot see it: the pass is asked directly, and the two rows that answer to
-    // each other are one dead end and not two.
-    let pass =
-      cluster::refresh(&m, IdentityForm::Name, &salt_of(&fx.db))
-        .unwrap();
     assert_eq!(
-      (pass.stamped, pass.orphaned),
-      (0, 1),
-      "{}",
-      pass.line()
+      m.get(&dup.src_path)
+        .unwrap()
+        .expect("the duplicate's row")
+        .near_of
+        .as_deref(),
+      Some(keeper.src_path.as_str()),
+      "and the surviving link still names the row that owns the file"
     );
-    // And no JPEG anywhere claims a cluster it cannot stand behind — which here
-    // means no JPEG at all: the folder lost the photo along with the record of it.
-    for dir in [&fx.r, &fx.f, &fx.x] {
-      for entry in std::fs::read_dir(dir).unwrap().flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "jpg") {
-          assert!(
-            names_in(&path.to_string_lossy()).is_empty(),
-            "{} names a cluster nobody owns",
-            path.display()
-          );
-        }
-      }
-    }
+    // The list the run wrote, read back out of the file: a keeper that came back
+    // from nothing still names the source it stands for, which is the half of step 4
+    // that has to survive a keeper being lost. Named in the `name` form the keeper is
+    // written in — sha first, then its own digest and basename.
+    let names = names_in(&out);
+    let sha = dup.sha256.expect("the duplicate's sha");
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(
+      names[0].starts_with(&sha) && names[0].ends_with("name=a.jpg"),
+      "the keeper names the copy folded into it: {}",
+      names[0]
+    );
+  }
+
+  /// The two dedup indexes agree, which is what makes `--from-files` usable as a check
+  /// on a manifest rather than only a way of working around one.
+  ///
+  /// A run that reads its index out of the JPEGs instead of the manifest has to pick
+  /// the same work — here, none at all — because every entry the files hold is a fact
+  /// the ingest itself wrote into them. Getting this wrong in either direction is loud:
+  /// an index too small re-encodes the library, an index that names a source nobody
+  /// stands behind files keepers as duplicates of nothing.
+  #[test]
+  fn the_index_read_from_the_files_picks_the_same_work() {
+    let fx = Fixture::new("from-files");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    std::fs::copy(fx.s.join("a.jpg"), fx.s.join("b.jpg")).unwrap();
+    make_jpeg(&fx.s.join("c.jpg"), 1);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    // The same library twice: once with the manifest's index, once with the index
+    // read out of the JPEGs. Both answer "nothing to do", because every entry the
+    // files hold is a fact the ingest wrote into them — and an index built from the
+    // folders that came up short would re-encode keepers that are sitting right there.
+    let normal =
+      run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    let from_files = run(&fx.config(), FROM_FILES, &fx.db).unwrap();
+    assert_eq!(
+      (from_files.scanned, from_files.todo),
+      (normal.scanned, normal.todo),
+      "both indexes see the same library"
+    );
+    assert_eq!(
+      (from_files.placed, from_files.dup_exact, from_files.errors),
+      (0, 0, 0),
+      "and not one keeper was re-encoded or filed against a row that is not there"
+    );
   }
 
   /// The pass runs on every run, so an unchanged library has to come out of it

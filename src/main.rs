@@ -14,6 +14,7 @@ mod occasion;
 mod phash;
 mod pipeline;
 mod provenance;
+mod rebuild;
 mod walk;
 
 use decide::Answers;
@@ -93,6 +94,15 @@ enum Cmd {
     /// for every caption, so it wants a reason.
     #[arg(long)]
     re_describe: bool,
+    /// Build the dedup index from the output folders instead of the manifest.
+    ///
+    /// The flag for a manifest you have stopped trusting: every entry is a source
+    /// path a JPEG named about itself, so the run cannot be steered by a database
+    /// that has gone wrong. Files whose packets cannot name a source — a `none`
+    /// library, or a `dir=` digest with nothing mounted to resolve it — are counted
+    /// and left out, which is what the printed number is for.
+    #[arg(long)]
+    from_files: bool,
     /// Report what would be processed without touching anything
     #[arg(long)]
     dry_run: bool,
@@ -112,6 +122,29 @@ enum Cmd {
   /// Audit the manifest against the files on disk, and ask each JPEG whether it
   /// agrees about where it came from
   Check,
+  /// Write a fresh manifest out of the JPEGs and the two records beside them
+  ///
+  /// The claim the library is built on, made testable: whatever a photo's row knows is
+  /// inside the photo's file, or in `decisions.tsv` and `occasions.tsv`, so deleting
+  /// the manifest costs a read pass rather than a library. An existing database is
+  /// renamed aside, never deleted, and its `meta` rows — the path salt above all — are
+  /// carried into the new one. Minting a second salt is what would orphan every `dir=`
+  /// digest in the library, which is the one outcome this command is forbidden.
+  Rebuild {
+    /// Rebuild the library at this folder instead of at `[paths]`: a restored backup,
+    /// or a drive mounted somewhere else. Reads `final/`, `review/`, `exclude/` and
+    /// `errors/` beneath it, under the names `[paths]` gives them, plus the two
+    /// records beside `exclude/`.
+    #[arg(long)]
+    from: Option<PathBuf>,
+    /// The library's path salt: required for a rebuild with no existing manifest to
+    /// inherit it from, and an override when there is one and it disagrees. Refused
+    /// without it in the first case rather than minting one — a fresh salt turns every
+    /// digest already written into a photo into one nothing resolves, and the bill for
+    /// that is one read pass over every source.
+    #[arg(long)]
+    salt: Option<String>,
+  },
   /// Write the records that live beside the photos: `decisions.tsv` and
   /// `occasions.tsv`
   ///
@@ -212,6 +245,7 @@ fn main() -> Result<()> {
       re_describe,
       dry_run,
       no_decide,
+      from_files,
     } => {
       let mut cfg =
         config::load(&config::config_path(cli.config.as_deref())?)?;
@@ -275,6 +309,7 @@ fn main() -> Result<()> {
           captions,
           dry_run,
           no_decide,
+          from_files,
         },
         &state,
       )?;
@@ -296,6 +331,14 @@ fn main() -> Result<()> {
                     s.gone,
                     pipeline::skipped_note(s.skipped_roots),
                 );
+        // The cascade's own numbers, and only when it moved something: a renamed
+        // folder is `gone 0` with this line under it where it used to be `gone 3`,
+        // and the pair is the finding.
+        let note =
+          pipeline::cascade_note(s.renamed, s.retouched, s.restamped);
+        if !note.is_empty() {
+          println!("cascade: {note}");
+        }
       }
     }
     Cmd::Check => {
@@ -378,6 +421,43 @@ fn main() -> Result<()> {
       if !report.is_empty() {
         std::process::exit(1);
       }
+    }
+    Cmd::Rebuild { from, salt } => {
+      let cfg =
+        config::load(&config::config_path(cli.config.as_deref())?)?;
+      let report = rebuild::run(
+        &cfg,
+        &config::state_path()?,
+        from.as_deref(),
+        salt.as_deref(),
+      )?;
+      println!("{}", report.line());
+      // What the rebuild could not do, each with the move that fixes it: an empty
+      // `unnamed` is the ordinary case and prints nothing, and the preserved database
+      // is printed because a recovery that silently moved the old manifest is a
+      // recovery nobody trusts the second time.
+      for note in report.pending() {
+        println!("{note}");
+      }
+      if report.absent > 0 {
+        println!(
+          "{} files carry no provenance and have no row: they were written by a \
+           build that stamped nothing, or they are not this tool's photos — \
+           `ingest --re-ask` stamps the first kind",
+          report.absent
+        );
+      }
+      if report.unreadable > 0 {
+        println!(
+          "{} files could not be read at all and are not counted as absent: a \
+           share that timed out is not a folder of unprovenanced photos. Check \
+           the lines above and run this again before trusting the counts.",
+          report.unreadable
+        );
+      }
+      // The rebuild is only a proof if the thing it rebuilt agrees with the files,
+      // which is what `check` costs one more pass to confirm.
+      println!("`photo-collect check` to confirm the rebuilt rows against the files");
     }
     Cmd::Export { exclude } => {
       let mut cfg =

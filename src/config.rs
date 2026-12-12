@@ -60,9 +60,10 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 #                                         # a reason that already existed, so this is a knob that loosens for free
 #                                         # and tightens only by rewriting the library (`--re-ask` re-encodes and
 #                                         # re-stamps; a caption pass merges into the packet already in the file).
-#                                         # Turning old digests back into paths needs `rebuild`, which is planned
-#                                         # and not built yet — so until it lands, "plain" is the looser choice
-#                                         # in both directions.
+#                                         # Turning old digests back into paths is `rebuild`'s job, and it needs
+#                                         # the salt the digests were made with: `stats --show-salt` prints it, and
+#                                         # `rebuild --salt <that>` inherits it. So "plain" is the looser choice
+#                                         # only in the sense that it has nothing to lose.
 
 # [workers]
 # count = 8                              # omitted or 0 = one per CPU

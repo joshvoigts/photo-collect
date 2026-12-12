@@ -1,6 +1,6 @@
 //! The residue: the decisions with no JPEG to look at, written out beside the photos.
 //!
-//! Steps 1 through 4 put a photo's facts inside its keeper, and step 6's `rebuild`
+//! Steps 1 through 4 put a photo's facts inside its keeper, and [`crate::rebuild`]
 //! is the claim that those facts are enough. Three things have no keeper to carry
 //! them: the exclusions, the failures, and the occasion names. The first two are
 //! precisely the rows a run must not pay for twice — an exclusion whose record is
@@ -37,15 +37,16 @@ use crate::manifest::{
 };
 use crate::naming;
 use crate::provenance::{self, Identity, IdentityForm};
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result};
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// What a photo is out of the library for, one line per excluded or errored row.
-const DECISIONS: &str = "decisions.tsv";
+pub(crate) const DECISIONS: &str = "decisions.tsv";
 /// What a human called each session, one line per session anyone has written
 /// anything about.
-const OCCASIONS: &str = "occasions.tsv";
+pub(crate) const OCCASIONS: &str = "occasions.tsv";
 
 /// The probe that proves the folder can be written, deleted again at once.
 ///
@@ -185,12 +186,15 @@ pub fn refresh(cfg: &Config, manifest: &Manifest) -> Result<()> {
 
 /// The folder the records live in, made to exist and proved writable.
 ///
+/// The folder the records live in, in the parent of `exclude/`: one folder for the
+/// records, chosen by a reason rather than by where it happens to be.
+///
 /// Called at the start of a run, not just at the end, which is the whole point: a
 /// six-hour ingest that cannot leave its decision record behind has to be told before
 /// it spends six hours, and a `decisions.tsv` that quietly stopped being written is a
 /// decision record that quietly stopped existing.
 pub fn prepare(cfg: &Config) -> Result<PathBuf> {
-  let dir = dir(cfg)?;
+  let dir = records_dir(cfg)?;
   std::fs::create_dir_all(&dir)
     .with_context(|| format!("creating {}", dir.display()))?;
   // Prove it by writing rather than by reading the mode bits: the case this exists
@@ -233,7 +237,10 @@ pub fn prepare(cfg: &Config) -> Result<PathBuf> {
 /// started from. Nothing here compares this path against a manifest path — the
 /// identity column comes from `src_path`, not from the folder — so the spelling only
 /// has to be the same twice, not the canonical one.
-fn dir(cfg: &Config) -> Result<PathBuf> {
+///
+/// Public because `rebuild` reads the two files back, and a reader that looked in a
+/// folder of its own choosing would be reading some other library's history.
+pub fn records_dir(cfg: &Config) -> Result<PathBuf> {
   let configured = cfg.paths.exclude.as_deref().context(
     "no exclude directory: set [paths].exclude or pass --exclude",
   )?;
@@ -460,6 +467,161 @@ fn recorded(secs: i64) -> String {
     (rem % 3600) / 60,
     rem % 60
   )
+}
+
+/// [`recorded`] backwards: the timestamp in a rendered record back to the epoch
+/// seconds it was rendered from.
+///
+/// Only `rebuild` asks, and only so a restored row can print the same `recorded`
+/// column the run that wrote it did. Without it a rebuilt database would date every
+/// restored decision to the hour the recovery ran, and the one column of the record
+/// that cannot be checked against anything else would become the least trustworthy.
+/// `None` for anything that is not exactly the shape above — a hand-edited line is
+/// not a timestamp, and guessing one is worse than writing a fresh one.
+fn secs_from_recorded(text: &str) -> Option<i64> {
+  let (date, rest) = text.split_once('T')?;
+  let clock = rest.strip_suffix('Z')?;
+  let mut parts = date.split('-');
+  let (y, m, d) = (
+    parts.next()?.parse::<i64>().ok()?,
+    parts.next()?.parse::<u32>().ok()?,
+    parts.next()?.parse::<u32>().ok()?,
+  );
+  if parts.next().is_some() {
+    return None;
+  }
+  let mut clock = clock.split(':');
+  let (h, mi, s) = (
+    clock.next()?.parse::<i64>().ok()?,
+    clock.next()?.parse::<i64>().ok()?,
+    clock.next()?.parse::<i64>().ok()?,
+  );
+  if clock.next().is_some() || !(0..24).contains(&h) {
+    return None;
+  }
+  Some(
+    naming::days_from_civil(y, m, d) * 86_400
+      + h * 3600
+      + mi * 60
+      + s,
+  )
+}
+
+/// One `decisions.tsv` line, read back.
+///
+/// Held as the columns the file has rather than as a `Record`: this is a rendering
+/// with six cells, and the row a rebuild builds out of it also needs things that are
+/// *not* in the file (a session id, a caption) which nothing here should pretend to
+/// know.
+#[derive(Debug, Clone)]
+pub struct Line {
+  pub status: String,
+  pub sha256: Option<String>,
+  pub phash: Option<String>,
+  /// The `identity` cell verbatim — `src=…`, `dir=…;name=…`, or empty — because
+  /// turning it back into a path needs the directory digests the caller walked, and
+  /// this module has no business walking anything.
+  pub identity: String,
+  /// The reason, exactly as it was rendered.
+  pub reason: Option<String>,
+  /// When the row that produced this line was last written, if the cell held a
+  /// timestamp this could read back.
+  pub recorded: Option<i64>,
+}
+
+/// Read `decisions.tsv` back: the exclusions and failures of a library whose
+/// database has stopped existing.
+///
+/// Everything before the columns is skipped by the `#` rule the header itself
+/// states, not by counting lines, which is what lets a third comment line be added
+/// to the top of a record without breaking a library that was exported before it.
+/// A missing file is an empty list rather than an error: `rebuild` reads the folders
+/// and the records, and a library that was never exported has simply lost more of
+/// itself — which the rebuild's own counts say out loud.
+pub fn read_decisions(path: &Path) -> Result<Vec<Line>> {
+  let rows = read_rows(path, DECISION_COLUMNS)?;
+  Ok(
+    rows
+      .into_iter()
+      .filter_map(|cells| {
+        let mut cells = cells.into_iter();
+        let mut next = || cells.next().unwrap_or_default();
+        let status = next();
+        if status.is_empty() {
+          return None;
+        }
+        Some(Line {
+          sha256: cell_opt(next()),
+          phash: cell_opt(next()),
+          identity: next(),
+          reason: cell_opt(next()),
+          recorded: secs_from_recorded(&next()),
+          status,
+        })
+      })
+      .collect(),
+  )
+}
+
+/// Read `occasions.tsv` back: the labels nothing else remembers.
+pub fn read_occasions(path: &Path) -> Result<Vec<SessionLabel>> {
+  let rows = read_rows(path, OCCASION_COLUMNS)?;
+  Ok(
+    rows
+      .into_iter()
+      .filter_map(|cells| {
+        let mut cells = cells.into_iter();
+        let mut next = || cells.next().unwrap_or_default();
+        let occasion_id = next();
+        if occasion_id.is_empty() {
+          return None;
+        }
+        Some(SessionLabel {
+          occasion_id,
+          name: cell_opt(next()),
+          suggested: cell_opt(next()),
+          confirmed_at: secs_from_recorded(&next()),
+        })
+      })
+      .collect(),
+  )
+}
+
+/// One rendered file as rows of cells: comments skipped, the header consumed, tabs
+/// taken literally.
+fn read_rows(path: &Path, columns: &str) -> Result<Vec<Vec<String>>> {
+  let text = match std::fs::read_to_string(path) {
+    Ok(text) => text,
+    Err(error) if error.kind() == ErrorKind::NotFound => {
+      return Ok(Vec::new())
+    }
+    Err(error) => {
+      return Err(
+        Error::new(error)
+          .context(format!("reading {}", path.display())),
+      )
+    }
+  };
+  let mut rows = Vec::new();
+  for line in text.lines() {
+    if line.starts_with('#') {
+      continue;
+    }
+    // The header is the second line of every record and the first one here: it
+    // says the column names, which is the only way to know they are the column
+    // names rather than somebody's data.
+    if line == columns {
+      continue;
+    }
+    rows.push(line.split('\t').map(str::to_string).collect());
+  }
+  Ok(rows)
+}
+
+/// An empty cell is no value, which is the rule the writer follows in both
+/// directions.
+fn cell_opt(cell: String) -> Option<String> {
+  (!cell.is_empty()).then_some(cell)
 }
 
 /// Replace `path` with `text`, atomically, unless it already says exactly that.
@@ -897,10 +1059,10 @@ mod tests {
       ..Default::default()
     };
 
-    let before = dir(&cfg).unwrap();
+    let before = records_dir(&cfg).unwrap();
     std::fs::create_dir_all(&exclude).unwrap();
     assert_eq!(
-      dir(&cfg).unwrap(),
+      records_dir(&cfg).unwrap(),
       before,
       "the same folder before anything exists as after"
     );
@@ -932,5 +1094,167 @@ mod tests {
     .is_quiet());
     assert!(Pass { files: vec![still] }.is_quiet());
     assert!(Pass::default().is_quiet(), "no files at all is quiet");
+  }
+
+  struct Scratch(PathBuf);
+
+  impl Scratch {
+    fn new(tag: &str) -> Self {
+      let p = std::env::temp_dir().join(format!(
+        "pc-export-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+          .duration_since(std::time::UNIX_EPOCH)
+          .unwrap()
+          .subsec_nanos()
+      ));
+      std::fs::create_dir_all(&p).unwrap();
+      Self(p)
+    }
+  }
+
+  impl Drop for Scratch {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  /// The record reads back as the rows it was rendered from — which is the whole
+  /// claim that a rendering is a *record*, and the only way `rebuild` can restore an
+  /// exclusion whose JPEG was emptied out of `exclude/`.
+  ///
+  /// Written through the renderer rather than typed out by hand, because a round trip
+  /// against a literal would stay green while the two drifted apart.
+  #[test]
+  fn a_rendered_record_reads_back_as_the_rows_it_was_written_from() {
+    let dir = Scratch::new("roundtrip");
+    let rows = vec![
+      DecisionRow {
+        src_path: "/photos/source-b/blurry.jpg".into(),
+        status: STATUS_EXCLUDED.into(),
+        sha256: Some("a".repeat(64)),
+        phash: Some("a1b2c3d4e5f60708".into()),
+        decision: Some("exclude".into()),
+        answers: Some(r#"{"blur":0.9}"#.into()),
+        error: None,
+        ingested_at: 1_720_000_000,
+      },
+      DecisionRow {
+        src_path: "/photos/source-a/broke.jpg".into(),
+        status: STATUS_ERROR.into(),
+        sha256: Some("b".repeat(64)),
+        phash: None,
+        decision: None,
+        answers: None,
+        error: Some("model unreachable".into()),
+        ingested_at: 1_720_000_600,
+      },
+    ];
+    let salt = "0123456789abcdef0123456789abcdef";
+    let path = dir.0.join("decisions.tsv");
+    std::fs::write(
+      &path,
+      decisions(&rows, IdentityForm::Name, salt, &criteria()),
+    )
+    .unwrap();
+
+    let back = read_decisions(&path).unwrap();
+    assert_eq!(
+      back.len(),
+      2,
+      "the header and the comment are not rows"
+    );
+    assert_eq!(back[0].status, STATUS_EXCLUDED);
+    assert_eq!(
+      back[0].sha256.as_deref(),
+      Some("a".repeat(64).as_str())
+    );
+    assert_eq!(
+      back[0].phash.as_deref(),
+      Some("a1b2c3d4e5f60708"),
+      "and a phash with digits a parser could mistake for a number stays a string"
+    );
+    assert_eq!(back[0].recorded, Some(1_720_000_000));
+    assert_eq!(back[1].status, STATUS_ERROR);
+    assert_eq!(
+      back[1].reason.as_deref(),
+      Some("model unreachable"),
+      "the reason survives, because it is all an error row has"
+    );
+    assert!(
+      back[1].phash.is_none(),
+      "an empty cell is no value, not an empty one"
+    );
+    // The identity cell comes back verbatim and resolves to the same digest the
+    // writer computed, so a rebuild turns it into the same path.
+    let identity = provenance::parse_identity(&back[0].identity);
+    assert_eq!(
+      identity,
+      IdentityForm::Name
+        .identity(salt, Path::new("/photos/source-b/blurry.jpg"))
+    );
+  }
+
+  /// A record with a third comment line still reads: the skip is by the `#` rule the
+  /// header states, not by counting lines.
+  ///
+  /// That is what lets a warning be added to the top of a record without breaking a
+  /// library that was exported before it — the same reason `rebuild` must not trust an
+  /// offset.
+  #[test]
+  fn a_record_gains_a_line_without_losing_its_rows() {
+    let dir = Scratch::new("comment");
+    let path = dir.0.join("occasions.tsv");
+    std::fs::write(
+      &path,
+      format!(
+        "# written by photo-collect\n# and one more line than last release\n{OCCASION_COLUMNS}\n20240615-180000\tSample wedding\t\t2024-07-01T09:00:00Z\n"
+      ),
+    )
+    .unwrap();
+    let rows = read_occasions(&path).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].occasion_id, "20240615-180000");
+    assert_eq!(rows[0].name.as_deref(), Some("Sample wedding"));
+    assert!(rows[0].suggested.is_none());
+    assert!(rows[0].confirmed_at.is_some());
+  }
+
+  /// A record that does not exist is an empty list rather than an error: a library
+  /// that was never exported has lost more of itself, and says so through the
+  /// rebuild's own counts instead of through a failure that stops the recovery.
+  #[test]
+  fn a_missing_record_is_empty_and_not_fatal() {
+    let dir = Scratch::new("missing");
+    assert!(read_decisions(&dir.0.join("nope.tsv"))
+      .unwrap()
+      .is_empty());
+    assert!(read_occasions(&dir.0.join("nope.tsv"))
+      .unwrap()
+      .is_empty());
+  }
+
+  /// A timestamp cell a hand edited is not a timestamp, and guessing one is worse
+  /// than writing a fresh one: `recorded` is the column a reader cannot check against
+  /// anything else.
+  #[test]
+  fn a_cell_that_is_not_a_timestamp_reads_as_no_timestamp() {
+    let dir = Scratch::new("junk");
+    let path = dir.0.join("occasions.tsv");
+    std::fs::write(
+      &path,
+      format!(
+        "{OCCASION_COLUMNS}\n20240615-180000\tparty\t\tlast tuesday\n20240616-120000\tbbq\t\t\n"
+      ),
+    )
+    .unwrap();
+    let rows = read_occasions(&path).unwrap();
+    assert_eq!(
+      rows[0].confirmed_at,
+      None,
+      "{}",
+      rows[0].name.clone().unwrap()
+    );
+    assert_eq!(rows[1].confirmed_at, None);
   }
 }

@@ -39,8 +39,8 @@ pub struct Library {
   /// because that is the one place to back it up from, and hidden by plain
   /// `stats`, because a digest hides a path only while the salt is somewhere else.
   /// Losing it is not losing photos: every source looks new, every `sha=` still
-  /// matches, and one read pass rewrites the digests that no longer resolve —
-  /// once step 6's cascade exists to make that pass.
+  /// matches, and the cascade rewrites the digests that no longer resolve on the
+  /// next run over the mounted tree.
   pub salt: String,
   /// The provenance payload version this library was created under, which is what
   /// says whether its files predate a format change.
@@ -72,6 +72,23 @@ pub struct Record {
   /// Byte size of the JPEG this ingest wrote (0 when nothing was written).
   pub out_bytes: i64,
   pub error: Option<String>,
+  /// The caption, read from a keeper's own packet by [`crate::rebuild`] and written
+  /// back through [`Manifest::set_caption`] rather than by [`Manifest::upsert`].
+  ///
+  /// It is on `Record` because the row is the thing a rebuild builds, and there is
+  /// no second row-shaped type for "a row that also knows its caption"; it is *not*
+  /// in `upsert`'s `SET` list because a re-encode must never be the reason a caption
+  /// disappears. The asymmetry is the same one that column list exists to express.
+  pub alt: Option<String>,
+  /// When the row was last recorded, if the caller knows better than to stamp now.
+  ///
+  /// `None` on every ordinary write, which means "now". The only writer of a value
+  /// is a rebuild restoring a row out of `decisions.tsv`, where the timestamp is the
+  /// one column a reader cannot check against anything else — so a recovery that
+  /// re-dated every restored decision to the minute it ran would quietly rewrite the
+  /// record it came to save, and the rebuild's own byte-for-byte check would fail
+  /// with nothing wrong in the library.
+  pub ingested_at: Option<i64>,
 }
 
 /// A photo's session is deliberately not mirrored on `Record`. It is derived
@@ -334,9 +351,11 @@ fn seed(
 ///
 /// Losing the salt is survivable, and that is why minting it needs no flag:
 /// every source looks new, every `sha=` still matches, and one read pass rewrites
-/// the digests that no longer resolve. That pass is step 6's cascade, which is not
-/// built yet — until it is, a lost salt means every `dir=` in a library simply
-/// stops resolving, with nothing here to put it right.
+/// the digests that no longer resolve. That is what the cascade does for free on
+/// the next run, and what `rebuild --salt` is for when there is no database left to
+/// inherit from. A library stuck with the *wrong* salt is the one that hurts: every
+/// `dir=` in it resolves to nothing forever, which is why `rebuild` refuses to mint
+/// one rather than guess.
 fn mint_salt() -> Result<String> {
   let mut bytes = [0u8; 16];
   File::open("/dev/urandom")
@@ -356,6 +375,34 @@ pub struct HashIndex {
   pub near: Vec<(u64, String)>,
   /// sha256 -> src_path.
   pub sha: HashMap<String, String>,
+}
+
+impl HashIndex {
+  /// Re-point everything the index knows about a row at the path it just moved to.
+  ///
+  /// Called by the cascade after a rename, because the index is the reason a second
+  /// copy of one photo is filed against the first: left naming the path the row no
+  /// longer has, the next copy of those bytes in the same run would be filed
+  /// `dup_exact` of a row that stopped existing mid-run — the same defect step 6
+  /// exists to remove, reproduced inside the run that fixes it.
+  ///
+  /// Both halves are handed in rather than looked up. `phash` is dropped from the
+  /// index whatever it holds, and a row can move without one (an undersized photo
+  /// stores no hash on purpose), so a lookup that could fail would leave a stale
+  /// entry behind with nothing left to argue for removing it.
+  pub fn repoint(
+    &mut self,
+    old: &str,
+    new: &str,
+    sha: &str,
+    phash: Option<u64>,
+  ) {
+    self.sha.insert(sha.to_string(), new.to_string());
+    self.near.retain(|(_, path)| path != old);
+    if let Some(h) = phash {
+      self.near.push((h, new.to_string()));
+    }
+  }
 }
 
 /// One row as the cluster pass needs it: the two links that make a duplicate, the
@@ -630,7 +677,8 @@ impl Manifest {
             params![
                 &r.src_path, &r.size, &r.mtime_ns, &r.sha256, &r.phash, &r.format, &r.taken_at,
                 &r.status, &r.decision, &r.answers, &r.near_of, &r.near_dist, &r.out_path,
-                &r.out_bytes, &r.error, naming::now_secs(),
+                &r.out_bytes, &r.error,
+                r.ingested_at.unwrap_or_else(naming::now_secs),
             ],
         )?;
     Ok(())
@@ -668,6 +716,16 @@ impl Manifest {
 
   /// Everything the dedup index needs: all known perceptual hashes (for
   /// near-duplicate comparison) and all known content hashes.
+  ///
+  /// Several rows can carry one sha — a keeper and the copies folded into it — and
+  /// which of them answers decides what happens to a source that turns up with
+  /// those bytes again. Ordered `out_path IS NULL` with first-write-wins, the
+  /// answer is *the row that has a file*, which is the only answer worth having:
+  /// keyed by whichever row happened to come last, a keeper whose JPEG had been
+  /// deleted by hand came back filed `dup_exact` of one of its own copies, two rows
+  /// pointing at each other and nobody standing behind the photo. Step 6's cascade
+  /// resolves by sha for the same reason and needs the same preference; this is the
+  /// one place it is expressed.
   pub fn load_hashes(&self) -> Result<HashIndex> {
     let conn = self.conn();
     let mut index = HashIndex::default();
@@ -685,7 +743,7 @@ impl Manifest {
       }
     }
     let mut stmt = conn.prepare(
-            "SELECT sha256, src_path FROM photos WHERE sha256 IS NOT NULL AND sha256 != ''",
+            "SELECT sha256, src_path FROM photos WHERE sha256 IS NOT NULL AND sha256 != '' ORDER BY (out_path IS NULL), src_path",
         )?;
     for (hex, path) in stmt
       .query_map([], |r| {
@@ -693,9 +751,102 @@ impl Manifest {
       })?
       .flatten()
     {
-      index.sha.insert(hex, path);
+      index.sha.entry(hex).or_insert(path);
     }
     Ok(index)
+  }
+
+  /// Every row that claims these bytes, the ones with something to show first.
+  ///
+  /// A sha is rarely unique: a keeper and the copies folded into it carry the same
+  /// content hash, so a source that turns up with those bytes again has to choose
+  /// between them, and the choice belongs here rather than in whichever row a table
+  /// happened to store last. `ORDER BY (out_path IS NULL)` puts the rows that name a
+  /// JPEG first and `src_path` breaks the rest, so two runs over the same library
+  /// pick the same row — a cascade that chose differently between runs would rename
+  /// a folder back and forth forever.
+  ///
+  /// Rows with no hash at all are not in the table for this question, and a caller
+  /// that wanted them wanted `get`.
+  pub fn rows_for_sha(&self, sha: &str) -> Result<Vec<Record>> {
+    let conn = self.conn();
+    let mut stmt = conn.prepare(&format!(
+            "SELECT {SELECT_COLS} FROM photos WHERE sha256 = ?1 AND sha256 != '' ORDER BY (out_path IS NULL), src_path"
+        ))?;
+    let rows = stmt.query_map(params![sha], row_to_record)?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+  }
+
+  /// Move a row to a new source path — the whole of what a renamed parent
+  /// directory *should* have meant.
+  ///
+  /// Everything else on the row survives untouched: the hashes, the decision, the
+  /// probabilities, the caption, the output path, the session id (it is derived
+  /// from a `taken_at` that has not moved). `size` and `mtime_ns` are the exception
+  /// and the point: they are the cascade's cache key, and a row renamed without
+  /// them would mismatch on the very next run and re-pay the pass the rename just
+  /// avoided. `ingested_at` moves because it means "when the manifest last wrote
+  /// this row", the same reading `set_state` gives it.
+  ///
+  /// A `gone` row comes back as `placed`, which is the one status this write owns:
+  /// `gone` is a claim about the *source* — that it is not here — and the move has
+  /// just demonstrated that it is. A row retired by an earlier run and renamed by
+  /// this one is the same photo, and leaving it `gone` would keep it invisible to
+  /// `stats`, `occasions` and `grep` for a rename nobody undone. Nothing else about
+  /// the row is invented.
+  ///
+  /// The duplicates that name the old path in `near_of` are re-pointed in the same
+  /// statement pair, or the cluster pass would follow a link into nothing and report
+  /// a keeper that has never moved an inch as an ownerless cluster.
+  ///
+  /// `false` when the old path no longer has a row: two copies of one moved photo
+  /// can both ask, and only the first rename means anything. The other file is left
+  /// for rule 3, where the dedup index — read after this ran — files it as the
+  /// duplicate it is.
+  pub fn relocate(
+    &self,
+    old: &str,
+    new: &str,
+    size: i64,
+    mtime_ns: i64,
+  ) -> Result<bool> {
+    let conn = self.conn();
+    // A path is a primary key, and two sources can arrive at one in the same run —
+    // the bytes of a renamed photo plus a *changed* file already sitting at the
+    // destination. Refuse rather than let the `UPDATE` fail over it: the second file
+    // is then processed normally, which is the only honest answer about two files
+    // that disagree about one name.
+    if old != new {
+      let taken: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM photos WHERE src_path = ?1",
+        params![new],
+        |r| r.get(0),
+      )?;
+      if taken > 0 {
+        return Ok(false);
+      }
+    }
+    let moved = conn.execute(
+            "UPDATE photos SET src_path = ?1, size = ?2, mtime_ns = ?3, ingested_at = ?4, \
+             status = CASE WHEN status = ?6 THEN ?7 ELSE status END \
+             WHERE src_path = ?5",
+            params![
+                new,
+                size,
+                mtime_ns,
+                naming::now_secs(),
+                old,
+                STATUS_GONE,
+                STATUS_PLACED
+            ],
+        )?;
+    if moved > 0 {
+      conn.execute(
+        "UPDATE photos SET near_of = ?1 WHERE near_of = ?2",
+        params![new, old],
+      )?;
+    }
+    Ok(moved > 0)
   }
 
   /// Every row the cluster pass can stand on, in one read.
@@ -838,6 +989,76 @@ impl Manifest {
         || format!("`{PAYLOAD_KEY}` is not a number"),
       )?,
     })
+  }
+
+  /// Write the two library facts into a database that has just been created,
+  /// instead of letting `open` mint its own.
+  ///
+  /// This is the rule [`Library`] exists to state, applied: `rebuild` writes a fresh
+  /// manifest on purpose, and "generated on first open" applied to a rebuild would
+  /// mint a second salt — after which every `dir=` digest in the library stops
+  /// resolving, every source looks new, and the one run this plan declares
+  /// unacceptable is the run the plan shipped. So the values come from the database
+  /// that was renamed aside, and `regenerate` is written `0` again rather than left
+  /// at the table's default, which is what keeps a *third* generation from happening
+  /// by accident.
+  ///
+  /// Deliberately not automatic on open: minting belongs to an empty database and
+  /// `open` cannot tell a new library from a rebuilt one. The caller knows, and says
+  /// so here.
+  pub fn inherit(&self, library: &Library) -> Result<()> {
+    let conn = self.conn();
+    let write = |key: &str, value: String| -> Result<()> {
+      conn.execute(
+            "INSERT INTO meta (key, value, regenerate) VALUES (?1, ?2, 0) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, regenerate = 0",
+            params![key, value],
+          )?;
+      Ok(())
+    };
+    write(SALT_KEY, library.salt.clone())?;
+    write(PAYLOAD_KEY, library.payload_version.to_string())?;
+    Ok(())
+  }
+
+  /// Write session labels back, with the timestamp that says a human agreed to
+  /// them.
+  ///
+  /// The one write that keeps `confirmed_at` from the file rather than stamping
+  /// now, because this is a restore: a name accepted in 2024 that comes back dated
+  /// today has lost the only fact distinguishing it from something the recovery
+  /// invented. `set_name` remains the only statement that dates a label to the
+  /// present, and it remains the only one a human's answer goes through.
+  ///
+  /// Both columns are written as the file has them, and a row with neither is
+  /// skipped — an empty label is not a thing to restore, and writing one over a
+  /// real name would delete it in the name of recovering it.
+  pub fn restore_labels(
+    &self,
+    rows: &[SessionLabel],
+  ) -> Result<usize> {
+    let conn = self.conn();
+    let mut restored = 0;
+    for row in rows {
+      if row.name.is_none() && row.suggested.is_none() {
+        continue;
+      }
+      restored += conn.execute(
+        "INSERT INTO occasion_names (occasion_id, name, suggested, confirmed_at) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(occasion_id) DO UPDATE SET \
+         name = COALESCE(excluded.name, name), \
+         suggested = COALESCE(excluded.suggested, suggested), \
+         confirmed_at = COALESCE(excluded.confirmed_at, confirmed_at)",
+        params![
+          row.occasion_id,
+          row.name,
+          row.suggested,
+          row.confirmed_at
+        ],
+      )?;
+    }
+    Ok(restored)
   }
 
   /// Counts for `photo-collect stats`. `min_category` is the probability at
@@ -1486,6 +1707,12 @@ fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<Record> {
     out_path: row.get(12)?,
     out_bytes: row.get(13)?,
     error: row.get(14)?,
+    // `alt` and `ingested_at` are not in `SELECT_COLS`: the first is written by
+    // `set_caption` and read by `session_text`, never by a row fetch, and the second
+    // is only ever *supplied*, by a rebuild restoring a timestamp. A `Record` read
+    // back from the database therefore carries neither, which is what keeps a fetch
+    // from looking like it knows the caption.
+    ..Default::default()
   })
 }
 
@@ -2298,5 +2525,255 @@ mod tests {
       "and two folders are not one digest"
     );
     std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// A scratch folder that outlives the assertions in a test that wants a real
+  /// file on disk, which the cascade insists on before it moves a row.
+  struct Scratch(PathBuf);
+
+  impl Scratch {
+    fn new(tag: &str) -> Self {
+      let p = std::env::temp_dir().join(format!(
+        "pc-{}-{}-{}",
+        tag,
+        std::process::id(),
+        naming::now_secs()
+      ));
+      std::fs::create_dir_all(&p).unwrap();
+      Self(p)
+    }
+
+    fn file(&self, name: &str) -> String {
+      let path = self.0.join(name);
+      std::fs::write(&path, b"jpeg").unwrap();
+      path.to_string_lossy().into_owned()
+    }
+  }
+
+  impl Drop for Scratch {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  /// A sha answers with the rows in the order the cascade has to try them: the one
+  /// with a file on disk first, then the rest.
+  ///
+  /// A keeper and the copies folded into it share one content hash, so which of them
+  /// answers decides what happens to a source that turns up with those bytes again.
+  /// The duplicate is deliberately filed second and sorts first by name here, so an
+  /// unordered read and a plain alphabetical one would both answer with the row that
+  /// has nothing to show — which is the defect whose two outcomes step 6 removes.
+  #[test]
+  fn a_sha_answers_with_the_row_that_has_a_live_file() {
+    let out = Scratch::new("keeper-sha");
+    let live = out.file("20240714-143022_aaaaaaaa.jpg");
+    let m = mem();
+    let mut dup = rec("/src/A-copy.jpg", STATUS_DUP_EXACT);
+    dup.sha256 = Some("deadbeef".into());
+    m.upsert(&dup).unwrap();
+    let mut keeper = rec("/src/a.jpg", STATUS_PLACED);
+    keeper.sha256 = Some("deadbeef".into());
+    keeper.out_path = Some(live.clone());
+    m.upsert(&keeper).unwrap();
+
+    let rows = m.rows_for_sha("deadbeef").unwrap();
+    assert_eq!(
+      rows.iter()
+        .map(|r| r.src_path.as_str())
+        .collect::<Vec<_>>(),
+      vec!["/src/a.jpg", "/src/A-copy.jpg"],
+      "the row standing behind the JPEG first, whatever the names sort to"
+    );
+    assert!(m.rows_for_sha("nothing").unwrap().is_empty());
+
+    // With the JPEG gone the answer is the same two rows, and the cascade walks
+    // past both: a sha that only answers with a duplicate, or only with a row whose
+    // file is gone, gets no claim on the new source, which is processed for real.
+    std::fs::remove_file(&live).unwrap();
+    let rows = m.rows_for_sha("deadbeef").unwrap();
+    assert!(rows.iter().all(|r| {
+      !r.out_path
+        .as_deref()
+        .is_some_and(|p| std::path::Path::new(p).exists())
+    }));
+  }
+
+  /// Renaming a source renames its row and keeps everything else about the photo:
+  /// the hashes, the decision, the output path, and the duplicates that name it.
+  ///
+  /// The duplicate's `near_of` is the half a rename silently breaks. Left pointing at
+  /// the path the keeper no longer has, the cluster pass follows a link into nothing
+  /// and reports a keeper that has not moved an inch as a group of sources with no
+  /// file standing for them.
+  #[test]
+  fn a_renamed_source_takes_its_row_and_its_cluster_with_it() {
+    let m = mem();
+    let mut keeper = rec("/mnt/share/2008/a.jpg", STATUS_PLACED);
+    keeper.sha256 = Some("deadbeef".into());
+    keeper.phash = Some("a1b2c3d4e5f60708".into());
+    keeper.taken_at = Some("20080324-143022".into());
+    keeper.decision = Some("keep".into());
+    keeper.answers = Some(r#"{"portrait":0.9}"#.into());
+    keeper.out_path =
+      Some("/out/final/20080324-143022_a1b2c3d4.jpg".into());
+    m.upsert(&keeper).unwrap();
+    let mut dup = rec("/mnt/share/2008/a-copy.jpg", STATUS_DUP_EXACT);
+    dup.sha256 = Some("other".into());
+    dup.near_of = Some("/mnt/share/2008/a.jpg".into());
+    m.upsert(&dup).unwrap();
+
+    assert!(
+      m.relocate(
+        "/mnt/share/2008/a.jpg",
+        "/mnt/backup/example-event-a/a.jpg",
+        4242,
+        99
+      )
+      .unwrap(),
+      "the row was there, so the rename means something"
+    );
+    assert!(
+      m.get("/mnt/share/2008/a.jpg").unwrap().is_none(),
+      "the old key stops existing, or the next walk reports it gone"
+    );
+    let moved = m
+      .get("/mnt/backup/example-event-a/a.jpg")
+      .unwrap()
+      .expect("the row, under the new path");
+    assert_eq!(moved.sha256.as_deref(), Some("deadbeef"));
+    assert_eq!(moved.taken_at.as_deref(), Some("20080324-143022"));
+    assert_eq!(moved.decision.as_deref(), Some("keep"));
+    assert_eq!(moved.answers, keeper.answers);
+    assert_eq!(
+      moved.out_path, keeper.out_path,
+      "the JPEG does not move; only the row's key does"
+    );
+    assert_eq!((moved.size, moved.mtime_ns), (4242, 99));
+    assert_eq!(
+      m.get("/mnt/share/2008/a-copy.jpg")
+        .unwrap()
+        .unwrap()
+        .near_of
+        .as_deref(),
+      Some("/mnt/backup/example-event-a/a.jpg"),
+      "and the duplicate still names the row that owns its bytes"
+    );
+
+    // Asking twice is not a second rename: two copies of one moved photo can both
+    // resolve to the same row, and only the first claim means anything.
+    assert!(!m
+      .relocate("/mnt/share/2008/a.jpg", "/elsewhere/a.jpg", 1, 1)
+      .unwrap());
+  }
+
+  /// A `gone` row whose source turns up under a new name is not a lost photo that
+  /// happens to have a new one: `gone` is a claim about the source, and the source has
+  /// just been shown to exist.
+  ///
+  /// This is the outcome the cascade exists to erase. Left `gone`, the keeper stays out
+  /// of `stats`, `occasions` and `grep`, shows in `check` as a file no live row claims,
+  /// and is not recovered by `--re-ask` either, because the row it was filed against
+  /// was terminal.
+  #[test]
+  fn a_source_that_moved_back_is_not_gone_any_more() {
+    let m = mem();
+    let mut row = rec("/src/a.jpg", STATUS_GONE);
+    row.sha256 = Some("deadbeef".into());
+    m.upsert(&row).unwrap();
+    m.relocate("/src/a.jpg", "/src/moved/a.jpg", 7, 8).unwrap();
+    assert_eq!(
+      m.get("/src/moved/a.jpg").unwrap().unwrap().status,
+      STATUS_PLACED,
+      "found again is the whole of what this write knows how to say"
+    );
+
+    // And a status that is not `gone` is left exactly as it was: a rename is not a
+    // re-decision, and an exclusion in particular outlives both its original and its
+    // new address.
+    let mut vetoed = rec("/src/b.jpg", STATUS_EXCLUDED);
+    vetoed.decision = Some("exclude".into());
+    m.upsert(&vetoed).unwrap();
+    m.relocate("/src/b.jpg", "/src/moved/b.jpg", 7, 8).unwrap();
+    let kept = m.get("/src/moved/b.jpg").unwrap().unwrap();
+    assert_eq!(kept.status, STATUS_EXCLUDED);
+    assert_eq!(kept.decision.as_deref(), Some("exclude"));
+  }
+
+  /// A fresh database inherits the library's facts instead of minting its own.
+  ///
+  /// `open` mints on an empty database because a *new library* is owed a salt; a
+  /// rebuild opens one on purpose, and the difference is not visible from inside
+  /// `open`. So the caller says so, and the rows come back saying `regenerate = 0`
+  /// again — which is the column that stops a third generation happening by accident.
+  #[test]
+  fn a_rebuilt_database_inherits_the_salt_rather_than_minting_one() {
+    let (dir, db) = temp_db("inherit");
+    let prior = Manifest::open(&db).unwrap().library().unwrap();
+
+    let fresh = Manifest::open(&dir.join("fresh.sqlite3")).unwrap();
+    assert_ne!(
+      fresh.library().unwrap().salt,
+      prior.salt,
+      "opening really does mint, which is exactly why a rebuild may not rely on it"
+    );
+    fresh.inherit(&prior).unwrap();
+    let after = fresh.library().unwrap();
+    assert_eq!(after.salt, prior.salt);
+    assert_eq!(after.payload_version, prior.payload_version);
+
+    let frozen: i64 = fresh
+      .conn()
+      .query_row(
+        "SELECT COUNT(*) FROM meta WHERE regenerate = 0",
+        [],
+        |r| r.get(0),
+      )
+      .unwrap();
+    assert_eq!(
+      frozen, 2,
+      "both inherited rows still say nobody may regenerate them"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// A renamed row is renamed in the index too.
+  ///
+  /// The index is why a second copy of one photo is filed against the first, so an
+  /// entry left on the path the row no longer has files the next copy of those bytes
+  /// against a row that stopped existing mid-run: the same defect step 6 removes,
+  /// reproduced inside the run that removes it.
+  #[test]
+  fn repointing_the_index_follows_the_row() {
+    let mut index = HashIndex::default();
+    index
+      .sha
+      .insert("deadbeef".into(), "/old/a.jpg".to_string());
+    index.near.push((0xa1b2, "/old/a.jpg".to_string()));
+
+    index.repoint(
+      "/old/a.jpg",
+      "/new/a.jpg",
+      "deadbeef",
+      Some(0xa1b2),
+    );
+    assert_eq!(
+      index.sha.get("deadbeef").map(String::as_str),
+      Some("/new/a.jpg")
+    );
+    assert_eq!(
+      index.near,
+      vec![(0xa1b2u64, "/new/a.jpg".to_string())]
+    );
+
+    // A row with no perceptual hash — an undersized photo keeps one out of the index
+    // on purpose — loses its entry rather than keeping a stale one, and does not grow
+    // one back.
+    index.repoint("/new/a.jpg", "/newer/a.jpg", "deadbeef", None);
+    assert!(index.near.is_empty());
+    assert_eq!(
+      index.sha.get("deadbeef").map(String::as_str),
+      Some("/newer/a.jpg")
+    );
   }
 }

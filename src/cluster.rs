@@ -467,6 +467,63 @@ fn name(
   (!line.contains('\n')).then_some(line)
 }
 
+/// One source as its keeper named it, read back out of a `dup=` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+  /// What still matches the photo after it has been renamed, moved, or copied
+  /// without its timestamps — the reason it leads every name.
+  pub sha: String,
+  /// `d=<hamming>`, set for a near-duplicate and `None` for an exact one: the same
+  /// pair of meanings one column carries in the manifest.
+  pub dist: Option<i64>,
+  /// Where it came from, in whichever form the keeper was written in.
+  pub identity: Identity,
+}
+
+/// [`name`]'s inverse, for the one reader that has to have it: `rebuild`, which
+/// turns the names on a keeper back into rows for the photos that have no file of
+/// their own. Without it, "read the files" would lose ten to thirty percent of a
+/// library on the way back in, which is the exact hole step 4 exists to close.
+///
+/// `None` for the `+N more` marker and for anything that does not lead with a
+/// content hash. That is the rule the writer states rather than a heuristic invented
+/// here, and it is what lets whatever reads a cluster back skip the marker without
+/// guessing: the marker has no sixty-four hex digits in front of it.
+///
+/// The identity fields are found by their leading `;` rather than by splitting the
+/// line, because the value of the last field is the rest of the line — a `plain` path
+/// is allowed to contain both `=` and `;`, and a splitter would cut it in half.
+pub fn parse_name(line: &str) -> Option<Named> {
+  let sha = line.split(';').next()?;
+  if !is_sha(sha) {
+    return None;
+  }
+  let identity_at = [";src=", ";dir="]
+    .iter()
+    .filter_map(|key| line.find(*key).map(|at| (at, key.len())))
+    .min_by_key(|(at, _)| *at);
+  let (between, identity) = match identity_at {
+    Some((at, _)) => (&line[sha.len()..at], &line[at + 1..]),
+    // The `none` form: a sha is the whole handle, so there is nothing after it.
+    None => (&line[sha.len()..], ""),
+  };
+  let dist = between
+    .split(';')
+    .filter_map(|field| field.split_once('='))
+    .find(|(key, _)| *key == "d")
+    .and_then(|(_, value)| value.parse::<i64>().ok());
+  Some(Named {
+    sha: sha.to_string(),
+    dist,
+    identity: provenance::parse_identity(identity),
+  })
+}
+
+/// Whether a field is what [`name`] always puts first: a sha256, lowercase, in full.
+fn is_sha(field: &str) -> bool {
+  field.len() == 64 && field.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Append `;key=value` to a name in progress.
 fn field(line: &mut String, key: &str, value: &str) {
   line.push(';');
@@ -1116,5 +1173,62 @@ mod tests {
       ..Default::default()
     }
     .is_quiet());
+  }
+
+  /// Every name the writer can make, the reader can read back — and the truncation
+  /// marker is not one of them.
+  ///
+  /// Written against [`name`] rather than against literals on purpose: a round trip
+  /// with a hand-typed string tests the test, and stays green the day the two drift.
+  /// This is the reader `rebuild` uses to turn a keeper's list back into the rows of
+  /// the photos that have no file of their own, so a drift here is a rebuilt library
+  /// that has quietly lost its duplicates.
+  #[test]
+  fn every_name_the_writer_makes_the_reader_reads_back() {
+    let salt = "0123456789abcdef0123456789abcdef";
+    let source =
+      "/photos/event-a/DSC 04=12.CR3";
+    for form in
+      [IdentityForm::Plain, IdentityForm::Name, IdentityForm::None]
+    {
+      let row = ClusterRow {
+        src_path: source.into(),
+        status: STATUS_DUP_EXACT.into(),
+        sha256: Some("a".repeat(64)),
+        near_of: Some("/keeper.jpg".into()),
+        near_dist: None,
+        out_path: None,
+      };
+      let line = name(form, salt, &row)
+        .expect("a sha makes a source nameable");
+      let back =
+        parse_name(&line).unwrap_or_else(|| panic!("{line}"));
+      assert_eq!(back.sha, "a".repeat(64));
+      assert_eq!(back.dist, None);
+      assert_eq!(
+        back.identity,
+        form.identity(salt, Path::new(source)),
+        "{form:?}: {line}"
+      );
+
+      // A near-duplicate says how far off it was, and the reader says the same —
+      // the only place that number survives outside the manifest.
+      let near = ClusterRow {
+        near_dist: Some(3),
+        ..row
+      };
+      let line = name(form, salt, &near).unwrap();
+      assert_eq!(parse_name(&line).unwrap().dist, Some(3), "{line}");
+    }
+
+    // `+4 more` is a counted gap, not a source, and cannot be mistaken for one: a
+    // name leads with sixty-four hex digits of content hash.
+    for not_a_name in ["+4 more", "", &"a".repeat(63), "deadbeef"] {
+      assert_eq!(
+        parse_name(not_a_name),
+        None,
+        "{not_a_name} is not a source"
+      );
+    }
   }
 }
