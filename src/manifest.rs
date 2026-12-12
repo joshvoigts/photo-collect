@@ -381,6 +381,50 @@ pub struct ClusterRow {
   pub out_path: Option<String>,
 }
 
+/// One row as the decisions export needs it: everything a decision with no keeper
+/// can be remembered by.
+///
+/// Its own struct rather than [`Record`] for the same reason [`ClusterRow`] is, plus
+/// one column `Record` has no room for: `ingested_at`, which is the only timestamp
+/// here that says when the decision was made rather than when the photo was taken.
+#[derive(Debug, Clone, Default)]
+pub struct DecisionRow {
+  /// The row's key, and the thing the `identity` column is rendered from. Read for
+  /// that and for nothing else — it is also what the rows are sorted by, which is
+  /// what makes two renders of one database byte-identical.
+  pub src_path: String,
+  pub status: String,
+  /// The two hashes, which under `[output] identity = "none"` are the whole record:
+  /// enough to recognise the photo again, not enough to remember it.
+  pub sha256: Option<String>,
+  pub phash: Option<String>,
+  /// Who put the photo out of the library: the model's answer, or whatever else a
+  /// hand left behind. `answers` says what it was about.
+  pub decision: Option<String>,
+  /// The stored probabilities, so the export says `exclude(blur)` and not merely
+  /// `excluded` — derived every time it is printed, never recorded, exactly as
+  /// `photo-collect review` does it.
+  pub answers: Option<String>,
+  /// A failure's text, or the size floor's.
+  pub error: Option<String>,
+  /// When the manifest last wrote this row, in Unix seconds.
+  pub ingested_at: i64,
+}
+
+/// One session's labels, as the occasions export writes them out.
+///
+/// Both columns travel together because they are two different kinds of claim: one a
+/// human agreed to, one a model made and nobody has read yet. `confirmed_at` is the
+/// reason a name can be told from a guess when there is no listing on screen to say
+/// which is which.
+#[derive(Debug, Clone)]
+pub struct SessionLabel {
+  pub occasion_id: String,
+  pub name: Option<String>,
+  pub suggested: Option<String>,
+  pub confirmed_at: Option<i64>,
+}
+
 /// Which decision a listing should show: all of them, one of the three the
 /// model can produce, or the rows nothing has decided yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -512,6 +556,15 @@ impl Manifest {
   /// moves a JPEG between the output folders has said something the model
   /// could not, so this overwrites `decision` — the probabilities stay put,
   /// which is what makes the disagreement visible later.
+  ///
+  /// `ingested_at` moves too, because it means "when the manifest last wrote
+  /// this row" and this is such a write. `decisions.tsv` prints it as when the
+  /// decision was recorded, and a photo dragged into `exclude/` today that
+  /// still carried the timestamp of the ingest that placed it would date the
+  /// hand's gesture to the wrong day — the one column of that record a reader
+  /// cannot check against anything else. Only reached on a real change: the
+  /// audit that calls this has already compared status, decision and path and
+  /// left rows that agree alone.
   pub fn set_state(
     &self,
     src_path: &str,
@@ -521,8 +574,8 @@ impl Manifest {
   ) -> Result<()> {
     let conn = self.conn();
     conn.execute(
-            "UPDATE photos SET status = ?1, decision = ?2, out_path = ?3 WHERE src_path = ?4",
-            params![status, decision, out_path, src_path],
+            "UPDATE photos SET status = ?1, decision = ?2, out_path = ?3, ingested_at = ?4 WHERE src_path = ?5",
+            params![status, decision, out_path, naming::now_secs(), src_path],
         )?;
     Ok(())
   }
@@ -679,6 +732,49 @@ impl Manifest {
       .filter_map(|r| r.ok())
       .collect();
     Ok(rows)
+  }
+
+  /// Every row whose decision has no keeper to carry it: excluded and errored, and
+  /// nothing else.
+  ///
+  /// These are the two states step 6 cannot re-derive from a JPEG. A keeper's whole
+  /// record is inside its file; an exclusion's is the decision plus the reason, and
+  /// an error's is the error text — neither of which survives its JPEG being emptied
+  /// out of `exclude/`, or never having been written at all. Duplicates are left out
+  /// on purpose: they self-heal through the cluster pass, which names every folded
+  /// source in the keeper that stands for it.
+  ///
+  /// Ordered by `src_path` because the export compares bytes before it writes, and a
+  /// row order that varied between two renders of one database would rewrite the
+  /// record on every run. It is the manifest's `UNIQUE` column, and the only column
+  /// that gives a total order on its own: under `[output] identity = "none"` nothing
+  /// else on a line is unique, and `sha256` is NULL on every row that failed before
+  /// it was hashed.
+  pub fn decisions(&self) -> Result<Vec<DecisionRow>> {
+    let conn = self.conn();
+    let mut stmt = conn.prepare(
+      "SELECT src_path, status, sha256, phash, decision, answers, error, \
+              ingested_at \
+         FROM photos \
+        WHERE status IN (?1, ?2) \
+        ORDER BY src_path",
+    )?;
+    let rows = stmt.query_map(
+      params![STATUS_EXCLUDED, STATUS_ERROR],
+      |r| {
+        Ok(DecisionRow {
+          src_path: r.get(0)?,
+          status: r.get(1)?,
+          sha256: r.get(2)?,
+          phash: r.get(3)?,
+          decision: r.get(4)?,
+          answers: r.get(5)?,
+          error: r.get(6)?,
+          ingested_at: r.get(7)?,
+        })
+      },
+    )?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
   }
 
   /// Mark rows under `root` whose source file vanished as `gone`. Outputs
@@ -1145,6 +1241,39 @@ impl Manifest {
             },
         )?;
     Ok(NameCounts { named, suggested })
+  }
+
+  /// Every session anyone has written anything about, named or guessed, for the
+  /// occasions export.
+  ///
+  /// The one value in this database no pass can recompute, and the one a `rebuild`
+  /// therefore has to be handed rather than derive: `occasion_id` comes back from
+  /// `taken_at`, which now lives in the filename, the manifest and
+  /// `DateTimeOriginal`, but a label comes from a human.
+  ///
+  /// Deliberately *not* filtered the way [`Manifest::name_counts`] filters it. That
+  /// query counts what is on a listing, and a label left behind when a session
+  /// regrouped under a new id is on none; this one writes out what exists, orphans
+  /// included, because dropping them is how a regroup loses a name outright. The
+  /// filter is only "does it say anything": a row with neither column set is a row
+  /// that was written by nothing.
+  pub fn session_labels(&self) -> Result<Vec<SessionLabel>> {
+    let conn = self.conn();
+    let mut stmt = conn.prepare(
+      "SELECT occasion_id, name, suggested, confirmed_at \
+         FROM occasion_names \
+        WHERE name IS NOT NULL OR suggested IS NOT NULL \
+        ORDER BY occasion_id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+      Ok(SessionLabel {
+        occasion_id: r.get(0)?,
+        name: r.get(1)?,
+        suggested: r.get(2)?,
+        confirmed_at: r.get(3)?,
+      })
+    })?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
   }
 
   /// Keepers waiting for a caption, oldest first — and oldest-first
@@ -1933,6 +2062,48 @@ mod tests {
     assert_eq!(
       m.get("/brand-new.jpg").unwrap().unwrap().status,
       STATUS_ERROR
+    );
+  }
+
+  /// A folder move is a write, so it dates the row — which is the whole `recorded`
+  /// column of `decisions.tsv`, and the only date on a hand's gesture. Leaving it at
+  /// the ingest that placed the photo would date tonight's veto to last spring, and a
+  /// reader has nothing else to check it against.
+  #[test]
+  fn a_folder_move_dates_the_row() {
+    let m = mem();
+    let mut placed = rec("/a.jpg", STATUS_PLACED);
+    placed.decision = Some("keep".into());
+    placed.out_path = Some("/out/final/a.jpg".into());
+    m.upsert(&placed).unwrap();
+
+    // Backdated, because `upsert` and `set_state` both stamp the current second and
+    // the two writes would otherwise be indistinguishable.
+    m.conn()
+      .execute(
+        "UPDATE photos SET ingested_at = ?1",
+        params![1_720_967_422],
+      )
+      .unwrap();
+    assert!(
+      m.decisions().unwrap().is_empty(),
+      "a keeper has no line: only the residue is exported"
+    );
+
+    // Exactly what the folder audit does when a JPEG turns up in `exclude/`.
+    m.set_state(
+      "/a.jpg",
+      STATUS_EXCLUDED,
+      Some("keep"),
+      "/out/exclude/a.jpg",
+    )
+    .unwrap();
+
+    let rows = m.decisions().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(
+      rows[0].ingested_at > 1_720_967_422,
+      "the move has to be the last thing that wrote this row"
     );
   }
 

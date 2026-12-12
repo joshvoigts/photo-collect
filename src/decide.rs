@@ -452,6 +452,50 @@ pub fn reasons(
   }
 }
 
+/// The decision and the questions behind it, e.g. `exclude(blur)`.
+///
+/// Derived from the stored probabilities rather than recorded, so the label cannot
+/// drift from [`classify`] and no row needs a new field to explain itself. Two places
+/// print it — `photo-collect review`, and the `decisions.tsv` export of everything
+/// that left the library — and they must not explain one photo two ways, which is why
+/// the sentence lives here beside [`reasons`] rather than at either call site.
+///
+/// `None` when there is no decision to explain at all. What *that* means differs by
+/// folder — a size floor in `exclude/`, a question never answered in `review/` — so
+/// each caller says it in its own words rather than this function guessing.
+///
+/// A decision with nothing behind it is *not* `None`; it is the bare word. The two
+/// are different facts and the callers act on them apart: `None` is a rule or a hand
+/// moving a row the model never answered for, while `Some("exclude")` with no
+/// probabilities is still the model's decision and must keep its author. Rows written
+/// before these questions existed, and rows a hand moved into a folder by
+/// [`crate::manifest::Manifest::set_state`] — which writes a `decision` and cannot
+/// write probabilities it does not have — are both of the second kind.
+pub fn explain(
+  decision: Option<&str>,
+  answers: Option<&Answers>,
+  criteria: &Criteria,
+) -> Option<String> {
+  let decision = decision?;
+  let Some(a) = answers else {
+    return Some(decision.to_string());
+  };
+  // A row from an older question set has probabilities for questions that no longer
+  // exist. Its decision still says where the JPEG belongs, which is all there is to
+  // honestly show it.
+  let d = match decision {
+    "keep" => Decision::Keep,
+    "review" => Decision::Review,
+    _ => Decision::Exclude,
+  };
+  let fired = reasons(d, a, criteria);
+  Some(if fired.is_empty() {
+    decision.to_string()
+  } else {
+    format!("{decision}({})", fired.join(","))
+  })
+}
+
 /// How many photos call themselves what: the category breakdown of `stats`.
 /// Counted from the stored answers rather than kept beside them, so there is one
 /// definition of what a category is. Rows whose JSON cannot be read (rows from
@@ -876,6 +920,33 @@ mod tests {
     let sharp = a(&[("portrait", 0.9)]);
     assert_eq!(classify(&sharp, &d()), Decision::Keep);
     assert!(reasons(Decision::Keep, &sharp, &d()).is_empty());
+  }
+
+  /// The two kinds of "nothing to read" are different facts, and one of them keeps
+  /// its author. No decision at all is a rule or a hand; a decision with no
+  /// probabilities beside it — written before these questions existed, or handed a
+  /// folder by `set_state`, which writes a decision and cannot write answers it does
+  /// not have — is still the model's answer. Collapsing the second into the first is
+  /// what made `photo-collect review` print `?` where it had always said `review`,
+  /// and what let the export append `by hand` to a decision no hand made.
+  #[test]
+  fn a_decision_without_probabilities_is_still_a_decision() {
+    assert_eq!(explain(None, None, &d()), None);
+    assert_eq!(
+      explain(Some("review"), None, &d()).as_deref(),
+      Some("review")
+    );
+    assert_eq!(
+      explain(Some("exclude"), None, &d()).as_deref(),
+      Some("exclude")
+    );
+
+    // With probabilities the same word carries the questions behind it.
+    let blurry = a(&[("blur", 0.8)]);
+    assert_eq!(
+      explain(Some("exclude"), Some(&blurry), &d()).as_deref(),
+      Some("exclude(blur)")
+    );
   }
 
   /// All of them, strongest first. A photo can be objected to three times over

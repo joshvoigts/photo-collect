@@ -7,6 +7,7 @@ mod config;
 mod decide;
 mod decode;
 mod describe;
+mod export;
 mod manifest;
 mod naming;
 mod occasion;
@@ -15,7 +16,7 @@ mod pipeline;
 mod provenance;
 mod walk;
 
-use decide::{Answers, Decision};
+use decide::Answers;
 use manifest::{DecisionFilter, Manifest, Record};
 use occasion::Sweep;
 use pipeline::Captions;
@@ -111,6 +112,20 @@ enum Cmd {
   /// Audit the manifest against the files on disk, and ask each JPEG whether it
   /// agrees about where it came from
   Check,
+  /// Write the records that live beside the photos: `decisions.tsv` and
+  /// `occasions.tsv`
+  ///
+  /// Both are regenerated from the manifest at the end of every run anyway. This is
+  /// for the case where you want the file and not a run — before a backup, or after
+  /// editing config to point at another library — and it renders them through the
+  /// same functions, so it cannot produce a file a run would disagree with.
+  Export {
+    /// Folder whose parent holds the records (default: [paths].exclude). One folder
+    /// for both files: `[paths]` lets `final`, `review` and `exclude` sit on three
+    /// mounts, and a record split across three is three records.
+    #[arg(long)]
+    exclude: Option<PathBuf>,
+  },
   /// List photos awaiting human review, with the question that decided them and
   /// the categories they were given
   Review {
@@ -362,6 +377,22 @@ fn main() -> Result<()> {
       // Non-zero so a cron job or a script can tell without parsing.
       if !report.is_empty() {
         std::process::exit(1);
+      }
+    }
+    Cmd::Export { exclude } => {
+      let mut cfg =
+        config::load(&config::config_path(cli.config.as_deref())?)?;
+      if exclude.is_some() {
+        cfg.paths.exclude = exclude;
+      }
+      let m = Manifest::open(&config::state_path()?)?;
+      // The same call `ingest` makes at the end of a run, so the two can never
+      // render one library two ways. Quiet is not a reason for silence here: a
+      // command that writes a file says where it put it and what it says, whether or
+      // not the bytes changed.
+      let pass = export::write(&cfg, &m)?;
+      for line in pass.lines() {
+        println!("{line}");
       }
     }
     Cmd::Stats { show_salt } => {
@@ -661,7 +692,13 @@ fn main() -> Result<()> {
         println!("{id} named: {label}");
         wrote = true;
       }
+      // A session id is derived from `taken_at` and can be recomputed; a label
+      // cannot be recomputed by anything, which is why it also lives in
+      // `occasions.tsv` beside the photos. So the command that writes one ends by
+      // rewriting that record, rather than leaving the only backup of tonight's work
+      // waiting for some unrelated ingest to happen to exist.
       if wrote {
+        refresh_records(&cfg, &m);
         list = m.sessions(&listing, cfg.model.category_min)?;
       }
       if list.sessions.is_empty() {
@@ -827,6 +864,26 @@ fn main() -> Result<()> {
     }
   }
   Ok(())
+}
+
+/// Rewrite the records beside the photos after a command that is not a run wrote one
+/// of the values they hold.
+///
+/// A warning rather than an error, because the write the operator came for is already
+/// committed: failing here would undo nothing and would bury that success under a
+/// usage error, and the value is safe in the manifest either way. But not silence
+/// either — `occasions.tsv` is the backup of the only thing in this database that no
+/// pass can recompute, and a naming session that never reached it is unprotected until
+/// some later run happens. The reason is printed as `export` named it, which matters
+/// because the commonest one — `[paths].exclude` unset, so there is nowhere beside the
+/// photos to write — already says which key to set.
+fn refresh_records(cfg: &config::Config, m: &Manifest) {
+  if let Err(e) = export::refresh(cfg, m) {
+    eprintln!(
+      "warning: the records beside the photos were not rewritten: \
+       {e:#}"
+    );
+  }
 }
 
 /// One session as a line: id, how many, when it ran, what anyone has called it,
@@ -1108,38 +1165,24 @@ mod tests {
   }
 }
 
-/// The decision and the questions behind it, e.g. `exclude(blur)`.
+/// The decision and the questions behind it, e.g. `exclude(blur)` — the shared
+/// sentence, plus the two things this listing has to say when there is no decision to
+/// spell out.
 fn why(
   r: &Record,
   answers: Option<&Answers>,
   criteria: &decide::Criteria,
 ) -> String {
-  let Some(decision) = r.decision.as_deref() else {
-    // No decision and no probabilities means the tool spoke, not the model:
-    // the size floor is the only rule that does that today.
-    return if r.status == manifest::STATUS_EXCLUDED {
-      "excluded".into()
-    } else {
-      "?".into()
-    };
-  };
-  // A row from an older question set has probabilities for questions that no
-  // longer exist. Its decision still says where the JPEG belongs, which is all
-  // we can honestly show it.
-  let Some(a) = answers else {
-    return decision.into();
-  };
-  let d = match decision {
-    "keep" => Decision::Keep,
-    "review" => Decision::Review,
-    _ => Decision::Exclude,
-  };
-  let fired = decide::reasons(d, a, criteria);
-  if fired.is_empty() {
-    decision.into()
-  } else {
-    format!("{decision}({})", fired.join(","))
-  }
+  decide::explain(r.decision.as_deref(), answers, criteria)
+    .unwrap_or_else(|| {
+      // No decision and no probabilities means the tool spoke, not the model:
+      // the size floor is the only rule that does that today.
+      if r.status == manifest::STATUS_EXCLUDED {
+        "excluded".into()
+      } else {
+        "?".into()
+      }
+    })
 }
 
 /// The number the decision was made on, spelled out as `blur=0.82`: the

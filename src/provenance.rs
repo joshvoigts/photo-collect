@@ -494,8 +494,9 @@ impl Provenance {
   }
 }
 
-/// `Software`: who wrote these bytes, and which version of this binary.
-fn software() -> String {
+/// Who wrote these bytes, and which version of this binary: the `Software` tag in a
+/// JPEG and the first words of every generated record.
+pub(crate) fn software() -> String {
   format!("photo-collect {}", env!("CARGO_PKG_VERSION"))
 }
 

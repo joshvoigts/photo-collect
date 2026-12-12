@@ -64,6 +64,7 @@ photo-collect review              # what is in the review folder, with the quest
 photo-collect occasions           # the days the capture times already spell
 photo-collect occasions --suggest # a proposed label for each, from its categories and captions
 photo-collect grep sandcastle     # find keepers by the words in their captions
+photo-collect export              # rewrite decisions.tsv and occasions.tsv beside the photos
 ```
 
 The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys every source file by `(path, size, mtime)`, so re-running `ingest` only processes what is new or changed. Killing the run and starting it again resumes where it left off, and `.part` files from a killed run are cleared on the next one.
@@ -100,7 +101,7 @@ Moves are read at the start of the next `ingest`, before it works out what to pr
 Two rules that follow from this:
 
 - **Deleting means "lost" unless the photo is in `exclude/`.** A deleted output elsewhere is re-created on the next run, because the manifest cannot tell a mistake from a tidy-up. In `exclude/` it stays deleted, which is what makes emptying that folder the way to confirm an exclusion.
-- **An exclusion outlives its file.** It is a decision about the contents, so `exclude/` can be emptied to reclaim space and the rows stay `excluded`; deleting the original does not undo it either.
+- **An exclusion outlives its file.** It is a decision about the contents, so `exclude/` can be emptied to reclaim space and the rows stay `excluded`; deleting the original does not undo it either. And it outlives the *manifest* too, because every exclusion is also written to `decisions.tsv` beside the folder — see [The records beside the photos](#the-records-beside-the-photos).
 
 `photo-collect check` compares the two without changing anything: folder moves it would apply, rows whose JPEG is in no folder (ingest re-creates those), and files in the output folders with no row behind them. It exits non-zero if it found any of them, so it works from a script or a cron job. `ingest` applies the same reconciliation itself and prints `folders: accept 4 · exclude 11 · reopen 0` when it did.
 
@@ -151,7 +152,43 @@ The salt is why a `dir=` cannot be worked back into a path by somebody holding o
 
 Whichever form a file was written in is told by the keys inside it, never by what config currently says, so changing `[output] identity` moves the library forward lazily: files keep what they say until they are rewritten for a reason that already existed. Worth knowing which rewrites those are — a caption pass merges into the packet already in the file, so `--describe` never adopts a newly configured form, while `--re-ask` re-encodes from the source and does. That is also why the default is the form that loosens for free and not the one that tightens for free — `name` today can become `plain` next year without touching a file, and `plain` today is already inside every JPEG you wrote, and inside every one you mailed.
 
-**The manifest still holds more.** Occasion names, the `landmark` hint, and the record of what was excluded and why live in `db.sqlite3` and not in the JPEGs, so the manifest is not disposable today. It is on its way to being a copy of what the files say rather than the only place the facts live, and until that is finished `photo-collect check` is the command that compares the two — file by file, asking each keeper whether what it says about its own source matches the row that points at it. Two values live only in the manifest and can be rebuilt by nothing: the salt, and the payload version beside it — which is why `stats` reports both, the salt only when asked.
+**What the manifest still holds alone.** Two things, and both are library-wide values with no photo to live in: the path salt, and the payload version beside it — which is why `stats` reports both, the salt only when asked. Everything it knows about a *photo* is either inside that photo's file or written out beside the folders: the exclusions and failures in `decisions.tsv`, the occasion names in `occasions.tsv` (see [The records beside the photos](#the-records-beside-the-photos)). The one exception is `photos.landmark`, which is a small model's guess about a place and lives only in the database — recoverable only by paying for the caption again, and not worth a field in a JPEG for something that should never be trusted as a fact.
+
+The manifest is therefore a cache rather than the only record, but `photo-collect rebuild` — the command that would prove it by re-deriving a database from the folders — is not built yet, and until it is, `photo-collect check` is the command that compares the two: file by file, asking each keeper whether what it says about its own source matches the row that points at it.
+
+## The records beside the photos
+
+A keeper carries its own record. Three things have no keeper to carry them: the exclusions, the failures, and the names you gave your sessions. So they are written out as two tab-separated files in the parent of `exclude/`, at the end of every run:
+
+```
+exclude/../decisions.tsv   one line per excluded or errored photo
+exclude/../occasions.tsv   one line per session anyone has named or guessed
+```
+
+```
+status	sha256	phash	identity	reason	recorded
+excluded	3f9a…	deadbeefdeadbeef	dir=9f2c8ab13c4d5e6f;name=IMG_4471.HEIC	too small: 600x800	2024-07-14T14:30:22Z
+excluded	81be…	1122334455667788	dir=9f2c8ab13c4d5e6f;name=DSC_0412.CR3	exclude(blur)	2024-07-16T09:12:44Z
+excluded	c404…	9a8b7c6d5e4f3a2b	dir=22aa11bb33cc44dd;name=IMG_2011.HEIC	keep by hand	2024-08-02T20:05:10Z
+error	 	 	dir=22aa11bb33cc44dd;name=notes.pdf	a text file wearing a photo's name: unsupported image data	2024-08-02T20:05:11Z
+```
+
+Above the column names sits one `#` line naming the build that wrote the file; a reader skips lines starting with `#`.
+
+`reason` is the part worth reading, and it says *who* acted: `exclude(blur)` is the model, spelled out of the stored probabilities exactly as `photo-collect review` spells it; `keep by hand` is a photo you dragged into `exclude/` yourself, with the model's opinion left visible beside it; `too small: 600x800` is the size floor; and a failure prints its own error text rather than a decision from an earlier attempt that did decide. The two hashes are written in full, 64 and 16 digits, and they are empty only on a failure that never got as far as decoding — a photo that failed *after* a good pass keeps its hashes, because those hashes still describe a JPEG that exists somewhere. The identity is on every row including a failure, since a file that made the tool give up is precisely the one you want to be able to go and look at.
+
+**Generated, never maintained.** Both files are a rendering of the manifest — one query and one write each, at the end of every run, by `photo-collect export` on demand, and by `occasions` when that is the command that wrote a label. There is nothing to merge and nothing to keep in step by hand. Neither is rewritten unless its bytes changed, so a run that learned nothing leaves both files' mtimes where they were, and `exclude/` can still be emptied without taking the decisions with it:
+
+```sh
+photo-collect export                 # rewrite both from the manifest
+grep blur exclude/../decisions.tsv   # what the model threw out, and when
+```
+
+One column is worth a sentence: `recorded` is when the manifest last wrote the row. A model's decision and a size-floor exclusion are stamped as they happen; a hand is stamped by the run that *notices* the file has moved, which is the next one — the tool is not watching the folders while you drag.
+
+**They follow `[output].identity`, same as a JPEG does** — `name` by default, so the folder becomes a salted digest and the basename stays readable; `none`, and an excluded photo is a sha and a phash and nothing else, which is perfect for matching a source again and useless for remembering it. That is deliberate: this file sits next to `exclude/`, and a list of what you excluded is the most sensitive artifact in the tree rather than the least. Worth knowing the edge that comes with it: tightening `[output].identity` to `none` rewrites the record with less in it, because it is a rendering and not a log — the previous render's basenames are gone from the file, though nothing is lost that the database does not still have.
+
+Back these two files up with the library. They are the only piece of state that has to be: a few thousand lines of text, beside the photos, in a folder that is not itself full of photos. What they cannot do is remember a decision nobody recorded — an exclusion whose JPEG is gone *and* whose line has been deleted from `decisions.tsv` by hand is a decision nobody made any more, and the next run asks the model about that photo again.
 
 ## Occasions: the days the capture times already spell
 
@@ -189,6 +226,8 @@ Two honest edges. A photo with **no** EXIF is positioned by its mtime and nothin
 ### Naming an occasion
 
 A session's label is the one thing here a model cannot be trusted with and a database cannot derive, so it is one row of a second table — `occasion_names(occasion_id, name, suggested, confirmed_at)` — rather than a column on `photos`. On the row it would repeat four hundred times and disagree with itself the first time one of them was edited.
+
+And it stays out of the JPEGs for the same reason in the other direction: one label over three hundred photos means a rename is three hundred file writes, and a sweep that dies halfway leaves a library disagreeing with itself with no way to tell which copy is right. A caption goes *in* a file because it belongs to one photo; a session name goes *beside* them, into `occasions.tsv`, where renaming it is one write — and `occasions --name` and `--suggest` rewrite that file as they write the label, rather than leaving the only backup of tonight's naming to some later run that happens to come along. The `occasion_id` itself needs no storage anywhere — it is derived from `taken_at`, which now lives in the filename, the manifest, and `DateTimeOriginal`.
 
 ```sh
 photo-collect occasions --suggest                              # a guess for every session on the page with neither
@@ -331,9 +370,11 @@ Two server-side details are worth confirming with one `curl` before a long run, 
     'SELECT occasion_id, name, datetime(confirmed_at, "localtime") FROM occasion_names'
   ```
 
-  `confirmed_at` is when a human last wrote that name. Nothing in the tool reads it — no listing prints it, no filter uses it — and this is currently its only reader. It is recorded because it costs nothing at the moment of the write and cannot be recovered afterwards: "was this agreed to last week or in 2024?" is otherwise unanswerable about a label.
+  `confirmed_at` is when a human last wrote that name. No listing prints it and no filter uses it; its readers are `occasions.tsv`, which writes it out beside the photos so a label's provenance survives a lost manifest, and the query above. It is recorded because it costs nothing at the moment of the write and cannot be recovered afterwards: "was this agreed to last week or in 2024?" is otherwise unanswerable about a label.
 - `--suggest` covers the page you were shown, which means the default is 30 sessions and `--limit` is what widens it. That is deliberate for a pass that costs a generation each, but it does mean a whole-library sweep is `--limit 10000` rather than a bare `--suggest`.
 
 ## Where the plans live
 
-`PLAN.md` is the current plan. Occasions, descriptions and naming are shipped (steps 2, 3 and 4: `photos.occasion_id`, `occasion_names`, `photos.alt`, `photos.landmark`, `photo-collect occasions --suggest --name`, `photo-collect grep`); what is left is faces, which nothing else waits for and which can go first, last, or not at all. `docs/plan-v1.md` is the retired record of the first phase — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. When they disagree, the code is right and the document needs fixing.
+`PLAN.md` is the current plan, and it is the third one: "the files are the record". Five of its six steps are shipped — the EXIF writer and the splicer that puts provenance into a finished JPEG without re-compressing it, the identity form a JPEG names its source in, `read_provenance` and the three answers it gives, the cluster pass that names a keeper's duplicates, and the two generated records beside the photos. What is left is step 6: the cascade that decides when a source can be skipped without being read, and `photo-collect rebuild`, which is the *test* of the claim rather than a way to recover from it. Faces, deferred from v2, obeys the same rule when it lands and nothing else waits for it.
+
+`docs/plan-v1.md` and `docs/plan-v2.md` are the retired records of the first two phases — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. When they disagree, the code is right and the document needs fixing.
