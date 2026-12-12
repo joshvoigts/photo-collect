@@ -59,7 +59,7 @@ Every path can be overridden per-run with `--source`, `--final`, `--review`, `--
 photo-collect ingest --dry-run    # what would be processed?
 photo-collect ingest              # convert, dedupe, decide, place
 photo-collect stats               # manifest counts, including categories
-photo-collect check               # audit the manifest against the files on disk
+photo-collect check               # audit the manifest against the files, and the files against their own provenance
 photo-collect review              # what is in the review folder, with the questions behind each
 photo-collect occasions           # the days the capture times already spell
 photo-collect occasions --suggest # a proposed label for each, from its categories and captions
@@ -104,6 +104,16 @@ Two rules that follow from this:
 
 `photo-collect check` compares the two without changing anything: folder moves it would apply, rows whose JPEG is in no folder (ingest re-creates those), and files in the output folders with no row behind them. It exits non-zero if it found any of them, so it works from a script or a cron job. `ingest` applies the same reconciliation itself and prints `folders: accept 4 · exclude 11 · reopen 0` when it did.
 
+Then it asks every JPEG a question its filename cannot answer. A keeper's name carries the capture second and 32 bits of the perceptual hash, so a file swapped in by hand still has to be a photo that hashes close enough to deserve the name it was given — but the packet inside says *where the file came from*, and that is a claim a name can never carry. `check` reads the first 64 KiB of each file a row points at, with no pixel decode anywhere in it — keepers, exclusions, and the JPEGs a failed run left in `errors/`, so roughly 120 MB over thirty thousand photos — and reports three separate things:
+
+| finding | what it means |
+|---|---|
+| `swapped` | the file's `sha=`, `phash=` or source identity disagrees with the row pointing at it |
+| `unstamped` | the file holds no packet, so nothing in it vouches for it — output from a build that wrote none, or a photo renamed into one of the folders |
+| `unreadable` | it could not tell, and says why |
+
+The last two are kept apart on purpose. "No packet" is evidence about a photo; "I could not read it" is evidence about the read, and a share that timed out is not a folder of unprovenanced files. Nothing is treated as absent because it failed to parse. A disagreement needs two claims, so the same care applies in the other direction: a row that records a failure and no hashes contradicts nothing, which is what keeps a model server that was down for an afternoon from being reported as a folder of swapped keepers. `check` reads only, so a keeper that disagrees with its row is settled by a hand or by `ingest --re-ask`, which re-encodes from the source and writes a fresh packet — never by the audit itself, and never by an ordinary run. It is also the only command that opens the keepers to ask what they say: `ingest` still decides what to process from `(path, size, mtime)` alone.
+
 ## How photos are named
 
 `20240714-143022_a1b2c3d4.jpg` — EXIF capture date (file mtime as fallback), plus the first 32 bits of the perceptual hash. Names sort chronologically, and the hash suffix is a visible dedup handle. Two near-identical photos taken in the same second can want the same name, so a taken name becomes `-2`, `-3`, and so on rather than overwriting.
@@ -141,7 +151,7 @@ The salt is why a `dir=` cannot be worked back into a path by somebody holding o
 
 Whichever form a file was written in is told by the keys inside it, never by what config currently says, so changing `[output] identity` moves the library forward lazily: files keep what they say until they are rewritten for a reason that already existed. Worth knowing which rewrites those are — a caption pass merges into the packet already in the file, so `--describe` never adopts a newly configured form, while `--re-ask` re-encodes from the source and does. That is also why the default is the form that loosens for free and not the one that tightens for free — `name` today can become `plain` next year without touching a file, and `plain` today is already inside every JPEG you wrote, and inside every one you mailed.
 
-**The manifest still holds more.** Occasion names, the `landmark` hint, and the record of what was excluded and why live in `db.sqlite3` and not in the JPEGs, so the manifest is not disposable today. It is on its way to being a copy of what the files say rather than the only place the facts live, and until that is finished `photo-collect check` is the command that compares the two. Two values live only in the manifest and can be rebuilt by nothing: the salt, and the payload version beside it — which is why `stats` reports both, the salt only when asked.
+**The manifest still holds more.** Occasion names, the `landmark` hint, and the record of what was excluded and why live in `db.sqlite3` and not in the JPEGs, so the manifest is not disposable today. It is on its way to being a copy of what the files say rather than the only place the facts live, and until that is finished `photo-collect check` is the command that compares the two — file by file, asking each keeper whether what it says about its own source matches the row that points at it. Two values live only in the manifest and can be rebuilt by nothing: the salt, and the payload version beside it — which is why `stats` reports both, the salt only when asked.
 
 ## Occasions: the days the capture times already spell
 

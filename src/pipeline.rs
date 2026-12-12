@@ -11,7 +11,7 @@ use crate::manifest::{
 use crate::naming;
 use crate::occasion;
 use crate::phash;
-use crate::provenance;
+use crate::provenance::{self, Identity, IdentityForm, Reading};
 use crate::walk::{self, Found};
 use anyhow::{bail, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
@@ -212,6 +212,238 @@ impl Audit {
   }
 }
 
+/// A row whose JPEG is a different photo than the row says it is.
+///
+/// The filename is not nothing — it carries the capture second and 32 bits of the
+/// perceptual hash, so a hand-swapped file has to be a photo that still hashes
+/// close enough to deserve the name it was given. The packet says what the name
+/// cannot, which is *where the file came from*: the same `sha=`, the same
+/// `phash=`, the same source identity as the row claims. That is the difference
+/// between "this JPEG is where its name says it belongs" and "this JPEG came from
+/// the photo that row says it came from".
+#[derive(Debug)]
+pub struct Swap {
+  pub out_path: PathBuf,
+  /// The row under dispute. Rows are keyed by source path, which is exactly the
+  /// thing the file and the row disagree about.
+  pub src_path: String,
+  /// Every field that disagreed, not just the first: a photo swapped in to cover
+  /// something is missing on all three at once, and naming them all is what says
+  /// so.
+  pub fields: Vec<Field>,
+}
+
+/// One claim a stamped file and the row claiming it can make about the same
+/// source, and disagree on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+  /// `sha=`: these bytes are not the bytes the row hashed.
+  Sha,
+  /// `phash=`: this is not the picture the row hashed.
+  Phash,
+  /// `src=`, or `dir=` and `name=`: the file says it came from somewhere else.
+  Source,
+}
+
+impl Field {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Field::Sha => "sha",
+      Field::Phash => "phash",
+      Field::Source => "source",
+    }
+  }
+}
+
+/// What reading every claimed output file said about the rows that claim them.
+///
+/// Only `check` pays for this. It is one 64 KiB read per keeper — 120 MB over
+/// thirty thousand, and no decode — which an audit is allowed to spend and an
+/// ingest is not: a run that opened every keeper on its way to deciding that
+/// nothing had changed would trade the cheap `(path, size, mtime)` skip for the
+/// scan that skip exists to avoid. A file is read in order to be written, or by
+/// the command whose whole job is asking files what they say.
+#[derive(Debug, Default)]
+pub struct Origins {
+  /// Rows whose file disagrees about where it came from.
+  pub swaps: Vec<Swap>,
+  /// Rows whose file holds no packet at all, so nothing in it vouches for it:
+  /// output from a build that wrote none, or somebody's photo renamed into one of
+  /// our folders.
+  pub unstamped: Vec<PathBuf>,
+  /// Reads that said nothing, with what the parser said about them. Counted here
+  /// and never among the unstamped, because a share that blinked is not a folder
+  /// full of unprovenanced photos — and the day those two answers mean the same
+  /// thing is the day a sweep writes an empty record over a whole library.
+  pub unreadable: Vec<Unreadable>,
+  /// Files whose packet agreed with the row claiming them: the number that says
+  /// the sweep looked at all of them rather than skipping past.
+  pub agreed: usize,
+}
+
+/// A claimed output file that could not be read, and why.
+#[derive(Debug)]
+pub struct Unreadable {
+  pub out_path: PathBuf,
+  pub why: String,
+}
+
+impl Origins {
+  fn is_empty(&self) -> bool {
+    self.swaps.is_empty()
+      && self.unstamped.is_empty()
+      && self.unreadable.is_empty()
+  }
+
+  /// Ask one file where it came from and record what it said.
+  fn ask(&mut self, row: &Record, salt: &str) {
+    let Some(out) = row.out_path.as_deref() else {
+      return;
+    };
+    let out_path = Path::new(out);
+    match provenance::read_provenance(out_path) {
+      Reading::Provenanced(prov) => {
+        let fields = disagrees(&prov, row, salt);
+        if fields.is_empty() {
+          self.agreed += 1;
+        } else {
+          self.swaps.push(Swap {
+            out_path: out_path.to_path_buf(),
+            src_path: row.src_path.clone(),
+            fields,
+          });
+        }
+      }
+      Reading::Absent => {
+        self.unstamped.push(out_path.to_path_buf());
+      }
+      Reading::Unreadable(why) => {
+        self.unreadable.push(Unreadable {
+          out_path: out_path.to_path_buf(),
+          why: format!("{why:#}"),
+        });
+      }
+    }
+  }
+
+  fn absorb(&mut self, other: Origins) {
+    self.swaps.extend(other.swaps);
+    self.unstamped.extend(other.unstamped);
+    self.unreadable.extend(other.unreadable);
+    self.agreed += other.agreed;
+  }
+
+  /// Put the findings in path order.
+  ///
+  /// The sweep pulls rows off one cursor, and `Manifest::outputs` has no
+  /// `ORDER BY` to be stable against, so what the threads hand back is ordered by
+  /// timing. Sorting here is what makes two runs over an unchanged library print
+  /// the same thing — and a finding list nobody can diff against last run's is a
+  /// list nobody reads twice.
+  fn settle(&mut self) {
+    self.swaps.sort_by(|a, b| a.out_path.cmp(&b.out_path));
+    self.unstamped.sort();
+    self.unreadable.sort_by(|a, b| a.out_path.cmp(&b.out_path));
+  }
+}
+
+/// Which of a file's claims about its source the row does not agree with.
+///
+/// A disagreement needs two claims, so a field present on one side only is never
+/// one: an undersized photo carries no `phash` on either side, a file written in
+/// `none` mode says nothing about where it came from, and — the case that decides
+/// this — the row `mark_error` writes for a photo that has never been placed
+/// records the failure and no hashes at all, while the JPEG it leaves in
+/// `errors/` is stamped with both on purpose, so a failed run's photos stay
+/// recognisable without a source tree. Reading the missing column as a
+/// contradiction would report every photo a down model server touched as a keeper
+/// swapped out from under its row, which is the one finding `check` must never
+/// manufacture: it is what teaches an operator to ignore the audit.
+fn disagrees(
+  prov: &provenance::Provenance,
+  row: &Record,
+  salt: &str,
+) -> Vec<Field> {
+  let mut fields = Vec::new();
+  // Both spellings come out of the same `hex` helper, so this is a string
+  // comparison — between two claims, or nothing at all.
+  for (field, in_row, in_file) in [
+    (Field::Sha, row.sha256.as_deref(), prov.sha256.as_deref()),
+    (Field::Phash, row.phash.as_deref(), prov.phash.as_deref()),
+  ] {
+    let against = match (in_row, in_file) {
+      (Some(in_row), Some(in_file)) => !same_hex(in_row, in_file),
+      _ => false,
+    };
+    if against {
+      fields.push(field);
+    }
+  }
+  // Which form a file is written in is told by the keys inside it and never by
+  // config, so the row is rendered into *the file's* form rather than the file
+  // being read as though it agreed with whatever `[output].identity` says today.
+  // The one function that knows how each form is spelled is what renders it,
+  // which is also what makes a `dir=` that no longer resolves — a lost salt, a
+  // remounted share — show up here as the disagreement that it is.
+  let form = match prov.identity {
+    Identity::Content => None,
+    Identity::Plain(_) => Some(IdentityForm::Plain),
+    Identity::Name { .. } => Some(IdentityForm::Name),
+  };
+  if let Some(form) = form {
+    let claim = form.identity(salt, Path::new(&row.src_path));
+    if !same_identity(&prov.identity, &claim) {
+      fields.push(Field::Source);
+    }
+  }
+  fields
+}
+
+/// A hex field in a packet against the one the row holds — `sha=`, `phash=`, or
+/// the `dir=` digest, all of them lowercase out of the same `hex` helper. The
+/// tolerance is for the packet somebody re-wrote with another tool.
+fn same_hex(in_row: &str, in_file: &str) -> bool {
+  in_row.eq_ignore_ascii_case(in_file)
+}
+
+/// The same question about the source, which is a path in `plain` and a digest
+/// plus a basename in `name`.
+///
+/// `dir=` gets the hex tolerance and `name=` does not: the digest is hex in the
+/// same blob as the two hashes, so a packet another tool re-wrote changed every
+/// digit in it or none, while a basename's case means something on the filesystem
+/// the row is naming. Two different variants never agree — the row could not be
+/// rendered into the form the file is in, which is a disagreement worth saying.
+fn same_identity(in_file: &Identity, in_row: &Identity) -> bool {
+  match (in_file, in_row) {
+    (
+      Identity::Name { dir, name },
+      Identity::Name {
+        dir: dir_row,
+        name: name_row,
+      },
+    ) => same_hex(dir_row, dir) && name == name_row,
+    (Identity::Plain(path), Identity::Plain(path_row)) => {
+      path == path_row
+    }
+    _ => false,
+  }
+}
+
+/// Everything `photo-collect check` prints: what the folders say the manifest
+/// should say, and what the files themselves say about the rows pointing at them.
+#[derive(Debug, Default)]
+pub struct Report {
+  pub audit: Audit,
+  pub origins: Origins,
+}
+
+impl Report {
+  pub fn is_empty(&self) -> bool {
+    self.audit.is_empty() && self.origins.is_empty()
+  }
+}
+
 /// The output folders, spelled the way rows record them.
 struct Dirs {
   final_dir: PathBuf,
@@ -379,11 +611,91 @@ fn audit(dirs: &Dirs, manifest: &Manifest) -> Result<Audit> {
   Ok(audit)
 }
 
+/// How many threads a pass gets: `[workers].count`, or one per CPU. The same
+/// number for the ingest workers and for `check`'s sweep, because what both are
+/// bound by is how fast the shares answer.
+fn worker_count(cfg: &Config) -> usize {
+  cfg.workers.count.filter(|n| *n > 0).unwrap_or_else(|| {
+    std::thread::available_parallelism()
+      .map(|n| n.get())
+      .unwrap_or(4)
+  })
+}
+
+/// Read every claimed output file and ask it where it came from.
+///
+/// A `check`-only pass: see [`Origins`] for what it costs and why `ingest` does
+/// not spend it. Only rows that claim a file that is actually there are asked —
+/// one whose file is gone is `audit.missing` already, and a `gone` row's JPEG, if
+/// it survived the source, is a keeper no live row is standing behind rather than
+/// a claim that can be wrong.
+fn verify(
+  manifest: &Manifest,
+  salt: &str,
+  workers: usize,
+) -> Result<Origins> {
+  let rows: Vec<Record> = manifest
+    .outputs()?
+    .into_iter()
+    .filter(|r| claims_file(&r.status))
+    .filter(|r| {
+      r.out_path.as_deref().is_some_and(|p| Path::new(p).exists())
+    })
+    .collect();
+  // Scoped threads pulling from one cursor: the reads are independent and
+  // dominated by how fast the share answers, which is the same reason `run` hands
+  // its workers a queue rather than a slice each — a static split lets one stalled
+  // file hold up the thread that was handed it, and over SMB the tail is not
+  // uniform. No lock is involved: the cursor is an atomic, and each thread keeps
+  // its own findings until they are merged and sorted at the end. Both shared
+  // values are borrowed out here so the `move` closures copy a reference rather
+  // than try to take the row list with them.
+  let rows: &[Record] = &rows;
+  let cursor = AtomicUsize::new(0);
+  let next = &cursor;
+  std::thread::scope(|scope| {
+    let pool: Vec<_> = (0..workers.max(1).min(rows.len().max(1)))
+      .map(|_| {
+        scope.spawn(move || {
+          let mut asked = Origins::default();
+          while let Some(row) =
+            rows.get(next.fetch_add(1, Ordering::Relaxed))
+          {
+            asked.ask(row, salt);
+          }
+          asked
+        })
+      })
+      .collect();
+    let mut asked = Origins::default();
+    for handle in pool {
+      asked.absorb(handle.join().map_err(|_| {
+        anyhow::anyhow!("provenance reader panicked")
+      })?);
+    }
+    asked.settle();
+    Ok(asked)
+  })
+}
+
+/// Whether a status is one that claims a file on disk, and so can be shown to be
+/// wrong about it. Duplicates never claim one; a `gone` row's JPEG, if it is
+/// still there, is a keeper whose source walked off the library.
+fn claims_file(status: &str) -> bool {
+  matches!(status, STATUS_PLACED | STATUS_EXCLUDED | STATUS_ERROR)
+}
+
 /// Report only: what `photo-collect check` prints.
-pub fn check(cfg: &Config, state_path: &Path) -> Result<Audit> {
+pub fn check(cfg: &Config, state_path: &Path) -> Result<Report> {
   let dirs = Dirs::resolve(cfg)?;
   let manifest = Manifest::open(state_path)?;
-  audit(&dirs, &manifest)
+  // The salt is half of every `dir=` digest, so it is half of every identity
+  // comparison: without it a `name`-mode file has nothing to be checked against.
+  let salt = manifest.library()?.salt;
+  Ok(Report {
+    audit: audit(&dirs, &manifest)?,
+    origins: verify(&manifest, &salt, worker_count(cfg))?,
+  })
 }
 
 /// The source roots, canonicalized, with any root nested inside another dropped:
@@ -652,12 +964,7 @@ pub fn run(
       .build(),
   );
 
-  let workers =
-    cfg.workers.count.filter(|n| *n > 0).unwrap_or_else(|| {
-      std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-    });
+  let workers = worker_count(cfg);
   let total = todo.len();
   // Workers pull the next file from a shared queue. A std mpsc receiver
   // cannot be shared, and dynamic pulling beats static chunking when one
@@ -2488,9 +2795,9 @@ mod tests {
     make_jpeg(&fx.f.join("stray.jpg"), 1); // no row: hand-copied in
 
     let report = check(&fx.config(), &fx.db).unwrap();
-    assert_eq!(report.count(MoveKind::Accept), 1);
-    assert_eq!(report.missing, vec![key(&fx, "b.jpg")]);
-    assert_eq!(report.orphans, vec![fx.f.join("stray.jpg")]);
+    assert_eq!(report.audit.count(MoveKind::Accept), 1);
+    assert_eq!(report.audit.missing, vec![key(&fx, "b.jpg")]);
+    assert_eq!(report.audit.orphans, vec![fx.f.join("stray.jpg")]);
     // Reading the audit must not have changed any row.
     let a = Manifest::open(&fx.db)
       .unwrap()
@@ -2498,6 +2805,255 @@ mod tests {
       .unwrap()
       .unwrap();
     assert_eq!(a.decision, None, "check applies nothing");
+  }
+
+  /// The comparison a filename cannot make. A keeper's name carries the capture
+  /// second and 32 bits of the perceptual hash, so a file swapped in by hand has
+  /// to be a photo that still hashes close enough to deserve the name it was
+  /// given; `sha=` is what says whether it came from the source the row hashed,
+  /// and that is a claim the name can never carry.
+  #[test]
+  fn check_flags_a_file_that_disagrees_with_its_row() {
+    let fx = Fixture::new("check-sha");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    let clean = check(&fx.config(), &fx.db).unwrap();
+    assert_eq!(
+      clean.origins.agreed, 2,
+      "both keepers say what their rows say"
+    );
+    assert!(clean.origins.swaps.is_empty());
+    let recorded = row_sha(&fx, "a.jpg");
+
+    // One packet rewritten to claim somebody else's bytes: the same name and the
+    // same pixels, and a claim about its source the row can disprove.
+    let a = PathBuf::from(out_path_of(&fx, "a.jpg"));
+    let (lied, _) =
+      provenance::restamp(&std::fs::read(&a).unwrap(), |p| {
+        p.sha256 = Some("0".repeat(64))
+      })
+      .unwrap();
+    std::fs::write(&a, &lied).unwrap();
+
+    let report = check(&fx.config(), &fx.db).unwrap();
+    assert_eq!(
+      report.origins.swaps.len(),
+      1,
+      "{:?}",
+      report.origins.swaps
+    );
+    let swap = &report.origins.swaps[0];
+    assert_eq!(swap.out_path, a);
+    assert_eq!(swap.src_path, key(&fx, "a.jpg"));
+    assert_eq!(swap.fields, vec![Field::Sha]);
+    assert_eq!(
+      report.origins.agreed, 1,
+      "the other keeper still agrees"
+    );
+    assert!(
+      report.audit.is_empty(),
+      "the folders themselves have nothing to complain about"
+    );
+    assert_eq!(
+      row_sha(&fx, "a.jpg"),
+      recorded,
+      "`check` reports and never corrects"
+    );
+  }
+
+  /// The sha the ingest recorded for one source.
+  fn row_sha(fx: &Fixture, name: &str) -> String {
+    Manifest::open(&fx.db)
+      .unwrap()
+      .get(&key(fx, name))
+      .unwrap()
+      .unwrap()
+      .sha256
+      .expect("a placed row carries the sha of its source")
+  }
+
+  /// Which form a file is written in is told by the keys inside it and never by
+  /// what config says now, so `check` reads a `name`-mode keeper against the row
+  /// in `name` form even in a library whose config has since moved to `plain`.
+  /// Reading the file under the form it does not use would report every file in
+  /// the library as swapped.
+  #[test]
+  fn check_reads_a_file_in_the_form_the_file_is_in() {
+    let fx = Fixture::new("check-identity");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    let mut cfg = fx.config();
+    cfg.output.identity = IdentityForm::Plain;
+    let report = check(&cfg, &fx.db).unwrap();
+    assert!(
+      report.origins.swaps.is_empty(),
+      "the config moved on and the file did not, which is the design"
+    );
+    assert_eq!(report.origins.agreed, 1);
+
+    // And the same file *is* a finding when its identity really is someone
+    // else's: a caption pass merges a packet, so this is what a merged-in claim
+    // from the wrong source looks like.
+    let a = PathBuf::from(out_path_of(&fx, "a.jpg"));
+    let (lied, _) =
+      provenance::restamp(&std::fs::read(&a).unwrap(), |p| {
+        p.identity = Identity::Plain("/somewhere/else/a.jpg".into())
+      })
+      .unwrap();
+    std::fs::write(&a, &lied).unwrap();
+    let report = check(&cfg, &fx.db).unwrap();
+    assert_eq!(report.origins.swaps.len(), 1);
+    assert_eq!(report.origins.swaps[0].fields, vec![Field::Source]);
+  }
+
+  /// A file with no packet and a file that could not be read are different
+  /// findings, and neither is the other: `Absent` is evidence about a photo, and
+  /// `Unreadable` is evidence about the read.
+  #[test]
+  fn check_tells_an_unstamped_file_from_one_it_could_not_read() {
+    let fx = Fixture::new("check-states");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    // `a`: a real JPEG, ours by name and stamped by nobody.
+    let a = PathBuf::from(out_path_of(&fx, "a.jpg"));
+    make_jpeg(&a, 0);
+    // `b`: bytes that are not a JPEG at all.
+    let b = PathBuf::from(out_path_of(&fx, "b.jpg"));
+    std::fs::write(&b, b"a text file wearing a photo's name")
+      .unwrap();
+
+    let report = check(&fx.config(), &fx.db).unwrap();
+    assert_eq!(
+      report.origins.unstamped,
+      vec![a],
+      "no packet, and the file said so"
+    );
+    assert_eq!(report.origins.unreadable.len(), 1);
+    assert_eq!(report.origins.unreadable[0].out_path, b);
+    assert!(
+      !report.origins.unreadable[0].why.is_empty(),
+      "the reason is what the operator acts on"
+    );
+    assert!(report.origins.swaps.is_empty());
+    assert_eq!(report.origins.agreed, 0);
+  }
+
+  /// The row `mark_error` writes for a photo that has never been placed records
+  /// the failure and no hashes, while the JPEG it leaves in `errors/` is stamped
+  /// with both — deliberately, so a failed run's photos stay recognisable without
+  /// a source tree. One side making a claim the other does not is not a
+  /// disagreement, or every photo a model server was down for reads as a keeper
+  /// swapped out from under its row: the finding that teaches an operator to
+  /// ignore `check`.
+  #[test]
+  fn an_errored_photo_is_not_reported_as_a_swap() {
+    let fx = Fixture::new("check-error");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let mut cfg = fx.config();
+    // A server that is not there: the conversion succeeds and only the decision
+    // fails, which is the case that leaves both a bare row and a stamped JPEG.
+    cfg.model.url = Some("http://127.0.0.1:1".into());
+
+    let summary = run(&cfg, DECIDING, &fx.db).unwrap();
+    assert_eq!((summary.errors, summary.error_jpegs), (1, 1));
+    let row = Manifest::open(&fx.db)
+      .unwrap()
+      .get(&key(&fx, "a.jpg"))
+      .unwrap()
+      .unwrap();
+    assert_eq!(row.status, STATUS_ERROR);
+    assert!(
+      row.sha256.is_none() && row.phash.is_none(),
+      "the row knows the failure and nothing else the file also claims"
+    );
+
+    let report = check(&cfg, &fx.db).unwrap();
+    assert!(
+      report.origins.swaps.is_empty(),
+      "{:?}",
+      report.origins.swaps
+    );
+    assert_eq!(
+      report.origins.agreed, 1,
+      "the copy in errors/ is still asked, and still answers for itself"
+    );
+    assert!(report.is_empty(), "{:?}", report.audit);
+  }
+
+  /// A `gone` row's JPEG, if it outlived the source, is a keeper no live row is
+  /// standing behind: `audit` already calls it what it is, and the sweep neither
+  /// asks it nor counts it as looked at.
+  #[test]
+  fn a_retired_rows_jpeg_is_left_out_of_the_sweep() {
+    let fx = Fixture::new("check-gone");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
+    let a = PathBuf::from(out_path_of(&fx, "a.jpg"));
+
+    // What the source walking off the library does: the row is retired, the
+    // output is left where it is.
+    std::fs::remove_file(fx.s.join("a.jpg")).unwrap();
+    let manifest = Manifest::open(&fx.db).unwrap();
+    assert_eq!(
+      manifest.mark_gone(&fx.s.to_string_lossy(), &[]).unwrap(),
+      1
+    );
+    assert!(a.exists(), "retiring a row never deletes its JPEG");
+
+    let report = check(&fx.config(), &fx.db).unwrap();
+    assert!(report.origins.swaps.is_empty());
+    assert!(report.origins.unstamped.is_empty());
+    assert!(report.origins.unreadable.is_empty());
+    assert_eq!(
+      report.origins.agreed, 0,
+      "nothing was asked, and `agreed` says how many files were"
+    );
+  }
+
+  /// The sweep pulls rows off one cursor, so what the threads hand back comes
+  /// back ordered by timing; the sort at the end is what makes the same library
+  /// print the same findings twice, which is the only way a `check` in a cron job
+  /// is worth diffing against yesterday's.
+  #[test]
+  fn the_findings_come_back_in_one_order_whatever_the_threads_did() {
+    let fx = Fixture::new("check-order");
+    // Three keepers to put in an order. The generator only draws two distinct
+    // pictures, so `[dedup].near = "keep"` is what lets a third source be placed
+    // rather than filed as a burst member: this wants rows claiming files, not a
+    // dedup exercise.
+    let mut cfg = fx.config();
+    cfg.dedup.near = NearPolicy::Keep;
+    make_jpeg_sized(&fx.s.join("a.jpg"), 0, 96);
+    make_jpeg_sized(&fx.s.join("b.jpg"), 1, 96);
+    make_jpeg_sized(&fx.s.join("c.jpg"), 1, 100);
+    run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+      let path = PathBuf::from(out_path_of(&fx, name));
+      let (lied, _) =
+        provenance::restamp(&std::fs::read(&path).unwrap(), |p| {
+          p.sha256 = Some("0".repeat(64))
+        })
+        .unwrap();
+      std::fs::write(&path, &lied).unwrap();
+    }
+
+    cfg.workers.count = Some(8);
+    let paths: Vec<PathBuf> = check(&cfg, &fx.db)
+      .unwrap()
+      .origins
+      .swaps
+      .into_iter()
+      .map(|s| s.out_path)
+      .collect();
+    let mut sorted = paths.clone();
+    sorted.sort();
+    assert_eq!(paths.len(), 3);
+    assert_eq!(paths, sorted);
   }
 
   #[test]

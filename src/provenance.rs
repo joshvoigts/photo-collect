@@ -3,10 +3,12 @@
 //! `final/` is meant to be self-describing, and that only works if every fact
 //! worth keeping is inside the JPEG. This module owns both ends of it:
 //! [`Provenance::to_exif`] builds the block, [`splice_app1`] puts it into a file,
-//! [`strip_app1`] takes it back off on the way out to a model, and [`from_exif`]
-//! reads one. Nothing else writes a stamped byte, and nothing else has to: the
-//! three things that touch a stamped file later (a changed cluster, a changed
-//! identity form, a caption) all hold a finished file and splice into it.
+//! [`strip_app1`] takes it back off on the way out to a model, and
+//! [`from_exif`] reads one out of bytes — with [`read_provenance`] opening the
+//! file those bytes came from and saying what a failure about it meant. Nothing
+//! else writes a stamped byte, and nothing else has to: the three things that
+//! touch a stamped file later (a changed cluster, a changed identity form, a
+//! caption) all hold a finished file and splice into it.
 //!
 //! Two rules the whole module is built around.
 //!
@@ -28,7 +30,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fmt::{self, Display, Formatter};
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{Cursor, Error as IoError, Read};
 use std::ops::Range;
 use std::path::Path;
 use std::result::Result as StdResult;
@@ -583,13 +586,14 @@ fn charset_wrap(text: &str) -> Vec<u8> {
 }
 
 // The read half of the format: `charset_unwrap`, `parse`, and the `integer`
-// helper they share. [`restamp`] is what pulls them into the live path — it has to
-// read a packet before it can change one field of it — and step 3's `read_provenance`
-// is the other consumer. What step 3 owns and this module deliberately does not is
-// *what a failure means about a file*: `from_exif` answers whether these bytes hold
-// a packet we can parse, and nothing more, because deciding between "no provenance"
-// and "I did not read far enough" needs to know how much was read. Only whole
-// buffers come through here, so that question never has to be asked twice.
+// helper they share. [`restamp`] is what pulls them into the live path — it has
+// to read a packet before it can change one field of it — and [`read_provenance`]
+// is the other consumer. What that one adds, and what nothing here can know, is
+// *what a failure means about a file*: `from_exif` answers whether these bytes
+// hold a packet we can parse and nothing more, because telling "no provenance"
+// from "I did not read far enough" takes knowing how much was read. Only whole
+// buffers come through here, so that question is never asked twice — and never
+// asked of bytes that cannot answer it.
 
 /// The inverse: the payload text.
 ///
@@ -1159,6 +1163,133 @@ pub fn restamp(
   ))
 }
 
+/// How much of a file a provenance read looks at before it decides anything.
+///
+/// The APP1 sits inside the first sixty-odd bytes — SOI, a twenty-byte JFIF APP0,
+/// then ours — so one read of this much finds a packet this tool wrote, and that
+/// is what makes reading a library back cheap: thirty thousand keepers is roughly
+/// 120 MB of sequential reads, seconds on an SSD or a NAS, and no pixel decode
+/// anywhere in it. Three orders of magnitude more than the packet needs, because
+/// the alternative to a prefix that cannot miss one is a reader that opens every
+/// file twice.
+const PREFIX: usize = 64 * 1024;
+
+/// What one read of a file's provenance concluded.
+///
+/// Three answers, because there are three things a file can be to this tool and
+/// only one of them is evidence about the file: ours, not ours, or unreadable.
+/// The distinction is the whole reason [`read_provenance`] exists rather than
+/// handing callers `from_exif` and a `Vec<u8>` — a share that timed out would
+/// otherwise read as "no provenance", and a sweep that believes that is one
+/// `rebuild` away from calling a photo library a folder of orphans and starting it
+/// over.
+#[derive(Debug)]
+pub enum Reading {
+  /// These bytes carry a packet, and it parsed. Boxed because a provenance is
+  /// eleven fields' worth of strings and this enum is returned one per file read:
+  /// the difference is 248 bytes a variant or 8, and a sweep over thirty thousand
+  /// files is exactly where that shows up.
+  Provenanced(Box<Provenance>),
+  /// A JPEG whose structure ended inside what we read, holding no packet: an
+  /// orphan, a file stamped by a build that wrote none, or somebody else's photo
+  /// under one of our names. Evidence about the file.
+  Absent,
+  /// We could not tell. Never counted as [`Reading::Absent`], and never the
+  /// reason a photo is treated as any particular thing.
+  Unreadable(Error),
+}
+
+/// What the first [`PREFIX`] bytes said, including the one thing a prefix on its
+/// own cannot say.
+#[derive(Debug)]
+enum Probe {
+  Found(Box<Provenance>),
+  /// The file ended, inside the prefix, with no packet in it.
+  Absent,
+  /// Our buffer ran out. A fact about the read, so it is never an answer a caller
+  /// is given — it is the reason there is a second read after it.
+  Short,
+  /// The file ended inside the prefix and the packet in it would not parse.
+  Broken(Error),
+}
+
+/// Read the provenance out of a file on disk: one 64 KiB read for every file this
+/// tool stamped, and one more only for the files it did not.
+///
+/// `kamadak-exif`'s walk starts at `SOI`, steps segment by segment, and hands back
+/// the first APP1 whose payload begins `Exif\0\0`, so a stamped file answers
+/// within three segments and the buffer is nowhere near exhausted: no pixel
+/// decode, no `image` call, no second TIFF parser of our own.
+///
+/// The escalation is what makes this honest rather than merely fast. That walk
+/// does *not* stop at `SOS` — skipping scan data is left to a main loop that this
+/// function never enters — so a JPEG with no `Exif` APP1 in it keeps hunting
+/// markers through entropy-coded data, where an `FF 00` pair is byte stuffing and
+/// falls through the same `continue`. It reports `NotFound`, the one error
+/// [`from_exif`] reads as "no packet", only once it has seen `EOI`. A file with
+/// more than a prefix of scan data in front of its `EOI` therefore runs off the
+/// end of the buffer and answers `InvalidFormat("Broken JPEG file")`, which is
+/// precisely what a genuinely truncated file answers. A prefix cannot tell those
+/// apart; a whole file can.
+///
+/// So the cost stays where this plan wanted it. In a stamped library nothing is
+/// ever escalated, because nothing is inconclusive: escalation runs on the files
+/// that are not ours, which are the minority every later caller is reading
+/// anyway.
+pub fn read_provenance(path: &Path) -> Reading {
+  match probe(path) {
+    Ok(Probe::Found(prov)) => Reading::Provenanced(prov),
+    Ok(Probe::Absent) => Reading::Absent,
+    Ok(Probe::Broken(error)) => Reading::Unreadable(error),
+    // The one second read here: at most one full read of each JPEG that is not
+    // ours, and none of ours.
+    Ok(Probe::Short) => match std::fs::read(path) {
+      Err(error) => unreadable(path, error),
+      Ok(all) => match from_exif(&all) {
+        Ok(Some(prov)) => Reading::Provenanced(Box::new(prov)),
+        // The walk saw the whole file end and found nothing: an absent packet,
+        // which is what this step exists to be able to say.
+        Ok(None) => Reading::Absent,
+        Err(error) => Reading::Unreadable(error),
+      },
+    },
+    Err(error) => Reading::Unreadable(error),
+  }
+}
+
+/// The first [`PREFIX`] bytes of `path`, and what they said about it.
+///
+/// A read of *fewer* bytes than asked for is the whole file, and that is what
+/// separates the two failures: an error after a short read is a photo that cannot
+/// be parsed, while an error after a full one only means we stopped reading before
+/// the file did.
+fn probe(path: &Path) -> Result<Probe> {
+  let mut file = File::open(path)
+    .with_context(|| format!("opening {}", path.display()))?;
+  let mut head = Vec::new();
+  let read = file
+    .by_ref()
+    .take(PREFIX as u64)
+    .read_to_end(&mut head)
+    .with_context(|| format!("reading {}", path.display()))?;
+  match from_exif(&head) {
+    Ok(Some(prov)) => Ok(Probe::Found(Box::new(prov))),
+    // The walk reports `NotFound` at `EOI` and nowhere else, so the structure
+    // really did end inside what we had.
+    Ok(None) => Ok(Probe::Absent),
+    Err(error) if read < PREFIX => Ok(Probe::Broken(error)),
+    Err(_) => Ok(Probe::Short),
+  }
+}
+
+/// The one sentence for a file that could not be read at all, so an I/O failure
+/// and a packet that will not parse reach a caller in the same shape.
+fn unreadable(path: &Path, error: IoError) -> Reading {
+  Reading::Unreadable(
+    Error::new(error).context(format!("reading {}", path.display())),
+  )
+}
+
 /// A JPEG with a JFIF APP0 and a scan, and no pixels worth the name: enough for
 /// the tests that care about segments rather than about decoding one.
 #[cfg(test)]
@@ -1185,6 +1316,34 @@ mod tests {
   use exif::Value;
   use image::codecs::jpeg::JpegEncoder;
   use image::RgbImage;
+  use std::path::PathBuf;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  /// A file on disk for the reader to open, and the promise that it is gone by
+  /// the end. The name is unique per call rather than per `name`: tests run in
+  /// parallel, and two of them asking for the same one would read each other's
+  /// bytes back.
+  struct TempFile(PathBuf);
+
+  static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
+  impl TempFile {
+    fn new(name: &str, bytes: &[u8]) -> Self {
+      let path = std::env::temp_dir().join(format!(
+        "pc-provenance-{}-{}-{name}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::SeqCst)
+      ));
+      std::fs::write(&path, bytes).unwrap();
+      Self(path)
+    }
+  }
+
+  impl Drop for TempFile {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_file(&self.0);
+    }
+  }
 
   /// A real JPEG, encoded the way `encode_jpeg` encodes one: raw pixels at
   /// quality 92, and nothing in front but a JFIF APP0.
@@ -1876,5 +2035,128 @@ mod tests {
       }
       other => panic!("not a string value: {other:?}"),
     }
+  }
+
+  /// Step 3's reader, on a file rather than on a buffer somebody handed it: one
+  /// 64 KiB read finds the packet, so the escalation never runs, and the prefix
+  /// read agrees with the whole-file one because only the amount changed.
+  #[test]
+  fn a_stamped_file_reads_back_from_a_prefix_of_itself() {
+    let unstamped = real_jpeg(700);
+    assert!(
+      unstamped.len() > PREFIX,
+      "the prefix has to be a real prefix: {} B",
+      unstamped.len()
+    );
+    let file =
+      TempFile::new("stamped-long", &stamp_of(&prov(), &unstamped));
+
+    assert!(
+      matches!(probe(&file.0), Ok(Probe::Found(_))),
+      "one read, and it is the cheap one"
+    );
+    let read = read_provenance(&file.0);
+    let Reading::Provenanced(found) = read else {
+      panic!("a file we stamped reads back as ours: {read:?}")
+    };
+    assert_eq!(&*found, &prov());
+    assert_eq!(
+      from_exif(&std::fs::read(&file.0).unwrap())
+        .unwrap()
+        .as_ref(),
+      Some(&prov()),
+      "the prefix read and the whole-file read are one answer"
+    );
+  }
+
+  /// The case a naive `take(64 * 1024)` gets wrong: a stamped file *smaller*
+  /// than the prefix is read whole, and a reader that treats coming up short as
+  /// a failure calls every small photo inconclusive and pays for a second read
+  /// of a file it already had.
+  #[test]
+  fn a_file_smaller_than_the_prefix_reads_back_the_same() {
+    let stamped = stamp_of(&prov(), &real_jpeg(48));
+    assert!(
+      stamped.len() < PREFIX,
+      "{} B is already whole to us",
+      stamped.len()
+    );
+    let file = TempFile::new("stamped-short", &stamped);
+    assert!(matches!(probe(&file.0), Ok(Probe::Found(_))));
+    let read = read_provenance(&file.0);
+    let Reading::Provenanced(found) = read else {
+      panic!("a file we stamped reads back as ours: {read:?}")
+    };
+    assert_eq!(&*found, &prov());
+  }
+
+  /// The distinction the whole step exists to draw. A JPEG that is not ours,
+  /// with more scan data in front of its `EOI` than the prefix holds, answers
+  /// "broken" to the prefix and "no packet" to the whole file — and the second
+  /// is the truth: an orphan, which is evidence about the file.
+  #[test]
+  fn a_long_file_with_no_packet_is_absent_after_the_escalation() {
+    let unstamped = real_jpeg(700);
+    assert!(unstamped.len() > PREFIX);
+    let file = TempFile::new("no-packet", &unstamped);
+    // What the prefix on its own would have said.
+    let head = &unstamped[..PREFIX];
+    assert!(
+      from_exif(head).is_err(),
+      "the walk runs off the end of the buffer, as it does on a truncated file"
+    );
+    assert!(matches!(read_provenance(&file.0), Reading::Absent));
+  }
+
+  /// ...and the file that *is* damaged: no `EOI` anywhere, so both reads fail,
+  /// and the answer is `Unreadable`. Never `Absent` — a share that blinked would
+  /// otherwise read as a folder of orphans, and a sweep that writes that
+  /// conclusion is the outcome this plan refuses to ship.
+  #[test]
+  fn a_file_truncated_mid_scan_is_unreadable_and_never_absent() {
+    let mut cut = real_jpeg(1400);
+    assert!(
+      cut.len() > PREFIX + 4096,
+      "the truncation has to land inside the scan"
+    );
+    cut.truncate(PREFIX + 4096);
+    let file = TempFile::new("truncated", &cut);
+    assert!(
+      matches!(probe(&file.0), Ok(Probe::Short)),
+      "a prefix cannot tell this from a file it merely stopped reading"
+    );
+    assert!(matches!(
+      read_provenance(&file.0),
+      Reading::Unreadable(_)
+    ));
+  }
+
+  /// A second APP1 that is not ours — the XMP a camera or a DAM leaves behind —
+  /// is absence rather than confusion. The walk passes it on the way to the
+  /// `EOI` that says there is no packet in here.
+  #[test]
+  fn somebody_elses_app1_is_absent() {
+    let mut jpeg = real_jpeg(700);
+    assert!(jpeg.len() > PREFIX);
+    let xmp = b"http://ns.adobe.com/xap/1.0/\0";
+    jpeg.splice(2..2, segment_bytes(APP1, xmp));
+    let file = TempFile::new("foreign-app1", &jpeg);
+    assert!(matches!(read_provenance(&file.0), Reading::Absent));
+  }
+
+  /// A file that is not a JPEG at all is unreadable rather than absent, and it
+  /// takes no escalation to say so: the format sniff fails on the first bytes,
+  /// which are all of the file we asked for.
+  #[test]
+  fn a_file_that_is_not_a_jpeg_is_unreadable() {
+    let file = TempFile::new(
+      "not-a-jpeg",
+      b"a text file wearing a photo's name",
+    );
+    assert!(matches!(probe(&file.0), Ok(Probe::Broken(_))));
+    assert!(matches!(
+      read_provenance(&file.0),
+      Reading::Unreadable(_)
+    ));
   }
 }

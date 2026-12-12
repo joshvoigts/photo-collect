@@ -107,7 +107,8 @@ enum Cmd {
     #[arg(long)]
     show_salt: bool,
   },
-  /// Audit the manifest against the files on disk
+  /// Audit the manifest against the files on disk, and ask each JPEG whether it
+  /// agrees about where it came from
   Check,
   /// List photos awaiting human review, with the question that decided them and
   /// the categories they were given
@@ -285,28 +286,82 @@ fn main() -> Result<()> {
       let cfg =
         config::load(&config::config_path(cli.config.as_deref())?)?;
       let report = pipeline::check(&cfg, &config::state_path()?)?;
-      for mv in &report.moves {
-        println!("{:<8} {}", mv.kind.verb(), mv.out_path);
+      for mv in &report.audit.moves {
+        println!("{:<11} {}", mv.kind.verb(), mv.out_path);
       }
-      for src in &report.missing {
-        println!("{:<8} {}", "missing", src);
+      for src in &report.audit.missing {
+        println!("{:<11} {}", "missing", src);
       }
-      for path in &report.orphans {
-        println!("{:<8} {}", "orphan", path.display());
+      for path in &report.audit.orphans {
+        println!("{:<11} {}", "orphan", path.display());
+      }
+      for swap in &report.origins.swaps {
+        let fields = swap
+          .fields
+          .iter()
+          .map(|f| f.as_str())
+          .collect::<Vec<_>>()
+          .join(" ");
+        println!(
+          "{:<11} {} {fields} (the row says {})",
+          "swapped",
+          swap.out_path.display(),
+          swap.src_path
+        );
+      }
+      for path in &report.origins.unstamped {
+        println!("{:<11} {}", "unstamped", path.display());
+      }
+      for miss in &report.origins.unreadable {
+        println!(
+          "{:<11} {}: {}",
+          "unreadable",
+          miss.out_path.display(),
+          miss.why
+        );
       }
       if report.is_empty() {
         println!("manifest and folders agree");
-        return Ok(());
+      } else {
+        println!(
+          "\n{} moves to apply · {} files to re-create · {} orphans · {} \
+           swapped · {} unstamped · {} unreadable",
+          report.audit.moves.len(),
+          report.audit.missing.len(),
+          report.audit.orphans.len(),
+          report.origins.swaps.len(),
+          report.origins.unstamped.len(),
+          report.origins.unreadable.len(),
+        );
+        // A run fixes what the *folders* disagree about. It fixes nothing the
+        // files disagree about — that is the sentence below, and printing both
+        // remedies for a provenance-only finding would send the operator to the
+        // wrong one.
+        if !report.audit.is_empty() {
+          println!("run `photo-collect ingest` to apply the moves and re-create the files");
+        }
+        if !report.origins.swaps.is_empty()
+          || !report.origins.unstamped.is_empty()
+        {
+          println!(
+            "a keeper that disagrees about its own source is not fixed by a \
+             run: `exiftool -UserComment <file>` prints what the JPEG claims, \
+             and `ingest --re-ask` is what writes a fresh packet from the source"
+          );
+        }
       }
-      println!(
-        "\n{} moves to apply · {} files to re-create · {} orphans",
-        report.moves.len(),
-        report.missing.len(),
-        report.orphans.len(),
-      );
-      println!("run `photo-collect ingest` to apply the moves and re-create the files");
+      // The number that says the sweep read the library rather than skipping
+      // past it: 0 agreed out of a 33000-photo folder is its own finding.
+      if report.origins.agreed > 0 {
+        println!(
+          "{} files' provenance agrees with its row",
+          report.origins.agreed
+        );
+      }
       // Non-zero so a cron job or a script can tell without parsing.
-      std::process::exit(1);
+      if !report.is_empty() {
+        std::process::exit(1);
+      }
     }
     Cmd::Stats { show_salt } => {
       let cfg =
