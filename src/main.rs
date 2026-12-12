@@ -63,6 +63,12 @@ enum Cmd {
     /// Model name sent with each request (default: d1-2B)
     #[arg(long)]
     model: Option<String>,
+    /// What a JPEG says about where it came from: plain (the whole source path),
+    /// name (the filename in the clear, its folder as a salted digest — the
+    /// default), or none. Files already written keep whichever form they were
+    /// written in until they are rewritten for a reason that already exists.
+    #[arg(long)]
+    identity: Option<String>,
     /// Worker threads (default: one per CPU)
     #[arg(long)]
     workers: Option<usize>,
@@ -93,7 +99,14 @@ enum Cmd {
     no_decide: bool,
   },
   /// Show manifest statistics
-  Stats,
+  Stats {
+    /// Print the library's path salt in full, to copy somewhere safer. Hidden
+    /// by default on purpose: a `dir=` digest hides a path only while the salt
+    /// is somewhere else, and this output is precisely what gets pasted into a
+    /// bug report beside the JPEG that carries one.
+    #[arg(long)]
+    show_salt: bool,
+  },
   /// Audit the manifest against the files on disk
   Check,
   /// List photos awaiting human review, with the question that decided them and
@@ -174,6 +187,7 @@ fn main() -> Result<()> {
       errors,
       server,
       model,
+      identity,
       workers,
       retry_errors,
       re_ask,
@@ -204,6 +218,23 @@ fn main() -> Result<()> {
       }
       if let Some(name) = model {
         cfg.model.name = name;
+      }
+      // Refused here rather than at the first file, and by naming the three: this
+      // is the flag someone reaches for to see where photos came from, and a typo
+      // that silently kept the default would write the wrong thing into every
+      // JPEG of the run.
+      //
+      // Echoed back because it is the one override that leaves marks on files:
+      // `--identity plain` puts thirty thousand source paths into JPEGs that may
+      // get mailed, and `stats` reads config rather than this flag, so otherwise
+      // nothing in the scrollback says what the run actually wrote. Only on an
+      // override — a default nobody chose is not worth a line of its own.
+      if let Some(word) = identity.as_deref() {
+        cfg.output.identity = word.parse()?;
+        println!(
+          "identity: {} (what this run writes into each JPEG)",
+          cfg.output.identity.as_str()
+        );
       }
       if workers.is_some() {
         cfg.workers.count = workers;
@@ -277,7 +308,7 @@ fn main() -> Result<()> {
       // Non-zero so a cron job or a script can tell without parsing.
       std::process::exit(1);
     }
-    Cmd::Stats => {
+    Cmd::Stats { show_salt } => {
       let cfg =
         config::load(&config::config_path(cli.config.as_deref())?)?;
       let m = Manifest::open(&config::state_path()?)?;
@@ -341,6 +372,44 @@ fn main() -> Result<()> {
           "names: {} occasions named, {} suggested and unconfirmed",
           named.named, named.suggested
         );
+      }
+      // Two separate lines because they answer two different questions: what the
+      // *next* run will write, which is config, and what this library already
+      // holds, which no config can tell you — a file keeps whichever form it was
+      // written in until it is rewritten for a reason that already existed.
+      println!(
+        "identity: {} (what the next run writes; files already stamped keep \
+         their own form)",
+        cfg.output.identity.as_str()
+      );
+      // The two values with no photo to live in, and the only two the manifest
+      // holds that nothing can recompute — so both are reported here, in one
+      // place someone can copy from. The salt is behind a flag rather than in
+      // plain sight: its whole job is to stay out of band from the `dir=`
+      // digests, and a `stats` pasted into a bug report next to the JPEG it is
+      // about is both halves of the pair. `--show-salt` is deliberate instead.
+      //
+      // `stats` is also what gets reached for when a manifest looks wrong, so a
+      // missing row is printed as a finding rather than `?`-ed: the twenty lines
+      // above it are the reason someone ran it. `ingest` treats the same read as
+      // fatal, because a run with no salt would write digests nothing reproduces.
+      match m.library() {
+        Ok(library) => {
+          let salt = if show_salt {
+            library.salt.clone()
+          } else {
+            "hidden (stats --show-salt)".into()
+          };
+          println!(
+            "library: payload {} · path salt {salt} — neither is ever \
+             regenerated and neither lives in a photo; losing the salt costs \
+             one read pass over the sources, not a library",
+            library.payload_version
+          );
+        }
+        Err(error) => {
+          println!("library: unreadable — {error:#}");
+        }
       }
     }
     Cmd::Review {

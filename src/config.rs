@@ -1,4 +1,5 @@
 use crate::decide::{self, Criteria};
+use crate::provenance::{self, IdentityForm};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer};
 use std::path::{Path, PathBuf};
@@ -49,6 +50,19 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 # long_side = 2048                       # resize so the long side is at most this many pixels
 # quality = 92                           # JPEG quality (90-92 is visually lossless)
 # min_long_side = 640                    # under this many pixels on the long side, exclude it; 0 keeps every size
+# identity = "name"                      # what a JPEG says about where it came from:
+#                                         #   "plain" — src= the whole source path. Most debuggable, least private.
+#                                         #   "name"  — name= the filename in the clear, dir= its folder as a
+#                                         #             salted digest. The default: DSC_0412.CR3 says nothing
+#                                         #             about anyone, /photos/source-c/Documents does.
+#                                         #   "none"  — nothing; sha= is the only handle. For a library you publish.
+#                                         # A file keeps whichever form it was written in until it is rewritten for
+#                                         # a reason that already existed, so this is a knob that loosens for free
+#                                         # and tightens only by rewriting the library (`--re-ask` re-encodes and
+#                                         # re-stamps; a caption pass merges into the packet already in the file).
+#                                         # Turning old digests back into paths needs `rebuild`, which is planned
+#                                         # and not built yet — so until it lands, "plain" is the looser choice
+#                                         # in both directions.
 
 # [workers]
 # count = 8                              # omitted or 0 = one per CPU
@@ -215,6 +229,11 @@ pub struct Output {
   /// thumbnails, icons, and web-sized copies. Judged on the original, before
   /// the resize, so a 4000px photo is never small. 0 keeps every size.
   pub min_long_side: u32,
+  /// How a source is named inside the JPEGs written from it. What a file *is*
+  /// named in is told by the keys inside it and never read back from here, so
+  /// changing this moves the library forward lazily — the next time a file is
+  /// rewritten for a reason that already existed.
+  pub identity: provenance::IdentityForm,
 }
 
 impl Default for Output {
@@ -223,6 +242,7 @@ impl Default for Output {
       long_side: 2048,
       quality: 92,
       min_long_side: 640,
+      identity: IdentityForm::default(),
     }
   }
 }
@@ -649,6 +669,52 @@ mod tests {
   #[test]
   fn defaults_validate() {
     Config::default().validate().unwrap();
+  }
+
+  /// The conservative form is the default, and the only three forms are the
+  /// three the docs name. A fourth is refused by naming them, whether it came
+  /// from config.toml or from `--identity`.
+  #[test]
+  fn the_identity_form_defaults_to_name_and_takes_only_three() {
+    assert_eq!(
+      Config::default().output.identity,
+      IdentityForm::Name,
+      "the default has to be the one that loosens for free"
+    );
+    for (word, want) in [
+      ("plain", IdentityForm::Plain),
+      ("name", IdentityForm::Name),
+      ("none", IdentityForm::None),
+    ] {
+      let c: Config =
+        toml::from_str(&format!("[output]\nidentity = \"{word}\""))
+          .unwrap();
+      assert_eq!(c.output.identity, want, "{word} is a form");
+      assert_eq!(word.parse::<IdentityForm>().unwrap(), want);
+      assert_eq!(
+        want.as_str().parse::<IdentityForm>().unwrap(),
+        want
+      );
+    }
+
+    // A fourth: refused, and by a sentence that lists what was possible. The
+    // config file and the flag go through one parser, so they get one message.
+    let file =
+      toml::from_str::<Config>("[output]\nidentity = \"digest\"")
+        .expect_err("`digest` is not a form")
+        .to_string();
+    let flag = "digest"
+      .parse::<IdentityForm>()
+      .expect_err("`digest` is not a form either")
+      .to_string();
+    for message in [file, flag] {
+      for name in ["plain", "name", "none"] {
+        assert!(
+          message.contains(name),
+          "{message:?} does not name {name}"
+        );
+      }
+    }
   }
 
   #[test]

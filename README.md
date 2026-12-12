@@ -38,13 +38,18 @@ exclude_categories = ["blur", "sensitive", "document", "screenshot"]
 gap_hours = 4                          # the longest gap between two photos that is still the same occasion
 min_photos = 5                         # a shorter run gets no session at all
 
+[output]
+identity = "name"                       # what each JPEG says about where it came from: "plain" (the whole
+                                        # source path), "name" (the filename in the clear, its folder as a
+                                        # salted digest), or "none". See "What a JPEG says about itself".
+
 # [describe]
 # url = "http://192.0.2.50:8080"    # a SECOND model: a vision-language model that can write. Deliberately not defaulted to [model].url
 # name = "lfm-vl"                      # sent as the request's "model". One loaded model ignores it; a server that routes on it wants the name it serves
 # workers = 4                          # concurrent captions — raise only to match llama-server's --parallel
 ```
 
-Every path can be overridden per-run with `--source`, `--final`, `--review`, `--exclude`, `--errors`, `--server`, `--model`. The base URL is enough for `[model].url`; a pasted trailing `/v1` is accepted rather than doubled into `/v1/v1/systemone`, which 404s every photo.
+Every path can be overridden per-run with `--source`, `--final`, `--review`, `--exclude`, `--errors`, `--server`, `--model`, and `[output].identity` with `--identity`. The base URL is enough for `[model].url`; a pasted trailing `/v1` is accepted rather than doubled into `/v1/v1/systemone`, which 404s every photo.
 
 `sources` takes as many roots as you have drives, shares, or import folders, and they are one library: dedup is global, so the same photo sitting on two of them is a duplicate like any other copy. Repeat `--source` to override the list from the CLI. A root nested inside another is walked once — name `/photos` and `/photos/2024` and 2024's files are not scanned twice. A root that could not be scanned is skipped with a warning and its rows are left alone, so the drives that *are* mounted still get ingested and nothing is recorded as deleted. That covers a root that is not there (an unmounted share, a sleeping USB drive) and one that is there but empty (a mountpoint with nothing mounted on it) — an empty root is not evidence that you deleted the drive. The run's summary line grows a `sources skipped 1` tail when it happened.
 
@@ -112,17 +117,31 @@ Every output carries an EXIF packet describing the photo it came from, so a keep
 | `DateTimeOriginal`, `DateTimeDigitized` | the capture time the filename is spelled from — the reason a keeper emailed out of `final/` shows the date it was *taken* rather than the date it was copied |
 | `ImageDescription` | the caption, once `--describe` has written one |
 | `Software` | `photo-collect` and the version of the binary that wrote the file |
-| `UserComment` | a line-oriented `key=value` packet: `pc=1`, `fmt=`, `size=`, `mtime=`, `sha=` (sha256 of the source), `phash=` (all sixteen digits, not the eight in the name), `taken=`, and `ans=` (the model's probabilities as JSON) when a decision was asked for |
+| `UserComment` | a line-oriented `key=value` packet: `pc=1`, `fmt=`, `size=`, `mtime=`, `sha=` (sha256 of the source), `phash=` (all sixteen digits, not the eight in the name), `taken=`, the source's identity (`src=`, or `dir=` and `name=` — see below), and `ans=` (the model's probabilities as JSON) when a decision was asked for |
 
 `exiftool -UserComment final/20240714-143022_a1b2c3d4.jpg` prints it, and anything that reads EXIF sees the dates and the caption. The packet is *spliced into* the finished JPEG instead of handed to the encoder, so stamping touches no pixel data: re-stamping a file is not re-compressing it, and the perceptual hash of a stamped photo is exactly the hash of the unstamped one. That is what lets `--describe` write a caption into a keeper it already wrote — the only pass that revisits a finished file today, merging its caption into the packet rather than replacing it, so the hashes already in there survive the visit.
 
-Three things worth knowing about it.
+Four things worth knowing about it.
 
 **The models are never sent any of it.** The packet goes in on the way to disk. `[model].url` can name a machine that is not yours, so the bytes POSTed for a decision — and the bytes `--describe` reads back off `out_path` — are the JPEG with no EXIF segment in them at all.
 
 **Nothing about the camera survives.** The encoder starts from raw pixels, so no makernote, camera serial, lens data or GPS reaches an output, and nothing in a file is a claim about the device that took the photo. What is embedded is what this tool measured.
 
-**The manifest still holds more.** Occasion names, the `landmark` hint, the record of what was excluded, and where the source file sat live in `db.sqlite3` and not yet in the JPEGs — the packet has room for the source's identity and the form it should take is deliberately unsettled, since that is the one field a library cannot change after the fact without rewriting every file. So the manifest is not disposable today. It is on its way to being a copy of what the files say rather than the only place the facts live, and until that is finished `photo-collect check` is the command that compares the two.
+**Where a file says its source is, is `[output] identity`.**
+
+| | what lands in the JPEG |
+|---|---|
+| `name` *(default)* | `name=DSC_0412.CR3` and `dir=9f2c8ab13c4d5e6f` |
+| `plain` | `src=/photos/source-c/DSC_0412.CR3` |
+| `none` | nothing; `sha=` is the only handle |
+
+`dir=` is `sha256(salt ‖ absolute parent directory)`, first sixteen hex digits. The asymmetry is the whole argument for the default: a library assembled from `Ann`, `Alan`, `Rebecca` and `Alan` puts four people's names and folder habits into the path, along with event names like `example-event-c`, and none of that is yours to publish in a JPEG that leaves the house — while the part left in the clear is a camera counter that says nothing. `plain` is one flag away (`ingest --identity plain`) for the run where you want to see where things came from.
+
+The salt is why a `dir=` cannot be worked back into a path by somebody holding one keeper: photo paths are close to the worst input for a dictionary attack — a username plus ordinary words like `Pictures`, `Dropbox`, `2024` confirms a candidate — and salted, reversing one requires having your database. Which is why plain `photo-collect stats` does not print it: that output is exactly what gets pasted into a bug report beside the JPEG it is about, and the digest hides a path only while the salt is somewhere else. `photo-collect stats --show-salt` prints it, because there does have to be one place to back it up from. Losing it is not losing photos: every source looks new, every `sha=` still matches, and one pass of reads (no decode, no encode, no model call) rewrites the digests that no longer resolve. Moving or renaming the share costs the same pass — that tax is accepted rather than papered over. Both recoveries are the `rebuild` pass this tool is working toward, and it is not built yet, so until it lands a lost salt or a moved share means every `dir=` simply stops resolving.
+
+Whichever form a file was written in is told by the keys inside it, never by what config currently says, so changing `[output] identity` moves the library forward lazily: files keep what they say until they are rewritten for a reason that already existed. Worth knowing which rewrites those are — a caption pass merges into the packet already in the file, so `--describe` never adopts a newly configured form, while `--re-ask` re-encodes from the source and does. That is also why the default is the form that loosens for free and not the one that tightens for free — `name` today can become `plain` next year without touching a file, and `plain` today is already inside every JPEG you wrote, and inside every one you mailed.
+
+**The manifest still holds more.** Occasion names, the `landmark` hint, and the record of what was excluded and why live in `db.sqlite3` and not in the JPEGs, so the manifest is not disposable today. It is on its way to being a copy of what the files say rather than the only place the facts live, and until that is finished `photo-collect check` is the command that compares the two. Two values live only in the manifest and can be rebuilt by nothing: the salt, and the payload version beside it — which is why `stats` reports both, the salt only when asked.
 
 ## Occasions: the days the capture times already spell
 

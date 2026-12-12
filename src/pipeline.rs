@@ -133,6 +133,10 @@ struct Ctx<'a> {
   /// What the operator considers a bad photo: the excluded question ids and the
   /// thresholds. Built once per run, because `classify` and `reasons` must agree.
   criteria: decide::Criteria,
+  /// The library's salt, read once from `meta` at startup rather than minted per
+  /// file: a run that minted its own would write digests that no other run can
+  /// reproduce, which is the one thing a salt is not allowed to do.
+  salt: &'a str,
 }
 
 /// Where a photo's JPEG is. The folder a file is in *is* the human's answer
@@ -472,6 +476,10 @@ pub fn run(
   }
 
   let manifest = Manifest::open(state_path)?;
+  // The salt every `dir=` digest is mixed with, read once for the whole run: a
+  // worker that minted its own would write digests no later run can reproduce,
+  // which is the one thing a salt is not allowed to do.
+  let salt = manifest.library()?.salt;
   // Settle what the folders say before working out what needs doing.
   // Otherwise a photo moved into `final/` still looks like a placed row whose
   // file is missing, and gets written a second time into the folder the row
@@ -670,6 +678,7 @@ pub fn run(
     let review_dir = dirs.review_dir.clone();
     let exclude_dir = dirs.exclude_dir.clone();
     let errors_dir = dirs.errors_dir.clone();
+    let salt = salt.clone();
     handles.push(std::thread::spawn(move || {
             let ctx = Ctx {
                 cfg: &cfg,
@@ -684,6 +693,7 @@ pub fn run(
                 claimed: &claimed,
                 no_decide: opts.no_decide,
                 criteria: cfg.model.criteria(),
+                salt: &salt,
             };
             loop {
                 let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -909,18 +919,6 @@ fn process_file(f: &Found, ctx: &Ctx<'_>) {
   }
 }
 
-/// Lowercase hex. `sha2` 0.11's digest is a plain byte array with no `LowerHex`,
-/// and a two-push loop beats a `hex` dependency for one 32-byte digest.
-fn hex(bytes: &[u8]) -> String {
-  const DIGITS: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(bytes.len() * 2);
-  for b in bytes {
-    out.push(DIGITS[(b >> 4) as usize] as char);
-    out.push(DIGITS[(b & 0x0f) as usize] as char);
-  }
-  out
-}
-
 /// One file, start to finish. The output from a previous ingest is removed only
 /// after this attempt succeeds; deleting it up front would mean a transient
 /// failure (a share that blinked, a server that is down) costs us a photo we
@@ -975,7 +973,7 @@ fn process_one(
 
   let bytes = std::fs::read(&f.path)
     .with_context(|| format!("reading {}", f.path.display()))?;
-  let sha = hex(&Sha256::digest(&bytes));
+  let sha = provenance::hex(&Sha256::digest(&bytes));
 
   // Exact-duplicate check. The hash is reserved under the lock so two
   // workers can never both claim the same bytes. The index has an entry for
@@ -1096,10 +1094,11 @@ fn process_one(
       Some(phash_hex.clone())
     },
     taken: Some(taken_at.clone()),
-    // Step 2 gives the identity its form — `[output] identity`, and the salt that
-    // `dir=` is digested with. Until it lands, a file carries content-only
-    // identity, which is the safe direction to be in: the reader keys on which
-    // lines are present, so a file stamped today is never misread tomorrow.
+    // `[output] identity` says how, the manifest's salt says how privately, and
+    // `f.path` is already the canonical spelling `roots()` settled on — the same
+    // string the row is keyed by, which is what lets a `plain` `src=` and a
+    // `name` `dir=` be two renderings of one path rather than two paths.
+    identity: ctx.cfg.output.identity.identity(ctx.salt, &f.path),
     ..Default::default()
   };
 
@@ -1340,6 +1339,7 @@ mod tests {
   use super::*;
   use crate::config::{Paths, Workers};
   use crate::manifest::Listing;
+  use crate::provenance::{dir_digest, Identity, IdentityForm};
 
   /// Makes one temp dir per call, so no two tests can share a tree.
   static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
@@ -2568,9 +2568,106 @@ mod tests {
     // Nothing decided this photo, so the file carries no answer — which is a
     // legitimate keeper and not a broken one.
     assert_eq!(prov.answers, None);
-    // The source path is not in the file yet: that is the identity form's to add,
-    // and reading it back keys on which lines are present, so it can.
-    assert_eq!(prov.identity, provenance::Identity::Content);
+    // The default form: the basename in the clear, its folder as a digest of the
+    // canonical spelling `roots()` produced — the same string `row.src_path` is.
+    assert_eq!(
+      prov.identity,
+      Identity::Name {
+        dir: dir_digest(&salt_of(&fx.db), &fx.s.to_string_lossy()),
+        name: "a.jpg".into(),
+      }
+    );
+  }
+
+  /// The library's salt: the other half of every `dir=` digest, and the reason
+  /// two runs of this binary over one folder agree with each other and nobody
+  /// else does.
+  fn salt_of(db: &Path) -> String {
+    Manifest::open(db).unwrap().library().unwrap().salt
+  }
+
+  /// What the JPEG says about where it came from, read back off disk.
+  fn prov_of(fx: &Fixture, name: &str) -> provenance::Provenance {
+    let bytes = std::fs::read(out_path_of(fx, name)).unwrap();
+    provenance::from_exif(&bytes)
+      .unwrap()
+      .expect("the output carries a packet")
+  }
+
+  /// What the config names is what `exiftool` shows, and nothing more: one form
+  /// per file, chosen when the file is written.
+  ///
+  /// The `sha=` is asserted across all three too, because that is the field that
+  /// makes the other two optional — three files written under three forms of
+  /// identity are still provably the same photo.
+  #[test]
+  fn each_identity_form_reaches_the_jpeg_written_under_it() {
+    let mut sha = None;
+    for form in
+      [IdentityForm::Plain, IdentityForm::Name, IdentityForm::None]
+    {
+      let fx = Fixture::new(&format!("identity-{}", form.as_str()));
+      make_jpeg(&fx.s.join("DSC_0412.jpg"), 0);
+      let mut cfg = fx.config();
+      cfg.output.identity = form;
+      run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+
+      let prov = prov_of(&fx, "DSC_0412.jpg");
+      let expected = match form {
+        IdentityForm::Plain => Identity::Plain(
+          fx.s.join("DSC_0412.jpg").to_string_lossy().into_owned(),
+        ),
+        IdentityForm::Name => Identity::Name {
+          dir: dir_digest(&salt_of(&fx.db), &fx.s.to_string_lossy()),
+          name: "DSC_0412.jpg".into(),
+        },
+        IdentityForm::None => Identity::Content,
+      };
+      assert_eq!(prov.identity, expected, "`{}` mode", form.as_str());
+      // Content is recorded whichever form the identity took, which is what
+      // makes those forms a convenience rather than a record: three files
+      // written under three different ideas of identity are the same photo.
+      let this = prov.sha256.expect("`sha=` is always on");
+      match sha.clone() {
+        None => sha = Some(this),
+        Some(first) => {
+          assert_eq!(first, this, "three forms, one photo")
+        }
+      }
+    }
+  }
+
+  /// A root spelled two ways is one root, and one digest.
+  ///
+  /// `roots()` canonicalizes once and the walk builds every path underneath that
+  /// spelling, so `--source /tmp/x/s/./../s` keys the same rows and stamps the
+  /// same `dir=` as the plain spelling. Digesting a freshly canonicalized path
+  /// instead of trusting `roots()` is how two runs end up disagreeing about where
+  /// a photo came from on macOS, where `/var` and `/private/var` are one folder
+  /// with two spellings.
+  #[test]
+  fn a_root_spelled_two_ways_digests_to_one_dir() {
+    let fx = Fixture::new("identity-spelling");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let mut cfg = fx.config();
+    cfg.paths.sources =
+      vec![fx.s.join(".").join("..").join(fx.s.file_name().unwrap())];
+    run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+
+    // The row is keyed canonically — which is what `key` above has always
+    // assumed — and the file agrees with the row rather than with the flag.
+    assert!(Manifest::open(&fx.db)
+      .unwrap()
+      .get(&key(&fx, "a.jpg"))
+      .unwrap()
+      .is_some());
+    assert_eq!(
+      prov_of(&fx, "a.jpg").identity,
+      Identity::Name {
+        dir: dir_digest(&salt_of(&fx.db), &fx.s.to_string_lossy()),
+        name: "a.jpg".into(),
+      }
+    );
   }
 
   /// Both places a JPEG is written get stamped, including the copy left in the
@@ -2605,7 +2702,7 @@ mod tests {
     // the next run recognise the photo without reading it again.
     let mut hasher = Sha256::new();
     hasher.update(&std::fs::read(fx.s.join("a.jpg")).unwrap());
-    let source = hex(&hasher.finalize());
+    let source = provenance::hex(&hasher.finalize());
     assert_eq!(prov.sha256.as_deref(), Some(source.as_str()));
     assert!(
       prov.phash.is_some(),

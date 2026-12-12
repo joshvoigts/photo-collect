@@ -23,11 +23,30 @@
 //! the request body, and half the payload does not exist yet when it runs.
 
 use crate::naming;
-use anyhow::{bail, Context as _, Error, Result};
+use anyhow::{anyhow, bail, Context as _, Error, Result};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fmt::{self, Display, Formatter};
 use std::io::Cursor;
 use std::ops::Range;
+use std::path::Path;
+use std::result::Result as StdResult;
+use std::str::FromStr;
+
+/// Lowercase hex, the spelling every digest in this tool takes: the source sha
+/// that keys a manifest row and the `dir=` digest written beside it. `sha2`
+/// 0.11's digest is a plain byte array with no `LowerHex`, and a two-push loop
+/// beats a `hex` dependency.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+  const DIGITS: &[u8; 16] = b"0123456789abcdef";
+  let mut out = String::with_capacity(bytes.len() * 2);
+  for b in bytes {
+    out.push(DIGITS[(b >> 4) as usize] as char);
+    out.push(DIGITS[(b & 0x0f) as usize] as char);
+  }
+  out
+}
 
 /// The payload version, written as `pc=`.
 ///
@@ -100,13 +119,6 @@ const UNICODE_CHARSET: &[u8; 8] = b"UNICODE\0";
 /// time one is rewritten for a reason that already existed. Without that rule a
 /// config key would silently decide how to read files that disagree with it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-// `Content` is what the pipeline writes today, which is the safe direction to be
-// in: it claims nothing, so a file stamped before the identity form exists is never
-// misread by it. The other two are reached only through `parse` for now, and the
-// work that gives the pipeline one is the step the plan says must land *with* the
-// writer — the form is baked into every file, so choosing it later means rewriting
-// a library to change it.
-#[allow(dead_code)]
 pub enum Identity {
   /// `src=<path>`: whole, as `roots()` canonicalized it.
   Plain(String),
@@ -117,6 +129,151 @@ pub enum Identity {
   /// The `none` mode: identity is content only, so `sha=` is the whole handle.
   #[default]
   Content,
+}
+
+/// `[output] identity`, and `--identity`: which of the three forms a *newly
+/// stamped* file is written in.
+///
+/// The one decision in this plan that cannot be revised without rewriting files,
+/// which is why the conservative form is the default. The two directions are not
+/// equally expensive: `Name` → `Plain` later costs nothing, because `rebuild` plus
+/// a mounted source tree turns every digest back into a path without reading a
+/// file, and anything written after that carries whatever is configured now.
+/// `Plain` → `Name` does not undo itself — the paths are already inside every
+/// JPEG, and the ones mailed out in spring are still mailed. (`rebuild` is step
+/// 6's and unbuilt, so today the loose direction is the only one that has a route.)
+///
+/// It decides what gets *written*, and nothing else: reading a file keys on which
+/// lines are present, so a library stamped under one form reads correctly under
+/// any other. Worth knowing which writes those are: a caption pass merges into the
+/// packet it found rather than replacing it, so `--describe` never adopts a newly
+/// configured form. Tightening a library means a re-encode — `--re-ask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(try_from = "String")]
+pub enum IdentityForm {
+  /// The whole path, as `roots()` canonicalized it. The most debuggable and the
+  /// least private.
+  Plain,
+  /// The basename in the clear and its parent directory as `dir=<digest>`: a
+  /// handle a human can still `find` for, while the tree that carries other
+  /// people's names and folder habits becomes sixteen hex digits.
+  #[default]
+  Name,
+  /// Neither. Identity is content only, which is perfect for matching and useless
+  /// for remembering — the form for a library you publish.
+  None,
+}
+
+impl IdentityForm {
+  /// All three, which is what the error naming them is built from.
+  const ALL: [IdentityForm; 3] =
+    [IdentityForm::Plain, IdentityForm::Name, IdentityForm::None];
+
+  /// The word this form is spelled with: in config, in `--identity`, in `stats`,
+  /// and in the sentence that refuses anything else.
+  pub fn as_str(self) -> &'static str {
+    match self {
+      IdentityForm::Plain => "plain",
+      IdentityForm::Name => "name",
+      IdentityForm::None => "none",
+    }
+  }
+
+  /// The three words, in order — the whole of what was possible, for the error
+  /// that says a fourth is not.
+  fn names() -> String {
+    Self::ALL
+      .iter()
+      .map(|form| form.as_str())
+      .collect::<Vec<_>>()
+      .join(", ")
+  }
+
+  /// How `source` — a path in the canonical spelling `roots()` produced, which is
+  /// also what the manifest keys its row with — is named inside a file, given the
+  /// library's salt.
+  ///
+  /// Canonicalizing again here would be the bug: macOS rewrites `/var` and `/home`
+  /// to their firmlink spellings, so a second `canonicalize` could disagree with
+  /// the first and every digest would mismatch on every run. One spelling, from
+  /// one place.
+  pub fn identity(self, salt: &str, source: &Path) -> Identity {
+    match self {
+      IdentityForm::Plain => {
+        Identity::Plain(source.to_string_lossy().into_owned())
+      }
+      // A path with no basename has no human-readable handle in it at all, and
+      // `Content` claims nothing rather than writing an empty `name=` — an
+      // absent field is an absent line, not an empty one.
+      IdentityForm::Name => match source.file_name() {
+        Some(name) => Identity::Name {
+          dir: source
+            .parent()
+            .map(|dir| dir_digest(salt, &dir.to_string_lossy()))
+            .unwrap_or_default(),
+          name: name.to_string_lossy().into_owned(),
+        },
+        None => Identity::Content,
+      },
+      IdentityForm::None => Identity::Content,
+    }
+  }
+}
+
+/// The one parser: `[output] identity` reaches it through serde's `try_from` and
+/// `--identity` through `str::parse`, so a fourth word is refused the same way
+/// whichever door it came in by.
+impl FromStr for IdentityForm {
+  type Err = Error;
+
+  fn from_str(word: &str) -> Result<Self> {
+    Self::ALL
+      .into_iter()
+      .find(|form| form.as_str() == word)
+      .ok_or_else(|| {
+        anyhow!(
+          "unknown identity form {word:?}: expected one of {}",
+          Self::names()
+        )
+      })
+  }
+}
+
+/// Config spells the form with the same word `as_str` returns, and reaches
+/// `FromStr` through it — so a fourth word in `config.toml` is refused by the
+/// same sentence as a fourth word on the command line.
+impl TryFrom<String> for IdentityForm {
+  type Error = Error;
+
+  fn try_from(word: String) -> StdResult<Self, Error> {
+    word.parse()
+  }
+}
+
+/// `dir=`: `sha256(salt ‖ canonical parent dir)`, first sixteen hex digits.
+///
+/// Over the absolute parent rather than the path relative to a configured root,
+/// for two reasons. A library's `sources` is a deep, hand-curated list — a
+/// per-event folder like `/photos/event-a`
+/// beside a per-person one like `/photos/source-b/Pictures` — so a root-relative
+/// digest would hash an empty string for most of the library and carry almost no
+/// discrimination; and it would make the meaning of a written file depend on how
+/// the config happens to slice the tree, which is a list that exists to be
+/// consolidated.
+///
+/// What that costs is a remount tax: moving or renaming the share changes every
+/// digest. The bill is bounded and paid once per move — the cascade resolves it
+/// by `sha=`, so it is one pass of reads, no decode, no encode, no model call.
+/// That pass is step 6's and does not exist yet, so today the tax is not
+/// deferrable at all: a remount leaves every digest simply unresolved.
+pub(crate) fn dir_digest(salt: &str, parent: &str) -> String {
+  let mut hasher = Sha256::new();
+  hasher.update(salt.as_bytes());
+  hasher.update(parent.as_bytes());
+  let digest = hasher.finalize();
+  // 8 of the 32 bytes: enough that a birthday collision needs billions of
+  // directories, short enough to stay legible in `exiftool` output beside it.
+  hex(&digest[..8])
 }
 
 /// What a stamped JPEG says about the photo it came from.
@@ -1146,6 +1303,60 @@ mod tests {
     for p in [&plain, &named, &content] {
       let stamped = stamp_of(p, &real_jpeg(48));
       assert_eq!(from_exif(&stamped).unwrap().as_ref(), Some(p));
+    }
+  }
+
+  /// One source, three forms, and an argument about which half of the path each
+  /// of them hides.
+  #[test]
+  fn the_three_forms_of_one_source() {
+    let salt = "9f2c8ab13c4d5e6f";
+    let zoo =
+      "/photos/event-b";
+    let ann = "/photos/source-b/Pictures";
+    // Two sources in one folder: the basename is the only thing that differs,
+    // which is exactly why the basename is the part left in the clear.
+    let one = Path::new(zoo).join("DSC_0412.CR3");
+    let two = Path::new(zoo).join("DSC_0413.CR3");
+
+    assert_eq!(
+      IdentityForm::Plain.identity(salt, &one),
+      Identity::Plain(format!("{zoo}/DSC_0412.CR3")),
+      "`plain` is the whole path, and the whole tree with it"
+    );
+    assert_eq!(
+      IdentityForm::None.identity(salt, &one),
+      Identity::Content,
+      "`none` claims nothing at all"
+    );
+
+    let Identity::Name { dir, name } =
+      IdentityForm::Name.identity(salt, &one)
+    else {
+      panic!("`name` writes the `name` form");
+    };
+    assert_eq!(name, "DSC_0412.CR3", "a handle you can `find` for");
+    assert_eq!(dir, dir_digest(salt, zoo));
+    let Identity::Name { dir: same, .. } =
+      IdentityForm::Name.identity(salt, &two)
+    else {
+      panic!("`name` writes the `name` form");
+    };
+    assert_eq!(
+      dir, same,
+      "and every photo in one folder carries one digest, because the digest is \
+       of the folder and not of the file"
+    );
+    assert_ne!(
+      dir,
+      dir_digest(salt, ann),
+      "two folders are two digests, so a `dir=` still groups by tree"
+    );
+    for secret in ["Alan", "Ann", "ExampleLocation", "2008", "mnt"] {
+      assert!(
+        !dir.contains(secret),
+        "the digest is not a spelling of {secret}"
+      );
     }
   }
 
