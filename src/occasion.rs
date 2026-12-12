@@ -806,9 +806,7 @@ fn date_and_clock(stamp: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::manifest::{
-    Listing, Manifest, Record, STATUS_EXCLUDED, STATUS_PLACED,
-  };
+  use crate::manifest::{Listing, Manifest, Record, Status};
   use crate::model::FakeWriter;
   use std::path::Path;
   use std::sync::Mutex;
@@ -858,7 +856,7 @@ mod tests {
   ) {
     m.upsert(&Record {
       src_path: src.into(),
-      status: STATUS_PLACED.into(),
+      status: Status::Placed,
       taken_at: Some(taken_at.into()),
       mtime_ns,
       out_path: Some(format!("/out/final/{taken_at}.jpg")),
@@ -1109,7 +1107,7 @@ mod tests {
     let (s, t, ns) = shot("/p/2.jpg", b + 1200);
     m.upsert(&Record {
       src_path: s,
-      status: STATUS_PLACED.into(),
+      status: Status::Placed,
       taken_at: Some(t),
       mtime_ns: ns,
       ..Default::default()
@@ -1180,7 +1178,7 @@ mod tests {
 
     m.set_state(
       "/p/2.jpg",
-      STATUS_EXCLUDED,
+      Status::Excluded,
       Some("exclude"),
       "/out/exclude/20240615-132000.jpg",
     )
@@ -1199,7 +1197,7 @@ mod tests {
     for src in ["/p/3.jpg", "/p/4.jpg", "/p/5.jpg"] {
       m.set_state(
         src,
-        STATUS_EXCLUDED,
+        Status::Excluded,
         Some("exclude"),
         "/out/exclude/x.jpg",
       )
@@ -1221,14 +1219,14 @@ mod tests {
     };
     m.upsert(&Record {
       src_path: "/p/undated.jpg".into(),
-      status: STATUS_PLACED.into(),
+      status: Status::Placed,
       taken_at: None,
       ..Default::default()
     })
     .unwrap();
     m.upsert(&Record {
       src_path: "/p/junk.jpg".into(),
-      status: STATUS_PLACED.into(),
+      status: Status::Placed,
       taken_at: Some("sometime in june".into()),
       ..Default::default()
     })
@@ -1452,7 +1450,7 @@ mod tests {
       let (s, t, ns) = shot(&src, start + i as i64 * 600);
       m.upsert(&Record {
         src_path: s,
-        status: STATUS_PLACED.into(),
+        status: Status::Placed,
         taken_at: Some(t.clone()),
         mtime_ns: ns,
         out_path: Some(format!("/out/final/{t}.jpg")),
@@ -2027,7 +2025,7 @@ mod tests {
       let (s, t, ns) = shot(&src, b + i as i64 * 600);
       m.upsert(&Record {
         src_path: s,
-        status: STATUS_PLACED.into(),
+        status: Status::Placed,
         taken_at: Some(t.clone()),
         mtime_ns: ns,
         out_path: Some(format!("/out/final/{t}.jpg")),

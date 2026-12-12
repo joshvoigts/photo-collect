@@ -32,9 +32,7 @@
 
 use crate::config::Config;
 use crate::decide::{self, Answers, Criteria, Decision};
-use crate::manifest::{
-  DecisionRow, Manifest, SessionLabel, STATUS_ERROR, STATUS_EXCLUDED,
-};
+use crate::manifest::{DecisionRow, Manifest, SessionLabel, Status};
 use crate::naming;
 use crate::provenance::{self, Identity, IdentityForm};
 use anyhow::{Context, Error, Result};
@@ -127,10 +125,12 @@ pub fn write(cfg: &Config, manifest: &Manifest) -> Result<Pass> {
   let labels = manifest.session_labels()?;
   let excluded = rows
     .iter()
-    .filter(|row| row.status == STATUS_EXCLUDED)
+    .filter(|row| row.status == Status::Excluded)
     .count();
-  let errored =
-    rows.iter().filter(|row| row.status == STATUS_ERROR).count();
+  let errored = rows
+    .iter()
+    .filter(|row| row.status == Status::Error)
+    .count();
   // Counted apart, and counted the way `name_counts` counts them, because one is a
   // human's answer and the other is a guess nobody has read: they must never add up
   // to a number that reads like finished work.
@@ -280,7 +280,7 @@ fn decisions(
     let reason = reason(row, criteria);
     out.push_str(
       &[
-        cell(Some(&row.status)),
+        cell(Some(row.status.as_str())),
         cell(row.sha256.as_deref()),
         cell(row.phash.as_deref()),
         cell(Some(&identity)),
@@ -388,7 +388,7 @@ fn identity_of(
 /// - **No decision and no error** leaves nobody on record, and there is left one
 ///   candidate: a hand, moving a row the model had never answered for.
 fn reason(row: &DecisionRow, criteria: &Criteria) -> String {
-  if row.status == STATUS_ERROR {
+  if row.status == Status::Error {
     return row
       .error
       .as_deref()
@@ -515,7 +515,7 @@ fn secs_from_recorded(text: &str) -> Option<i64> {
 /// know.
 #[derive(Debug, Clone)]
 pub struct Line {
-  pub status: String,
+  pub status: Status,
   pub sha256: Option<String>,
   pub phash: Option<String>,
   /// The `identity` cell verbatim — `src=…`, `dir=…;name=…`, or empty — because
@@ -539,28 +539,35 @@ pub struct Line {
 /// and the records, and a library that was never exported has simply lost more of
 /// itself — which the rebuild's own counts say out loud.
 pub fn read_decisions(path: &Path) -> Result<Vec<Line>> {
-  let rows = read_rows(path, DECISION_COLUMNS)?;
-  Ok(
-    rows
-      .into_iter()
-      .filter_map(|cells| {
-        let mut cells = cells.into_iter();
-        let mut next = || cells.next().unwrap_or_default();
-        let status = next();
-        if status.is_empty() {
-          return None;
-        }
-        Some(Line {
-          sha256: cell_opt(next()),
-          phash: cell_opt(next()),
-          identity: next(),
-          reason: cell_opt(next()),
-          recorded: secs_from_recorded(&next()),
-          status,
-        })
-      })
-      .collect(),
-  )
+  let mut lines = Vec::new();
+  for cells in read_rows(path, DECISION_COLUMNS)? {
+    let mut cells = cells.into_iter();
+    let mut next = || cells.next().unwrap_or_default();
+    let word = next();
+    if word.is_empty() {
+      continue;
+    }
+    // A status this build has no name for fails the read rather than skipping
+    // the line. `decisions.tsv` is the only place an exclusion whose JPEG is
+    // gone still exists, so dropping a line is how a rebuild prints a cheerful
+    // count while having quietly restored less of the library than it was
+    // handed. The message names the file, because the file is what to fix.
+    let status: Status = word.parse().with_context(|| {
+      format!(
+        "{} holds a decision this build cannot read",
+        path.display()
+      )
+    })?;
+    lines.push(Line {
+      sha256: cell_opt(next()),
+      phash: cell_opt(next()),
+      identity: next(),
+      reason: cell_opt(next()),
+      recorded: secs_from_recorded(&next()),
+      status,
+    });
+  }
+  Ok(lines)
 }
 
 /// Read `occasions.tsv` back: the labels nothing else remembers.
@@ -674,7 +681,7 @@ mod tests {
   use super::*;
   use crate::config::Paths;
   use crate::decide::Answers;
-  use crate::manifest::{Record, STATUS_DUP_EXACT, STATUS_PLACED};
+  use crate::manifest::{Record, Status};
   use crate::provenance::dir_digest;
   use std::fs::Permissions;
 
@@ -682,10 +689,10 @@ mod tests {
     Criteria::new(vec!["blur".into()], 0.35, 0.65)
   }
 
-  fn row(status: &str, src: &str) -> DecisionRow {
+  fn row(status: Status, src: &str) -> DecisionRow {
     DecisionRow {
       src_path: src.into(),
-      status: status.into(),
+      status,
       sha256: Some("a".repeat(64)),
       phash: Some("deadbeefdeadbeef".into()),
       ingested_at: 1_720_967_422,
@@ -700,14 +707,14 @@ mod tests {
   fn the_export_selects_exclusions_and_errors_only() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
     for (status, src) in [
-      (STATUS_EXCLUDED, "/x/blur.jpg"),
-      (STATUS_ERROR, "/x/broke.jpg"),
-      (STATUS_PLACED, "/x/keeper.jpg"),
-      (STATUS_DUP_EXACT, "/x/copy.jpg"),
+      (Status::Excluded, "/x/blur.jpg"),
+      (Status::Error, "/x/broke.jpg"),
+      (Status::Placed, "/x/keeper.jpg"),
+      (Status::DupExact, "/x/copy.jpg"),
     ] {
       m.upsert(&Record {
         src_path: src.into(),
-        status: status.into(),
+        status,
         sha256: Some(format!("sha-of-{src}")),
         ..Default::default()
       })
@@ -736,7 +743,7 @@ mod tests {
     for src in ["/x/c.jpg", "/x/a.jpg", "/x/b.jpg"] {
       m.upsert(&Record {
         src_path: src.into(),
-        status: STATUS_EXCLUDED.into(),
+        status: Status::Excluded,
         ..Default::default()
       })
       .unwrap();
@@ -762,8 +769,8 @@ mod tests {
   fn every_line_is_six_columns_under_one_header() {
     let text = decisions(
       &[
-        row(STATUS_EXCLUDED, "/x/blur.jpg"),
-        row(STATUS_ERROR, "/x/broke.jpg"),
+        row(Status::Excluded, "/x/blur.jpg"),
+        row(Status::Error, "/x/broke.jpg"),
       ],
       IdentityForm::None,
       "salt",
@@ -784,7 +791,7 @@ mod tests {
   fn the_identity_column_follows_the_configured_mode() {
     let one = |form: IdentityForm| {
       let text = decisions(
-        &[row(STATUS_EXCLUDED, "/photos/source-b/Pictures/DSC_1.CR3")],
+        &[row(Status::Excluded, "/photos/source-b/Pictures/DSC_1.CR3")],
         form,
         "salt",
         &criteria(),
@@ -825,20 +832,20 @@ mod tests {
     let c = criteria();
 
     // The model: the questions behind it, spelled exactly as `review` spells them.
-    let mut model = row(STATUS_EXCLUDED, "/x/a.jpg");
+    let mut model = row(Status::Excluded, "/x/a.jpg");
     model.decision = Some("exclude".into());
     model.answers = Some(answers.to_json());
     assert_eq!(reason(&model, &c), "exclude(blur)");
 
     // A hand. `decision` still says `keep` because moving the file does not rewrite
     // the model's opinion, and a reader must not be left to guess who disagreed.
-    let mut vetoed = row(STATUS_EXCLUDED, "/x/b.jpg");
+    let mut vetoed = row(Status::Excluded, "/x/b.jpg");
     vetoed.decision = Some("keep".into());
     vetoed.answers = Some(answers.to_json());
     assert_eq!(reason(&vetoed, &c), "keep by hand");
 
     // The size floor: no decision, and the rule's own words in `error`.
-    let mut floor = row(STATUS_EXCLUDED, "/x/c.jpg");
+    let mut floor = row(Status::Excluded, "/x/c.jpg");
     floor.error = Some("too small: 600x800".into());
     assert_eq!(reason(&floor, &c), "too small: 600x800");
 
@@ -846,12 +853,12 @@ mod tests {
     // difference between these two last cases is one column, and it is the column
     // that says whether a rule or a person moved the file.
     assert_eq!(
-      reason(&row(STATUS_EXCLUDED, "/x/e.jpg"), &c),
+      reason(&row(Status::Excluded, "/x/e.jpg"), &c),
       "excluded by hand"
     );
 
     // A failure, whose leftover decision is a different attempt's answer.
-    let mut failed = row(STATUS_ERROR, "/x/d.jpg");
+    let mut failed = row(Status::Error, "/x/d.jpg");
     failed.decision = Some("keep".into());
     failed.error = Some("model request failed: 500".into());
     assert_eq!(reason(&failed, &c), "model request failed: 500");
@@ -869,19 +876,19 @@ mod tests {
 
     // The model's word survives without the numbers behind it. `by hand` here would
     // be a different photo's history, and the wrong one.
-    let mut unasked = row(STATUS_EXCLUDED, "/x/f.jpg");
+    let mut unasked = row(Status::Excluded, "/x/f.jpg");
     unasked.decision = Some("exclude".into());
     assert_eq!(reason(&unasked, &c), "exclude");
 
     // A hand that moved a photo the model never answered for: `decision` is the
     // hand's own, so it is spelled as one.
-    let mut dragged = row(STATUS_EXCLUDED, "/x/g.jpg");
+    let mut dragged = row(Status::Excluded, "/x/g.jpg");
     dragged.decision = Some("keep".into());
     assert_eq!(reason(&dragged, &c), "keep by hand");
 
     // Unreadable JSON is the same case as no JSON: nothing to spell out, and no
     // license to guess.
-    let mut corrupt = row(STATUS_EXCLUDED, "/x/h.jpg");
+    let mut corrupt = row(Status::Excluded, "/x/h.jpg");
     corrupt.decision = Some("exclude".into());
     corrupt.answers = Some("{not json".into());
     assert_eq!(reason(&corrupt, &c), "exclude");
@@ -892,7 +899,7 @@ mod tests {
   /// does, because under `plain` that cell is a path a human will `find` with.
   #[test]
   fn a_cell_holds_no_tab_and_no_newline_but_keeps_its_spaces() {
-    let mut row = row(STATUS_ERROR, "/x/a.jpg");
+    let mut row = row(Status::Error, "/x/a.jpg");
     row.error = Some("server said:\r\tno".into());
     let line =
       decisions(&[row], IdentityForm::Plain, "s", &criteria());
@@ -1131,7 +1138,7 @@ mod tests {
     let rows = vec![
       DecisionRow {
         src_path: "/photos/source-b/blurry.jpg".into(),
-        status: STATUS_EXCLUDED.into(),
+        status: Status::Excluded,
         sha256: Some("a".repeat(64)),
         phash: Some("a1b2c3d4e5f60708".into()),
         decision: Some("exclude".into()),
@@ -1141,7 +1148,7 @@ mod tests {
       },
       DecisionRow {
         src_path: "/photos/source-a/broke.jpg".into(),
-        status: STATUS_ERROR.into(),
+        status: Status::Error,
         sha256: Some("b".repeat(64)),
         phash: None,
         decision: None,
@@ -1164,7 +1171,7 @@ mod tests {
       2,
       "the header and the comment are not rows"
     );
-    assert_eq!(back[0].status, STATUS_EXCLUDED);
+    assert_eq!(back[0].status, Status::Excluded);
     assert_eq!(
       back[0].sha256.as_deref(),
       Some("a".repeat(64).as_str())
@@ -1175,7 +1182,7 @@ mod tests {
       "and a phash with digits a parser could mistake for a number stays a string"
     );
     assert_eq!(back[0].recorded, Some(1_720_000_000));
-    assert_eq!(back[1].status, STATUS_ERROR);
+    assert_eq!(back[1].status, Status::Error);
     assert_eq!(
       back[1].reason.as_deref(),
       Some("model unreachable"),
@@ -1218,6 +1225,30 @@ mod tests {
     assert_eq!(rows[0].name.as_deref(), Some("Sample wedding"));
     assert!(rows[0].suggested.is_none());
     assert!(rows[0].confirmed_at.is_some());
+  }
+
+  /// A record line whose status nobody can name fails the read rather than
+  /// skipping itself.
+  ///
+  /// `decisions.tsv` is the only copy of an exclusion whose JPEG has since been
+  /// emptied out of `exclude/`, so a line dropped for convenience is a decision
+  /// lost while `rebuild` prints a cheerful count — the failure mode this file
+  /// exists to avoid, and the reason the reader is allowed to be strict.
+  #[test]
+  fn a_record_line_with_an_unknown_status_refuses_to_be_read() {
+    let dir = Scratch::new("bad-status");
+    let path = dir.0.join("decisions.tsv");
+    std::fs::write(
+      &path,
+      format!(
+        "{DECISION_COLUMNS}\nexcluded\tsrc-sha\tphash\tsrc=/x/a.jpg\tblur\t2024-07-14T14:30:22Z\n\
+         shelved\tsrc-sha-2\tphash2\tsrc=/x/b.jpg\tfrom a newer build\t2024-07-15T14:30:22Z\n"
+      ),
+    )
+    .unwrap();
+    let error = format!("{:#}", read_decisions(&path).unwrap_err());
+    assert!(error.contains("shelved"), "{error}");
+    assert!(error.contains("decisions.tsv"), "{error}");
   }
 
   /// A record that does not exist is an empty list rather than an error: a library

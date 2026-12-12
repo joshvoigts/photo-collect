@@ -33,10 +33,7 @@
 //! hash, with no encode and no model call. That is the difference between a cache and
 //! a record, and it is why giving a name up is a degradation rather than a hole.
 
-use crate::manifest::{
-  ClusterRow, Manifest, STATUS_DUP_EXACT, STATUS_DUP_NEAR,
-  STATUS_EXCLUDED, STATUS_PLACED,
-};
+use crate::manifest::{ClusterRow, Manifest, Status};
 use crate::provenance::{self, Identity, IdentityForm, Reading};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -179,7 +176,7 @@ pub fn refresh(
   // Where the chains that led nowhere stopped, deduplicated, because three hundred
   // duplicates of one retired keeper is one finding and not three hundred.
   let mut dead_ends: HashSet<&str> = HashSet::new();
-  for row in rows.iter().filter(|row| is_duplicate(&row.status)) {
+  for row in rows.iter().filter(|row| is_duplicate(row.status)) {
     match dest_of(&row.src_path, &by_path, &mut known) {
       Dest::Keeper(keeper) => {
         clusters.entry(keeper).or_default().push(row)
@@ -278,8 +275,8 @@ struct Seed {
 /// `near = "keep"`: a near-duplicate kept under that policy is a placed row that
 /// happens to have a `near_of`, so it names itself and is listed nowhere. Naming it
 /// on two files would create two claims about who owns it.
-fn is_duplicate(status: &str) -> bool {
-  status == STATUS_DUP_EXACT || status == STATUS_DUP_NEAR
+fn is_duplicate(status: Status) -> bool {
+  matches!(status, Status::DupExact | Status::DupNear)
 }
 
 /// Where a duplicate's chain leads.
@@ -309,7 +306,7 @@ enum Dest<'a> {
 fn is_keeper(row: Option<&ClusterRow>) -> bool {
   let Some(row) = row else { return false };
   let chosen =
-    row.status == STATUS_PLACED || row.status == STATUS_EXCLUDED;
+    matches!(row.status, Status::Placed | Status::Excluded);
   chosen
     && row
       .out_path
@@ -590,7 +587,7 @@ fn write(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::manifest::{Record, STATUS_ERROR, STATUS_GONE};
+  use crate::manifest::{Record, Status};
   use crate::provenance::dir_digest;
   use sha2::{Digest, Sha256};
   use std::path::PathBuf;
@@ -688,13 +685,13 @@ mod tests {
       &self,
       src: &str,
       of: &str,
-      status: &str,
+      status: Status,
       dist: Option<i64>,
     ) {
       self.row(Record {
         src_path: src.into(),
         sha256: Some(sha_of(src)),
-        status: status.into(),
+        status,
         near_of: Some(of.into()),
         near_dist: dist,
         ..Default::default()
@@ -722,7 +719,7 @@ mod tests {
   fn placed(src: &str, out: &str) -> Record {
     Record {
       src_path: src.into(),
-      status: STATUS_PLACED.into(),
+      status: Status::Placed,
       sha256: Some(sha_of(src)),
       out_path: Some(out.into()),
       ..Default::default()
@@ -730,9 +727,9 @@ mod tests {
   }
 
   /// A row whose status has since moved, with everything else left alone.
-  fn restatus(m: &Manifest, src: &str, status: &str) {
+  fn restatus(m: &Manifest, src: &str, status: Status) {
     let mut row = m.get(src).unwrap().unwrap();
-    row.status = status.into();
+    row.status = status;
     m.upsert(&row).unwrap();
   }
 
@@ -745,7 +742,7 @@ mod tests {
     lib.row(placed("/l/a.jpg", &keeper.to_string_lossy()));
     for copy in ["b", "c", "d"] {
       let src = format!("/l/{copy}.jpg");
-      lib.dup(&src, "/l/a.jpg", STATUS_DUP_EXACT, None);
+      lib.dup(&src, "/l/a.jpg", Status::DupExact, None);
     }
 
     let pass = lib.run();
@@ -786,9 +783,9 @@ mod tests {
     let lib = Lib::new("chain");
     let keeper = lib.keeper("/l/a.jpg", "a.jpg");
     lib.row(placed("/l/a.jpg", &keeper.to_string_lossy()));
-    lib.dup("/l/b.jpg", "/l/a.jpg", STATUS_DUP_EXACT, None);
-    lib.dup("/l/c.jpg", "/l/b.jpg", STATUS_DUP_EXACT, None);
-    lib.dup("/l/d.jpg", "/l/c.jpg", STATUS_DUP_EXACT, None);
+    lib.dup("/l/b.jpg", "/l/a.jpg", Status::DupExact, None);
+    lib.dup("/l/c.jpg", "/l/b.jpg", Status::DupExact, None);
+    lib.dup("/l/d.jpg", "/l/c.jpg", Status::DupExact, None);
 
     lib.run();
 
@@ -811,10 +808,10 @@ mod tests {
     let lib = Lib::new("orphan");
     let keeper = lib.keeper("/l/a.jpg", "a.jpg");
     lib.row(placed("/l/a.jpg", &keeper.to_string_lossy()));
-    lib.dup("/l/b.jpg", "/l/a.jpg", STATUS_DUP_EXACT, None);
+    lib.dup("/l/b.jpg", "/l/a.jpg", Status::DupExact, None);
     // The source walked off the library: `mark_gone` retires the row, the JPEG stays
     // on disk, and nothing re-points the duplicate at anything else.
-    restatus(&lib.manifest, "/l/a.jpg", STATUS_GONE);
+    restatus(&lib.manifest, "/l/a.jpg", Status::Gone);
 
     let pass = lib.run();
     assert_eq!((pass.stamped, pass.orphaned), (0, 1));
@@ -822,7 +819,7 @@ mod tests {
 
     // Three duplicates of that one retired keeper is still one finding, because
     // three hundred would be a report nobody reads.
-    lib.dup("/l/c.jpg", "/l/b.jpg", STATUS_DUP_EXACT, None);
+    lib.dup("/l/c.jpg", "/l/b.jpg", Status::DupExact, None);
     assert_eq!(
       lib.run().orphaned,
       1,
@@ -837,7 +834,7 @@ mod tests {
     let lib = Lib::new("twice");
     let keeper = lib.keeper("/l/a.jpg", "a.jpg");
     lib.row(placed("/l/a.jpg", &keeper.to_string_lossy()));
-    lib.dup("/l/b.jpg", "/l/a.jpg", STATUS_DUP_EXACT, None);
+    lib.dup("/l/b.jpg", "/l/a.jpg", Status::DupExact, None);
 
     lib.run();
     let first = std::fs::read(&keeper).unwrap();
@@ -862,7 +859,7 @@ mod tests {
     lib.dup(
       "/l/one;two=three 4.jpg",
       "/l/a.jpg",
-      STATUS_DUP_EXACT,
+      Status::DupExact,
       None,
     );
 
@@ -892,7 +889,7 @@ mod tests {
     lib.row(placed("/l/a.jpg", &keeper.to_string_lossy()));
     for n in 0..20 {
       let src = format!("/l/{n:02}.jpg");
-      lib.dup(&src, "/l/a.jpg", STATUS_DUP_EXACT, None);
+      lib.dup(&src, "/l/a.jpg", Status::DupExact, None);
     }
 
     let pass = lib.run();
@@ -918,7 +915,7 @@ mod tests {
     let lib = Lib::new("near");
     let keeper = lib.keeper("/l/a.jpg", "a.jpg");
     lib.row(placed("/l/a.jpg", &keeper.to_string_lossy()));
-    lib.dup("/l/b.jpg", "/l/a.jpg", STATUS_DUP_NEAR, Some(3));
+    lib.dup("/l/b.jpg", "/l/a.jpg", Status::DupNear, Some(3));
 
     lib.run();
     let names = lib.names("a.jpg");
@@ -940,7 +937,7 @@ mod tests {
       near_dist: Some(2),
       ..placed("/l/b.jpg", &b.to_string_lossy())
     });
-    lib.dup("/l/c.jpg", "/l/b.jpg", STATUS_DUP_EXACT, None);
+    lib.dup("/l/c.jpg", "/l/b.jpg", Status::DupExact, None);
 
     lib.run();
 
@@ -959,10 +956,10 @@ mod tests {
     lib.dup(
       "/l/broken\nname.jpg",
       "/l/a.jpg",
-      STATUS_DUP_EXACT,
+      Status::DupExact,
       None,
     );
-    lib.dup("/l/ok.jpg", "/l/a.jpg", STATUS_DUP_EXACT, None);
+    lib.dup("/l/ok.jpg", "/l/a.jpg", Status::DupExact, None);
 
     let pass = lib.run();
     assert_eq!((pass.stamped, pass.unnamed), (1, 1));
@@ -986,10 +983,10 @@ mod tests {
     let lib = Lib::new("errored");
     let kept = lib.keeper("/l/a.jpg", "e.jpg");
     lib.row(Record {
-      status: STATUS_ERROR.into(),
+      status: Status::Error,
       ..placed("/l/a.jpg", &kept.to_string_lossy())
     });
-    lib.dup("/l/b.jpg", "/l/a.jpg", STATUS_DUP_EXACT, None);
+    lib.dup("/l/b.jpg", "/l/a.jpg", Status::DupExact, None);
 
     let pass = lib.run();
     assert_eq!((pass.stamped, pass.orphaned), (0, 1));
@@ -1003,10 +1000,10 @@ mod tests {
     let lib = Lib::new("excluded");
     let keeper = lib.keeper("/l/a.jpg", "x.jpg");
     lib.row(Record {
-      status: STATUS_EXCLUDED.into(),
+      status: Status::Excluded,
       ..placed("/l/a.jpg", &keeper.to_string_lossy())
     });
-    lib.dup("/l/b.jpg", "/l/a.jpg", STATUS_DUP_EXACT, None);
+    lib.dup("/l/b.jpg", "/l/a.jpg", Status::DupExact, None);
 
     assert_eq!(lib.run().stamped, 1);
     assert_eq!(lib.names("x.jpg").len(), 1);
@@ -1024,7 +1021,7 @@ mod tests {
     let bare = lib.out.join("n.jpg");
     std::fs::write(&bare, provenance::fake_jpeg()).unwrap();
     lib.row(placed("/l/n.jpg", &bare.to_string_lossy()));
-    lib.dup("/l/b.jpg", "/l/n.jpg", STATUS_DUP_EXACT, None);
+    lib.dup("/l/b.jpg", "/l/n.jpg", Status::DupExact, None);
 
     assert_eq!(lib.run().stamped, 1);
     let names = lib.names("n.jpg");
@@ -1067,7 +1064,7 @@ mod tests {
       prov.identity = Identity::Plain("/l/a.jpg".into());
     });
     lib.row(placed("/l/a.jpg", &keeper.to_string_lossy()));
-    lib.dup("/l/b.jpg", "/l/a.jpg", STATUS_DUP_EXACT, None);
+    lib.dup("/l/b.jpg", "/l/a.jpg", Status::DupExact, None);
 
     // Config says `name`: it decides what a *new* file says, never what an old one
     // is told.
@@ -1086,7 +1083,7 @@ mod tests {
     let lib = Lib::new("none-form");
     let keeper = lib.stamped("/l/a.jpg", "a.jpg", |_| {});
     lib.row(placed("/l/a.jpg", &keeper.to_string_lossy()));
-    lib.dup("/l/b.jpg", "/l/a.jpg", STATUS_DUP_EXACT, None);
+    lib.dup("/l/b.jpg", "/l/a.jpg", Status::DupExact, None);
 
     lib.run();
     assert_eq!(lib.names("a.jpg"), vec![sha_of("/l/b.jpg")]);
@@ -1103,7 +1100,7 @@ mod tests {
       lib.row(Record {
         src_path: format!("/l/{copy}.jpg"),
         sha256: Some(sha_of("/l/shared.jpg")),
-        status: STATUS_DUP_EXACT.into(),
+        status: Status::DupExact,
         near_of: Some("/l/a.jpg".into()),
         ..Default::default()
       });
@@ -1123,8 +1120,8 @@ mod tests {
   #[test]
   fn a_ring_is_a_dead_end_and_not_a_hang() {
     let lib = Lib::new("ring");
-    lib.dup("/l/a.jpg", "/l/b.jpg", STATUS_DUP_EXACT, None);
-    lib.dup("/l/b.jpg", "/l/a.jpg", STATUS_DUP_EXACT, None);
+    lib.dup("/l/a.jpg", "/l/b.jpg", Status::DupExact, None);
+    lib.dup("/l/b.jpg", "/l/a.jpg", Status::DupExact, None);
 
     let pass = lib.run();
     assert_eq!((pass.stamped, pass.orphaned), (0, 1));
@@ -1193,7 +1190,7 @@ mod tests {
     {
       let row = ClusterRow {
         src_path: source.into(),
-        status: STATUS_DUP_EXACT.into(),
+        status: Status::DupExact,
         sha256: Some("a".repeat(64)),
         near_of: Some("/keeper.jpg".into()),
         near_dist: None,

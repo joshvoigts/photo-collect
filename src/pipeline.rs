@@ -6,9 +6,7 @@ use crate::decode::Format;
 use crate::describe;
 use crate::export;
 use crate::manifest::{
-  HashIndex, Manifest, Record, STATUS_DUP_EXACT, STATUS_DUP_NEAR,
-  STATUS_ERROR, STATUS_EXCLUDED, STATUS_GONE, STATUS_PLACED,
-  STATUS_UNSUPPORTED,
+  HashIndex, Manifest, Record, Status, UnreadableRow,
 };
 use crate::model::{Http, Judge, Prompt, Writer};
 use crate::naming;
@@ -264,13 +262,13 @@ pub struct Move {
   pub src_path: String,
   pub out_path: String,
   pub kind: MoveKind,
-  status: &'static str,
+  status: Status,
   decision: Option<String>,
 }
 
 impl Move {
   fn apply_to(&self, r: &mut Record) {
-    r.status = self.status.to_string();
+    r.status = self.status;
     r.decision = self.decision.clone();
     r.out_path = Some(self.out_path.clone());
   }
@@ -523,16 +521,23 @@ fn same_identity(in_file: &Identity, in_row: &Identity) -> bool {
 }
 
 /// Everything `photo-collect check` prints: what the folders say the manifest
-/// should say, and what the files themselves say about the rows pointing at them.
+/// should say, what the files themselves say about the rows pointing at them, and
+/// which rows this build cannot read at all.
 #[derive(Debug, Default)]
 pub struct Report {
   pub audit: Audit,
   pub origins: Origins,
+  /// Rows whose `status` column names no state, and so appear in none of the
+  /// other findings: nothing can say what such a row means, least of all an
+  /// audit that reads statuses.
+  pub unreadable_rows: Vec<UnreadableRow>,
 }
 
 impl Report {
   pub fn is_empty(&self) -> bool {
-    self.audit.is_empty() && self.origins.is_empty()
+    self.audit.is_empty()
+      && self.origins.is_empty()
+      && self.unreadable_rows.is_empty()
   }
 }
 
@@ -641,11 +646,11 @@ fn audit(dirs: &Dirs, manifest: &Manifest) -> Result<Audit> {
     known.insert(name.clone());
     // Only placed and excluded rows have a folder-decided state. An error
     // row's copy is wherever the failure left it, which is already right.
-    if r.status != STATUS_PLACED && r.status != STATUS_EXCLUDED {
+    if !matches!(r.status, Status::Placed | Status::Excluded) {
       continue;
     }
     let Some((folder, path)) = dirs.locate(&name) else {
-      if r.status == STATUS_PLACED {
+      if r.status == Status::Placed {
         audit.missing.push(r.src_path.clone());
       }
       continue;
@@ -655,16 +660,16 @@ fn audit(dirs: &Dirs, manifest: &Manifest) -> Result<Audit> {
       // The decision is left alone, so `decision` keeps saying who put
       // the photo here: `exclude` for the model, anything else for you.
       Folder::Exclude => {
-        (MoveKind::Exclude, STATUS_EXCLUDED, r.decision.clone())
+        (MoveKind::Exclude, Status::Excluded, r.decision.clone())
       }
       Folder::Final => (
         MoveKind::Accept,
-        STATUS_PLACED,
+        Status::Placed,
         Some(Decision::Keep.as_str().to_string()),
       ),
       Folder::Review => (
         MoveKind::Reopen,
-        STATUS_PLACED,
+        Status::Placed,
         // A keeper dragged back here means "look again"; the row keeps
         // that opinion. Anything else is a call someone now doubts, so
         // it goes back to undecided and the next run asks the model
@@ -739,7 +744,7 @@ fn verify(
   let rows: Vec<Record> = manifest
     .outputs()?
     .into_iter()
-    .filter(|r| claims_file(&r.status))
+    .filter(|r| r.status.claims_file())
     .filter(|r| {
       r.out_path.as_deref().is_some_and(|p| Path::new(p).exists())
     })
@@ -780,13 +785,6 @@ fn verify(
   })
 }
 
-/// Whether a status is one that claims a file on disk, and so can be shown to be
-/// wrong about it. Duplicates never claim one; a `gone` row's JPEG, if it is
-/// still there, is a keeper whose source walked off the library.
-fn claims_file(status: &str) -> bool {
-  matches!(status, STATUS_PLACED | STATUS_EXCLUDED | STATUS_ERROR)
-}
-
 /// Report only: what `photo-collect check` prints.
 pub fn check(cfg: &Config, state_path: &Path) -> Result<Report> {
   let dirs = Dirs::resolve(cfg)?;
@@ -797,6 +795,7 @@ pub fn check(cfg: &Config, state_path: &Path) -> Result<Report> {
   Ok(Report {
     audit: audit(&dirs, &manifest)?,
     origins: verify(&manifest, &salt, worker_count(cfg))?,
+    unreadable_rows: manifest.unreadable_rows()?,
   })
 }
 
@@ -1041,6 +1040,27 @@ fn ingest(
 
   let mut todo: Vec<(Found, Cause)> = Vec::new();
   let mut seen: Vec<String> = Vec::with_capacity(walked.files.len());
+  // Which rows this build cannot read, settled once, before the queue is built —
+  // and it has to be settled here rather than discovered one photo at a time,
+  // because reading such a row *fails*, and propagating that would take the run
+  // down with it: thirty thousand healthy photos abandoned because one holds a
+  // status a build since retired wrote, or a hand typed. So the file is counted as
+  // seen — the walk must not mistake a row nobody can parse for a source that
+  // vanished — and is never queued, so nothing overwrites a value nobody can
+  // name. `photo-collect check` is where such a row gets reported.
+  let unreadable: HashSet<String> = manifest
+    .unreadable_rows()?
+    .into_iter()
+    .map(|row| row.src_path)
+    .collect();
+  if !unreadable.is_empty() {
+    eprintln!(
+      "warning: {} rows hold a status this build has no name for; they are \
+       left alone, not read, not moved, not retired — `photo-collect check` \
+       lists them",
+      unreadable.len()
+    );
+  }
   // How many of the photos about to be re-asked carry a hand overrule, which is
   // the number `--re-ask` is about to overwrite — see [`overruled_by_a_hand`].
   // The run's one `Criteria`, which the workers borrow too: a warning about
@@ -1052,6 +1072,10 @@ fn ingest(
   // would borrow walked.files into the 'static worker closures.
   for f in walked.files {
     let key = f.path.to_string_lossy().into_owned();
+    if unreadable.contains(key.as_str()) {
+      seen.push(key);
+      continue;
+    }
     let mut row = manifest.get(&key)?;
     // Judge the photo by where its file actually is, not by what the row
     // said before this run settled the folders. A dry run applies nothing, so
@@ -1465,39 +1489,52 @@ fn cause(
     // not heard. Rule 2 gets the first look at either.
     return Cause::Cache;
   };
-  // `gone` is the one status whose whole meaning is a claim about the *source* — it
-  // is not here — so a source that is here again is the cascade's case rather than
-  // the model's: the only question left is whether the bytes came back the same, and
-  // a hash answers that for one read. If the JPEG went missing along with the
-  // source, re-encoding is the job after all.
-  if r.status == STATUS_GONE {
-    return if output_present(r) {
-      Cause::Cache
-    } else {
-      Cause::Work
-    };
-  }
-  let owed = match r.status.as_str() {
-    STATUS_ERROR => opts.retry_errors,
+  let owed = match r.status {
+    // `gone` is the one status whose whole meaning is a claim about the
+    // *source* — it is not here — so a source that is here again is the
+    // cascade's case rather than the model's: the only question left is
+    // whether the bytes came back the same, and a hash answers that for one
+    // read. It leaves the match rather than answering `owed` because the
+    // answer does not wait on the cache key: a JPEG that survived is re-keyed,
+    // and one that went missing with the source is owed a re-encode whatever
+    // `(size, mtime)` says.
+    Status::Gone => {
+      return if output_present(r) {
+        Cause::Cache
+      } else {
+        Cause::Work
+      }
+    }
+    Status::Error => opts.retry_errors,
     // A build without HEIC recorded those files as unsupported; once
     // the feature is compiled in they are worth another attempt. With
     // it still off, retrying would only repeat the same outcome.
-    STATUS_UNSUPPORTED => heic_supported(),
+    Status::Unsupported => heic_supported(),
     // Placed but never decided came from a --no-decide pass: a run that
     // does have a model should finish the job instead of skipping it.
     // Either way, a row whose JPEG is no longer on disk is worth doing
     // again: outputs get moved or deleted by hand, and the manifest has
     // no other way to notice, since "placed" is otherwise terminal.
-    STATUS_PLACED => {
+    Status::Placed => {
       opts.re_ask
         || (r.decision.is_none() && deciding)
         || output_missing(r)
     }
-    // Duplicates, unsupported files, and excluded photos stay as they
-    // are: nothing will place them any differently. `--re-ask` deliberately
-    // does not touch exclusions either — an excluded photo's file may have
-    // been deleted on purpose, and re-creating it would undo that.
-    _ => false,
+    // Nothing left is owed anything: these are the terminal statuses, and
+    // `--re-ask` deliberately does not touch exclusions — an excluded photo's
+    // file may have been deleted on purpose, and re-creating it would undo
+    // that. The assertion is what keeps this arm from quietly becoming the new
+    // default the day an eighth status joins the type: it would land here, read
+    // as terminal, and never be processed again. `gone`, `unsupported` and
+    // `placed` each answer above and never reach it, which is the same thing
+    // the table below says by having a row apiece.
+    other => {
+      debug_assert!(
+        other.is_terminal(),
+        "`cause` has no arm for {other}, and it is not terminal"
+      );
+      false
+    }
   };
   if owed {
     return Cause::Work;
@@ -1632,13 +1669,13 @@ fn relocate(
   sha: &str,
 ) -> Result<Moved> {
   /// A row that owns no JPEG by design, so its having none is not a hole to fill.
-  fn owns_no_output(status: &str) -> bool {
+  fn owns_no_output(status: Status) -> bool {
     matches!(
       status,
-      STATUS_DUP_EXACT
-        | STATUS_DUP_NEAR
-        | STATUS_EXCLUDED
-        | STATUS_UNSUPPORTED
+      Status::DupExact
+        | Status::DupNear
+        | Status::Excluded
+        | Status::Unsupported
     )
   }
 
@@ -1659,7 +1696,7 @@ fn relocate(
   // that owes a photo, and follows its source only so that the pass below writes it
   // against the right row instead of losing the old one.
   let settled = |r: &Record, out: &Option<PathBuf>| {
-    out.is_some() || owns_no_output(&r.status)
+    out.is_some() || owns_no_output(r.status)
   };
 
   // The row keyed by this very path is the photo's own, and only its cache key went
@@ -1794,7 +1831,7 @@ fn process_file(f: &Found, ctx: &Ctx<'_>, cause: Cause) {
       src_path: key.clone(),
       size: f.size,
       mtime_ns: f.mtime_ns,
-      status: STATUS_ERROR.into(),
+      status: Status::Error,
       error: Some(format!("{:#}", fail.error)),
       // Set only for the copy in the errors folder; `mark_error` leaves
       // an existing output path alone otherwise, because that file is
@@ -1867,7 +1904,7 @@ fn process_one(
       src_path: key.into(),
       size: f.size,
       mtime_ns: f.mtime_ns,
-      status: STATUS_UNSUPPORTED.into(),
+      status: Status::Unsupported,
       ..Default::default()
     };
     ctx.manifest.upsert(&rec)?;
@@ -1908,7 +1945,7 @@ fn process_one(
       size: f.size,
       mtime_ns: f.mtime_ns,
       sha256: Some(sha),
-      status: STATUS_DUP_EXACT.into(),
+      status: Status::DupExact,
       near_of: Some(other),
       ..Default::default()
     };
@@ -1961,7 +1998,7 @@ fn process_one(
           phash: Some(phash_hex),
           format: Some(format.as_str().into()),
           taken_at: None,
-          status: STATUS_DUP_NEAR.into(),
+          status: Status::DupNear,
           decision: None,
           answers: None,
           near_of: Some(src.clone()),
@@ -2072,12 +2109,12 @@ fn process_one(
     place_for(decision)
   };
   let (dir, status) = match place {
-    Place::Final => (ctx.final_dir, STATUS_PLACED),
-    Place::Review => (ctx.review_dir, STATUS_PLACED),
+    Place::Final => (ctx.final_dir, Status::Placed),
+    Place::Review => (ctx.review_dir, Status::Placed),
     // Out of the library, so the row is terminal the moment it is written:
     // an exclusion that comes back when its file is deleted is only half a
     // decision.
-    Place::Exclude => (ctx.exclude_dir, STATUS_EXCLUDED),
+    Place::Exclude => (ctx.exclude_dir, Status::Excluded),
   };
   let on_disk = stamped(&jpeg, &prov, &f.path);
   let out_path =
@@ -2095,7 +2132,7 @@ fn process_one(
     phash: if too_small { None } else { Some(phash_hex) },
     format: Some(format.as_str().into()),
     taken_at: Some(taken_at),
-    status: status.into(),
+    status,
     decision: decision.map(|d| d.as_str().to_string()),
     answers: answers.map(|a| a.to_json()),
     near_of: near.as_ref().map(|(_, s)| s.clone()),
@@ -2321,12 +2358,12 @@ mod tests {
     }
   }
 
-  fn row(status: &str, size: i64, mtime: i64) -> Record {
+  fn row(status: Status, size: i64, mtime: i64) -> Record {
     Record {
       src_path: "/x/a.jpg".into(),
       size,
       mtime_ns: mtime,
-      status: status.into(),
+      status,
       ..Default::default()
     }
   }
@@ -2336,9 +2373,134 @@ mod tests {
     assert!(needs_processing(None, &found(1, 1), DECIDING));
   }
 
+  /// The transition table in one place: every status, every flag that can move
+  /// an answer, and what the queue makes of the file.
+  ///
+  /// The shape *is* the rule, and until now it was only implied — `gone` is the
+  /// one row that is never `Skip` (a source that came back is always somebody's
+  /// question, and the only question left is whether the bytes did), `error` is
+  /// the one row a flag moves by itself, and the rows that say `Skip` in every
+  /// column are exactly the terminal ones. That last sentence is the assertion
+  /// at the bottom, read out of the table rather than written beside the enum,
+  /// which is what makes the type and the machine argue instead of drift.
+  #[test]
+  fn the_queue_table_answers_every_status_under_every_flag() {
+    let dir = TempDir::new("cause");
+    let present = dir.0.join("a.jpg");
+    std::fs::write(&present, b"a jpeg").unwrap();
+    let missing = dir.0.join("not-here.jpg");
+    let flags: [(&str, Options); 4] = [
+      ("an ordinary run", DECIDING),
+      ("--no-decide", SKIPPING_DECISIONS),
+      ("--retry-errors", RETRYING),
+      ("--re-ask", RE_ASKING),
+    ];
+    let always = |c| [c, c, c, c];
+    // Whether this build can decode what it recorded as undecodable is a fact
+    // about the binary rather than about the library, so the expectation reads
+    // the same feature `cause` does instead of hard-coding one answer.
+    let heic = if heic_supported() {
+      Cause::Work
+    } else {
+      Cause::Skip
+    };
+    let on_retry =
+      [Cause::Skip, Cause::Skip, Cause::Work, Cause::Skip];
+    let on_re_ask =
+      [Cause::Skip, Cause::Skip, Cause::Skip, Cause::Work];
+    let table: Vec<(Status, [Cause; 4], [Cause; 4])> = vec![
+      // A keeper that has its JPEG is finished; one that has lost it is not,
+      // because outputs get moved and deleted by hand and `placed` has no other
+      // way to notice.
+      (Status::Placed, on_re_ask, always(Cause::Work)),
+      (Status::DupExact, always(Cause::Skip), always(Cause::Skip)),
+      (Status::DupNear, always(Cause::Skip), always(Cause::Skip)),
+      (Status::Unsupported, always(heic), always(heic)),
+      (Status::Error, on_retry, on_retry),
+      // `gone` is the row that answers about the *source*: a JPEG that survived
+      // is re-keyed by a hash, and one that went missing with the source is owed
+      // a re-encode whatever the cache key says.
+      (Status::Gone, always(Cause::Cache), always(Cause::Work)),
+      (Status::Excluded, always(Cause::Skip), always(Cause::Skip)),
+    ];
+
+    let at = |status: Status, out: &Path| Record {
+      src_path: "/x/a.jpg".into(),
+      size: 1,
+      mtime_ns: 1,
+      status,
+      // Decided, so `placed` is not also being tested for the `--no-decide`
+      // follow-up here; that has its own test below.
+      decision: Some(Decision::Keep.as_str().into()),
+      out_path: Some(out.to_string_lossy().into_owned()),
+      ..Default::default()
+    };
+    for (status, with_jpeg, without) in &table {
+      for (i, &(name, opts)) in flags.iter().enumerate() {
+        for (want, out, said) in [
+          (with_jpeg, present.as_path(), "still"),
+          (without, missing.as_path(), "no longer"),
+        ] {
+          let row = at(*status, out);
+          assert_eq!(
+            cause(Some(&row), &found(1, 1), opts, !opts.no_decide),
+            want[i],
+            "a {status} row whose jpeg is {said} on disk, on {name}"
+          );
+        }
+      }
+    }
+
+    // The invariant, read out of the table above. `unsupported` is set aside on
+    // purpose, and the reason is worth the sentence: in a build without the
+    // decoder it skips under every flag and is still not terminal, because what
+    // repays it is a different binary rather than a different run.
+    let from_the_table: Vec<&str> = table
+      .iter()
+      .filter(|(status, with_jpeg, _)| {
+        *status != Status::Unsupported
+          && with_jpeg.iter().all(|c| *c == Cause::Skip)
+      })
+      .map(|(s, ..)| s.as_str())
+      .collect();
+    let from_the_type: Vec<&str> = Status::ALL
+      .iter()
+      .filter(|s| s.is_terminal())
+      .map(|s| s.as_str())
+      .collect();
+    assert_eq!(
+      from_the_table, from_the_type,
+      "`is_terminal` and the queue have to agree about which photos a run \
+       leaves alone"
+    );
+  }
+
+  /// [`Status::claims_file`] against the rows that answer it: three statuses
+  /// name a JPEG, and a `gone` row's copy is a keeper nobody is standing behind
+  /// rather than a claim that can be tested.
+  #[test]
+  fn only_three_statuses_claim_a_file() {
+    let claiming: Vec<&str> = Status::ALL
+      .iter()
+      .filter(|s| s.claims_file())
+      .map(|s| s.as_str())
+      .collect();
+    assert_eq!(claiming, ["placed", "error", "excluded"]);
+    // The one rule the predicate exists for: `check` reads the packet of every
+    // row in this list, so a status that is not in it must not be asked.
+    assert!(!Status::DupNear.claims_file());
+    assert!(!Status::Gone.claims_file());
+    assert!(Status::Placed.is_groupable());
+    assert_eq!(
+      Status::ALL.iter().filter(|s| s.is_groupable()).count(),
+      1,
+      "a session is made of keepers, and of nothing else"
+    );
+  }
+
   #[test]
   fn unchanged_terminal_files_are_skipped() {
-    for s in [STATUS_DUP_EXACT, STATUS_DUP_NEAR] {
+    for s in [Status::DupExact, Status::DupNear] {
       assert!(!needs_processing(
         Some(&row(s, 1, 1)),
         &found(1, 1),
@@ -2350,12 +2512,12 @@ mod tests {
   #[test]
   fn errors_respect_the_flag() {
     assert!(!needs_processing(
-      Some(&row(STATUS_ERROR, 1, 1)),
+      Some(&row(Status::Error, 1, 1)),
       &found(1, 1),
       DECIDING
     ));
     assert!(needs_processing(
-      Some(&row(STATUS_ERROR, 1, 1)),
+      Some(&row(Status::Error, 1, 1)),
       &found(1, 1),
       RETRYING
     ));
@@ -2364,17 +2526,17 @@ mod tests {
   #[test]
   fn changed_or_reappeared_files_are_reprocessed() {
     assert!(needs_processing(
-      Some(&row(STATUS_PLACED, 2, 1)),
+      Some(&row(Status::Placed, 2, 1)),
       &found(1, 1),
       DECIDING
     )); // size changed
     assert!(needs_processing(
-      Some(&row(STATUS_PLACED, 1, 2)),
+      Some(&row(Status::Placed, 1, 2)),
       &found(1, 1),
       DECIDING
     )); // mtime changed
     assert!(needs_processing(
-      Some(&row(STATUS_GONE, 1, 1)),
+      Some(&row(Status::Gone, 1, 1)),
       &found(1, 1),
       DECIDING
     )); // reappeared
@@ -2385,7 +2547,7 @@ mod tests {
   /// forever, because the row otherwise looks terminal.
   #[test]
   fn undecided_photos_are_decided_by_a_later_run() {
-    let mut placed = row(STATUS_PLACED, 1, 1);
+    let mut placed = row(Status::Placed, 1, 1);
     placed.decision = None;
     assert!(needs_processing(Some(&placed), &found(1, 1), DECIDING));
     // Without a model there is nothing to add, so do not churn the library.
@@ -2404,14 +2566,14 @@ mod tests {
   /// decided by the questions that were asked then.
   #[test]
   fn re_asking_revisits_placed_photos_but_not_excluded_ones() {
-    let mut placed = row(STATUS_PLACED, 1, 1);
+    let mut placed = row(Status::Placed, 1, 1);
     placed.decision = Some("keep".into());
     assert!(!needs_processing(Some(&placed), &found(1, 1), DECIDING));
     assert!(needs_processing(Some(&placed), &found(1, 1), RE_ASKING));
 
     // An exclusion is terminal, and its JPEG may have been deleted on purpose:
     // a re-ask that re-created it would undo a decision the folder records.
-    for s in [STATUS_EXCLUDED, STATUS_DUP_EXACT, STATUS_DUP_NEAR] {
+    for s in [Status::Excluded, Status::DupExact, Status::DupNear] {
       assert!(
         !needs_processing(
           Some(&row(s, 1, 1)),
@@ -2698,7 +2860,7 @@ mod tests {
   /// gone missing is not, whatever the manifest remembers.
   #[test]
   fn a_placed_row_whose_output_is_gone_is_live_again() {
-    let mut placed = row(STATUS_PLACED, 1, 1);
+    let mut placed = row(Status::Placed, 1, 1);
     placed.decision = Some("keep".into());
     placed.out_path = Some(
       "/definitely/not/there/20101031-090053_230e1387.jpg".into(),
@@ -2720,7 +2882,7 @@ mod tests {
   /// deleting from `exclude/` stick.
   #[test]
   fn an_excluded_photo_is_never_processed_again() {
-    let excluded = row(STATUS_EXCLUDED, 1, 1);
+    let excluded = row(Status::Excluded, 1, 1);
     for opts in [DECIDING, RETRYING, SKIPPING_DECISIONS] {
       assert!(!needs_processing(Some(&excluded), &found(1, 1), opts));
     }
@@ -2744,7 +2906,7 @@ mod tests {
   ) {
     assert_eq!(
       needs_processing(
-        Some(&row(STATUS_UNSUPPORTED, 1, 1)),
+        Some(&row(Status::Unsupported, 1, 1)),
         &found(1, 1),
         DECIDING
       ),
@@ -2775,7 +2937,7 @@ mod tests {
       .get(&key(&fx, "tiny.jpg"))
       .unwrap()
       .unwrap();
-    assert_eq!(r.status, STATUS_EXCLUDED);
+    assert_eq!(r.status, Status::Excluded);
     assert_eq!(r.decision, None, "a rule is not a decision");
     assert_eq!(r.error.as_deref(), Some("too small: 40x40"));
     // No perceptual hash, or the next run's index would turn away the
@@ -3201,7 +3363,7 @@ mod tests {
     // exclusion is terminal the moment it is written, so it is a status of its
     // own and not merely `placed` with a decision on it.
     let row = sc.row("blur.jpg");
-    assert_eq!(row.status, STATUS_EXCLUDED);
+    assert_eq!(row.status, Status::Excluded);
     assert_eq!(row.decision.as_deref(), Some("exclude"));
     assert_eq!(
       decide::explain(
@@ -3247,12 +3409,12 @@ mod tests {
     );
     assert_eq!(sc.landed_in("thumb.jpg"), "exclude");
     let row = sc.row("blur.jpg");
-    assert_eq!(row.status, STATUS_PLACED);
+    assert_eq!(row.status, Status::Placed);
     assert_eq!(row.decision.as_deref(), Some("keep"));
     // The thumbnail was excluded by a rule, and says so in the rule's own words
     // rather than as a decision the model made.
     let thumb = sc.row("thumb.jpg");
-    assert_eq!(thumb.status, STATUS_EXCLUDED);
+    assert_eq!(thumb.status, Status::Excluded);
     assert_eq!(thumb.decision, None, "a rule is not a decision");
     assert_eq!(thumb.error.as_deref(), Some("too small: 40x40"));
   }
@@ -3415,7 +3577,7 @@ mod tests {
     assert_eq!(summary.error_jpegs, 2);
     for name in ["a.jpg", "b.jpg"] {
       let row = sc.row(name);
-      assert_eq!(row.status, STATUS_ERROR);
+      assert_eq!(row.status, Status::Error);
       assert!(
         row.out_path.is_some(),
         "{name} converted, so its JPEG is where a human can look at it"
@@ -3690,7 +3852,7 @@ mod tests {
         .unwrap()
         .by_status
         .iter()
-        .filter(|(k, _)| k == &STATUS_PLACED)
+        .filter(|(k, _)| k == Status::Placed.as_str())
         .map(|(_, v)| *v)
         .sum::<i64>(),
       2
@@ -3932,7 +4094,7 @@ mod tests {
       .get(&fx.s.join("a.jpg").to_string_lossy())
       .unwrap()
       .unwrap();
-    assert_eq!(row.status, STATUS_ERROR);
+    assert_eq!(row.status, Status::Error);
     assert_eq!(row.out_path.as_deref(), Some(out.as_str()));
     assert!(
             std::fs::read_dir(&fx.e).unwrap().next().is_none(),
@@ -3966,7 +4128,7 @@ mod tests {
     let m = Manifest::open(&fx.db).unwrap();
     let key = fx.s.join("a.jpg").to_string_lossy().into_owned();
     let row = m.get(&key).unwrap().expect("row for a.jpg");
-    assert_eq!(row.status, STATUS_ERROR);
+    assert_eq!(row.status, Status::Error);
     assert_eq!(
       row.out_path.as_deref(),
       kept[0].to_str(),
@@ -4162,7 +4324,7 @@ mod tests {
       .get(&key(&fx, "example-event-b/a-copy.jpg"))
       .unwrap()
       .expect("the duplicate's row followed its own file");
-    assert_eq!(copy.status, STATUS_DUP_EXACT);
+    assert_eq!(copy.status, Status::DupExact);
     assert!(
       copy.out_path.is_none(),
       "a duplicate has no file of its own"
@@ -4251,7 +4413,7 @@ mod tests {
       .get(&key(&fx, "example-event-a/a.jpg"))
       .unwrap()
       .expect("the failed row");
-    assert_eq!(row.status, STATUS_ERROR);
+    assert_eq!(row.status, Status::Error);
     assert!(
       !row
         .out_path
@@ -4292,7 +4454,7 @@ mod tests {
       .get(&key(&fx, after))
       .unwrap()
       .expect("the row, moved and repaired");
-    assert_eq!(moved.status, STATUS_PLACED);
+    assert_eq!(moved.status, Status::Placed);
     assert_eq!(
       moved.sha256.as_deref(),
       Some(sha.as_str()),
@@ -4345,13 +4507,12 @@ mod tests {
       .get(&format!("{}/a.jpg", share.display()))
       .unwrap()
       .expect("the row under the quiet share is untouched");
-    assert_eq!(kept.status, STATUS_PLACED);
+    assert_eq!(kept.status, Status::Placed);
     assert!(m
       .get(&key(&fx, "a.jpg"))
       .unwrap()
-      .is_some_and(
-        |r| r.status == STATUS_DUP_EXACT || r.status == STATUS_PLACED
-      ));
+      .is_some_and(|r| r.status == Status::DupExact
+        || r.status == Status::Placed));
   }
 
   /// Where a photo's JPEG is right now, per the manifest.
@@ -4400,14 +4561,14 @@ mod tests {
 
     let m = Manifest::open(&fx.db).unwrap();
     let accepted = m.get(&key(&fx, "a.jpg")).unwrap().unwrap();
-    assert_eq!(accepted.status, STATUS_PLACED);
+    assert_eq!(accepted.status, Status::Placed);
     assert_eq!(
       accepted.decision.as_deref(),
       Some("keep"),
       "final/ means accepted"
     );
     let vetoed = m.get(&key(&fx, "b.jpg")).unwrap().unwrap();
-    assert_eq!(vetoed.status, STATUS_EXCLUDED);
+    assert_eq!(vetoed.status, Status::Excluded);
     assert_eq!(
             vetoed.decision.as_deref(),
             None,
@@ -4444,12 +4605,12 @@ mod tests {
     run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
     let reopened = m.get(&a).unwrap().unwrap();
     assert_eq!(reopened.decision.as_deref(), Some("review"));
-    assert_eq!(reopened.status, STATUS_PLACED);
+    assert_eq!(reopened.status, Status::Placed);
 
     move_to(&out_path_of(&fx, "a.jpg"), &fx.x);
     run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
     let vetoed = m.get(&a).unwrap().unwrap();
-    assert_eq!(vetoed.status, STATUS_EXCLUDED);
+    assert_eq!(vetoed.status, Status::Excluded);
     assert_eq!(
             vetoed.decision.as_deref(),
             Some("review"),
@@ -4459,7 +4620,7 @@ mod tests {
     move_to(&out_path_of(&fx, "a.jpg"), &fx.r);
     run(&fx.config(), SKIPPING_DECISIONS, &fx.db).unwrap();
     let undone = m.get(&a).unwrap().unwrap();
-    assert_eq!(undone.status, STATUS_PLACED);
+    assert_eq!(undone.status, Status::Placed);
     // Back to undecided, so the next run with a model asks about it again
     // rather than the row sitting in review/ with an opinion nobody shares.
     assert_eq!(undone.decision.as_deref(), None);
@@ -4486,7 +4647,7 @@ mod tests {
         .unwrap()
         .unwrap()
         .status,
-      STATUS_EXCLUDED
+      Status::Excluded
     );
 
     std::fs::remove_file(out_path_of(&fx, "a.jpg")).unwrap();
@@ -4504,7 +4665,7 @@ mod tests {
         .unwrap()
         .unwrap()
         .status,
-      STATUS_EXCLUDED
+      Status::Excluded
     );
     assert!(std::fs::read_dir(&fx.r).unwrap().next().is_none());
     assert!(std::fs::read_dir(&fx.f).unwrap().next().is_none());
@@ -4701,7 +4862,7 @@ mod tests {
       .get(&key(&fx, "a.jpg"))
       .unwrap()
       .unwrap();
-    assert_eq!(row.status, STATUS_ERROR);
+    assert_eq!(row.status, Status::Error);
     assert!(
       row.sha256.is_none() && row.phash.is_none(),
       "the row knows the failure and nothing else the file also claims"
@@ -4789,6 +4950,95 @@ mod tests {
     sorted.sort();
     assert_eq!(paths.len(), 3);
     assert_eq!(paths, sorted);
+  }
+
+  /// `check` names a row whose `status` this build cannot read, and reads the
+  /// library as though it were not there.
+  ///
+  /// That second half is the finding's whole point, and it is what a defaulted
+  /// status would have thrown away: an unreadable row read as `placed` would be
+  /// weighed by `stats`, grouped by `occasions`, and — because the folders would
+  /// then have an opinion to reconcile — *moved*. A row nobody can read is left
+  /// for a human, and the one place a human looks is `check`.
+  #[test]
+  fn check_names_a_row_whose_status_it_cannot_read() {
+    let fx = Fixture::new("unreadable-row");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    let cfg = fx.config();
+    run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    let unreadable = key(&fx, "a.jpg");
+    let m = Manifest::open(&fx.db).unwrap();
+    m.set_raw_status(&unreadable, "shelved");
+    drop(m);
+
+    let report = check(&cfg, &fx.db).unwrap();
+    assert_eq!(report.unreadable_rows.len(), 1);
+    assert_eq!(report.unreadable_rows[0].src_path, unreadable);
+    assert_eq!(report.unreadable_rows[0].status, "shelved");
+    assert!(!report.is_empty(), "a finding is a finding");
+    // Nothing was moved, and nothing was claimed: the audit has no row to hang
+    // either answer on.
+    assert!(report.audit.moves.is_empty());
+    assert!(report.audit.missing.is_empty());
+    // The row's own file is reported as unclaimed, which is the same truth seen
+    // from the folders. `check` prints both, in that order.
+    assert_eq!(report.audit.orphans.len(), 1);
+  }
+
+  /// The other half of leaving such a row alone: the run still runs.
+  ///
+  /// Reading the row *fails*, so a `?` anywhere in the queue's construction turns
+  /// one stale value into an ingest that processes nothing — every healthy photo
+  /// abandoned beside the row nobody can parse, and no way to add a photo to the
+  /// library until a human reaches for `sqlite3`. So the run steps over the one
+  /// file, says how many it stepped over, and does the rest of the afternoon's
+  /// work: the photo that arrives afterwards is the one actually at stake here.
+  #[test]
+  fn an_ordinary_run_leaves_an_unreadable_row_alone_and_keeps_working(
+  ) {
+    let fx = Fixture::new("unreadable-run");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    let cfg = fx.config();
+    run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    let unreadable = key(&fx, "a.jpg");
+    let m = Manifest::open(&fx.db).unwrap();
+    m.set_raw_status(&unreadable, "shelved");
+    drop(m);
+    make_jpeg(&fx.s.join("c.jpg"), 2);
+
+    let summary = run(&cfg, SKIPPING_DECISIONS, &fx.db).unwrap();
+    let m = Manifest::open(&fx.db).unwrap();
+    assert!(
+      m.get(&key(&fx, "c.jpg")).unwrap().is_some(),
+      "the run got on with the photos it can read"
+    );
+    // Still `shelved`, because it was never queued: an unreadable row read as
+    // "no row" would be reprocessed, and a reprocess is a fresh status written
+    // over an old one — a reclassification made out of a parse failure.
+    assert_eq!(
+      m.unreadable_rows().unwrap(),
+      vec![UnreadableRow {
+        src_path: unreadable.clone(),
+        status: "shelved".into()
+      }]
+    );
+    // Counted as scanned, because the walk did see the file: a run that forgot
+    // it would be one row away from recording a kept photo as gone.
+    assert_eq!(summary.scanned, 3);
+    assert_eq!(summary.gone, 0);
+    // And the file was not re-created behind the row's back: three photos, one
+    // JPEG each. A fourth would be the run answering a question only the row
+    // holds the answer to.
+    let jpegs: usize = [&fx.f, &fx.r, &fx.x]
+      .iter()
+      .map(|dir| std::fs::read_dir(dir).unwrap().count())
+      .sum();
+    assert_eq!(
+      jpegs, 3,
+      "one JPEG per photo, the unreadable one included"
+    );
   }
 
   #[test]
@@ -4981,7 +5231,7 @@ mod tests {
       .get(&key(&fx, "a.jpg"))
       .unwrap()
       .unwrap();
-    assert_eq!(row.status, STATUS_ERROR);
+    assert_eq!(row.status, Status::Error);
     let kept =
       std::fs::read(row.out_path.expect("a JPEG of what failed"))
         .unwrap();
@@ -5011,10 +5261,10 @@ mod tests {
     let m = Manifest::open(&fx.db).unwrap();
     let a = m.get(&key(fx, "a.jpg")).unwrap().expect("a row");
     let b = m.get(&key(fx, "b.jpg")).unwrap().expect("b row");
-    let exact = a.status == STATUS_DUP_EXACT;
+    let exact = a.status == Status::DupExact;
     let (keeper, dup) = if exact { (b, a) } else { (a, b) };
-    assert_eq!(keeper.status, STATUS_PLACED);
-    assert_eq!(dup.status, STATUS_DUP_EXACT);
+    assert_eq!(keeper.status, Status::Placed);
+    assert_eq!(dup.status, Status::DupExact);
     (keeper, dup)
   }
 
@@ -5271,7 +5521,7 @@ mod tests {
       .get(&key(&fx, "tiny.jpg"))
       .unwrap()
       .unwrap();
-    assert_eq!(row.status, STATUS_EXCLUDED);
+    assert_eq!(row.status, Status::Excluded);
     assert_eq!(
       std::fs::read_to_string(&path).unwrap(),
       first,

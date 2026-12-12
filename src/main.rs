@@ -19,7 +19,7 @@ mod rebuild;
 mod walk;
 
 use decide::Answers;
-use manifest::{DecisionFilter, Manifest, Record};
+use manifest::{DecisionFilter, Manifest, Record, Status};
 use model::Http;
 use occasion::Sweep;
 use pipeline::Captions;
@@ -381,18 +381,25 @@ fn main() -> Result<()> {
           miss.why
         );
       }
+      for row in &report.unreadable_rows {
+        println!(
+          "{:<11} {}: status = {}",
+          "unread row", row.src_path, row.status
+        );
+      }
       if report.is_empty() {
         println!("manifest and folders agree");
       } else {
         println!(
           "\n{} moves to apply · {} files to re-create · {} orphans · {} \
-           swapped · {} unstamped · {} unreadable",
+           swapped · {} unstamped · {} unreadable · {} unread rows",
           report.audit.moves.len(),
           report.audit.missing.len(),
           report.audit.orphans.len(),
           report.origins.swaps.len(),
           report.origins.unstamped.len(),
           report.origins.unreadable.len(),
+          report.unreadable_rows.len(),
         );
         // A run fixes what the *folders* disagree about. It fixes nothing the
         // files disagree about — that is the sentence below, and printing both
@@ -408,6 +415,25 @@ fn main() -> Result<()> {
             "a keeper that disagrees about its own source is not fixed by a \
              run: `exiftool -UserComment <file>` prints what the JPEG claims, \
              and `ingest --re-ask` is what writes a fresh packet from the source"
+          );
+        }
+        if !report.unreadable_rows.is_empty() {
+          // The vocabulary spelled by the type rather than here: this is the
+          // same list a row is parsed against, and a remedy naming statuses
+          // this build does not have would send a reader off to fix the wrong
+          // thing.
+          let known = Status::ALL
+            .iter()
+            .map(|s| format!("'{}'", s.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+          println!(
+            "a row with a status this build has no name for is left alone on \
+             purpose — not read, not weighed, not grouped, not retired — so \
+             an ordinary run neither fixes it nor spreads it: `sqlite3 \
+             <manifest>` and `select src_path, status from photos where \
+             status not in ({known})` lists them all, and `rebuild` writes \
+             the database again from the files beside it"
           );
         }
       }
@@ -1265,7 +1291,7 @@ fn why(
     .unwrap_or_else(|| {
       // No decision and no probabilities means the tool spoke, not the model:
       // the size floor is the only rule that does that today.
-      if r.status == manifest::STATUS_EXCLUDED {
+      if r.status == Status::Excluded {
         "excluded".into()
       } else {
         "?".into()

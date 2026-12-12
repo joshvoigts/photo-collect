@@ -34,10 +34,7 @@ use crate::cluster;
 use crate::config::Config;
 use crate::decide::{self, Answers};
 use crate::export;
-use crate::manifest::{
-  HashIndex, Library, Manifest, Record, STATUS_DUP_EXACT,
-  STATUS_DUP_NEAR, STATUS_ERROR, STATUS_EXCLUDED, STATUS_PLACED,
-};
+use crate::manifest::{HashIndex, Library, Manifest, Record, Status};
 use crate::naming;
 use crate::occasion;
 use crate::pipeline::{self, Dirs};
@@ -72,14 +69,14 @@ enum Origin {
 }
 
 impl Origin {
-  fn status(self) -> &'static str {
+  fn status(self) -> Status {
     match self {
       // Both folders hold photos that are in the library: `review/` is one whose
-      // decision somebody still owes, which is a state the `decision` column says and
-      // not a different status.
-      Origin::Final | Origin::Review => STATUS_PLACED,
-      Origin::Exclude => STATUS_EXCLUDED,
-      Origin::Errors => STATUS_ERROR,
+      // decision somebody still owes, which is a state the `decision` column says
+      // and not a different status.
+      Origin::Final | Origin::Review => Status::Placed,
+      Origin::Exclude => Status::Excluded,
+      Origin::Errors => Status::Error,
     }
   }
 }
@@ -242,10 +239,13 @@ pub fn run(
       .flatten()
       .cloned();
     let record = row(found, &src, error, cfg);
-    match record.status.as_str() {
-      STATUS_EXCLUDED => report.excluded += 1,
-      STATUS_ERROR => report.errored += 1,
-      _ => report.keepers += 1,
+    // Counted off the folder rather than the status it was turned into: the two
+    // are the same fact, and the four folders are the whole list, so there is no
+    // leftover case to guess an answer for.
+    match found.origin {
+      Origin::Final | Origin::Review => report.keepers += 1,
+      Origin::Exclude => report.excluded += 1,
+      Origin::Errors => report.errored += 1,
     }
     write_row(&manifest, &record)?;
     report.duplicates += stamp_duplicates(
@@ -290,7 +290,7 @@ pub fn run(
         mtime_ns: 0,
         sha256: line.sha256.clone(),
         phash: line.phash.clone(),
-        status: line.status.clone(),
+        status: line.status,
         // The reason is the whole of what is left of the decision, and `error` is the
         // column that holds a reason with no model behind it. Rendering it back out
         // produces the line that was read in, which is the only way to check that a
@@ -300,9 +300,11 @@ pub fn run(
         ..Default::default()
       },
     )?;
-    match line.status.as_str() {
-      STATUS_EXCLUDED => report.excluded += 1,
-      STATUS_ERROR => report.errored += 1,
+    match line.status {
+      Status::Excluded => report.excluded += 1,
+      Status::Error => report.errored += 1,
+      // The record holds no other status today, and a line that said one would
+      // still be a row that came back — just not one of these counts.
       _ => {}
     }
   }
@@ -614,7 +616,7 @@ fn row(
     phash: prov.phash.clone(),
     format: prov.fmt.clone(),
     taken_at: prov.taken.clone(),
-    status: found.origin.status().to_string(),
+    status: found.origin.status(),
     decision,
     answers: prov.answers.clone(),
     near_of: None,
@@ -700,9 +702,9 @@ fn stamp_duplicates(
       // survives, so a library deduped under `near = "keep"` keeps saying which
       // copies were near rather than exact.
       status: if named.dist.is_some() {
-        STATUS_DUP_NEAR.to_string()
+        Status::DupNear
       } else {
-        STATUS_DUP_EXACT.to_string()
+        Status::DupExact
       },
       near_of: Some(keeper.to_string()),
       near_dist: named.dist,
@@ -1013,7 +1015,7 @@ mod tests {
       .decisions()
       .unwrap()
       .into_iter()
-      .filter(|r| r.status == STATUS_EXCLUDED)
+      .filter(|r| r.status == Status::Excluded)
       .collect::<Vec<_>>();
     assert_eq!(excluded.len(), 1);
     assert!(

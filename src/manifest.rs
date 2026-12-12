@@ -2,25 +2,233 @@ use crate::decide::Decision;
 use crate::naming;
 use crate::provenance::{hex, PAYLOAD_VERSION};
 use anyhow::{Context, Result};
+use rusqlite::types::Type;
 use rusqlite::{params, Connection, Error};
 use std::collections::{HashMap, HashSet};
+use std::error::Error as StdError;
+use std::fmt::{self, Display, Formatter};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 
-pub const STATUS_PLACED: &str = "placed";
-pub const STATUS_DUP_EXACT: &str = "dup_exact";
-pub const STATUS_DUP_NEAR: &str = "dup_near";
-/// Source format we cannot decode in this build (e.g. HEIC without the
-/// `heic` feature).
-pub const STATUS_UNSUPPORTED: &str = "unsupported";
-pub const STATUS_ERROR: &str = "error";
-pub const STATUS_GONE: &str = "gone";
-/// The photo is out of the library, whether the model excluded it or a human
-/// vetoed it — `decision` says which. Terminal: nothing re-places it, and it
-/// survives both the loss of its JPEG and the loss of the original.
-pub const STATUS_EXCLUDED: &str = "excluded";
+/// What a row says about where its photo is, and what a later run may still do
+/// about it.
+///
+/// The `status` column is TEXT and these are its values, spelled the same way:
+/// nothing migrates, and a `sqlite3` query a reader has bookmarked keeps working.
+/// The type is only the boundary — bind [`Status::as_str`], parse in
+/// [`row_to_record`] — so what it changes is what the code can *fail* to ask.
+/// Everything README says about terminality is a rule this makes the compiler
+/// and [`crate::pipeline::cause`] answer for.
+///
+/// One value in the wild is spelled none of these ways: `rejected`, what
+/// `excluded` was called while only a human could reach it. [`Manifest::open`]
+/// rewrites it before anything can read a row, which is now load-bearing rather
+/// than tidy — it is the reason the strict parse cannot trip on the one bad
+/// status real databases are known to contain. A library holding any *other*
+/// such value is not repaired and not guessed at; it is reported, by
+/// [`Manifest::unreadable_rows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Status {
+  /// In the library, whichever of `final/` or `review/` its file is standing in.
+  /// The only status that counts as a photo: it is what `stats` weighs, what
+  /// `occasions` groups and what the description pass captions.
+  Placed,
+  /// The same bytes as another source, decided without asking a model.
+  DupExact,
+  /// Close enough to another source to be the same moment, per
+  /// `[dedup].near_threshold`.
+  DupNear,
+  /// Source format we cannot decode in this build (e.g. HEIC without the
+  /// `heic` feature). Worth another attempt once the feature is compiled in,
+  /// which makes it the one status whose meaning is about the *binary*.
+  Unsupported,
+  /// A failure, with its text in `error`. The default, because it is the status
+  /// that claims least: no folder, no placement, no judgement a later run has to
+  /// honour. Every writer sets a status explicitly; nothing relies on this.
+  #[default]
+  Error,
+  /// The source is no longer under a root this run searched. A claim about the
+  /// *source* and nothing else — which is why [`Manifest::relocate`] may retire
+  /// it on its own, and why a photo that comes back is not a new photo.
+  Gone,
+  /// The photo is out of the library, whether the model excluded it or a human
+  /// vetoed it — `decision` says which. It survives both the loss of its JPEG and
+  /// the loss of the original.
+  Excluded,
+}
+
+impl Status {
+  /// Every status, in the order the type declares them.
+  ///
+  /// The one list the SQL membership tests are built from, so a query that
+  /// tests `status IN (…)` cannot be holding an older set than the type does.
+  pub const ALL: [Status; 7] = [
+    Status::Placed,
+    Status::DupExact,
+    Status::DupNear,
+    Status::Unsupported,
+    Status::Error,
+    Status::Gone,
+    Status::Excluded,
+  ];
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Status::Placed => "placed",
+      Status::DupExact => "dup_exact",
+      Status::DupNear => "dup_near",
+      Status::Unsupported => "unsupported",
+      Status::Error => "error",
+      Status::Gone => "gone",
+      Status::Excluded => "excluded",
+    }
+  }
+
+  /// What a later run may not requeue and `--re-ask` may not reopen.
+  ///
+  /// Both duplicate statuses because a duplicate was decided by its bytes and
+  /// needs no model, and `excluded` because it is a decision about the contents
+  /// rather than about where a file happens to be — an excluded photo's JPEG may
+  /// have been deleted on purpose, and re-creating it would undo that. Everything
+  /// else is open: `placed` on `--re-ask` or a missing JPEG, `error` on a retry,
+  /// `unsupported` once the build can decode it, and `gone` the moment its source
+  /// turns up again.
+  ///
+  /// The hand is deliberately outside this rule. Dragging a JPEG out of
+  /// `exclude/` reopens it, because the folder is an answer the model was never
+  /// given; [`crate::pipeline::cause`] is about what a run does unasked.
+  pub fn is_terminal(self) -> bool {
+    matches!(
+      self,
+      Status::DupExact | Status::DupNear | Status::Excluded
+    )
+  }
+
+  /// Whether a row with this status names a file on disk, and so can be shown
+  /// to be wrong about it. Duplicates never claim one, and a `gone` row's JPEG,
+  /// if it is still there, is a keeper whose source walked off the library
+  /// rather than a claim worth checking.
+  ///
+  /// The cascade's own `owns_no_output` is not the mirror image of this, and the
+  /// gap is deliberate: which folder an exclusion sits in is a claim `check` can
+  /// test, while an exclusion with *no* file at all is a folder somebody emptied
+  /// on purpose — and the whole point of that row is that it survives it.
+  pub fn claims_file(self) -> bool {
+    matches!(self, Status::Placed | Status::Excluded | Status::Error)
+  }
+
+  /// Whether a photo with this status belongs to a session. Only keepers do: a
+  /// party is made of the photos kept from it, and one that went to `exclude/` or
+  /// was never decoded does not help reach `[occasions].min_photos`.
+  pub fn is_groupable(self) -> bool {
+    matches!(self, Status::Placed)
+  }
+
+  /// `?, ?, …` — one placeholder per status — with the values to bind.
+  ///
+  /// So that a `WHERE status IN (…)` is built from the type instead of written
+  /// out. A `WHERE` that spells seven strings is one nobody updates when an
+  /// eighth status arrives, and it fails quietly: the new one is simply
+  /// included, or simply excluded, and no test notices.
+  fn placeholders(
+    statuses: &[Status],
+  ) -> (String, Vec<&'static str>) {
+    (
+      statuses.iter().map(|_| "?").collect::<Vec<_>>().join(", "),
+      statuses.iter().map(|s| s.as_str()).collect(),
+    )
+  }
+
+  /// The statuses whose rows still describe a photo the library holds a live
+  /// claim about: all seven except a `gone` row, whose whole claim is that it
+  /// holds none, and an exclusion, which left the library by decision and
+  /// outlives both its JPEG and its original.
+  ///
+  /// The one list two rules read off, because they ask the same question twice:
+  /// "is this row still one of the library's photos?" is what decides whether a
+  /// vanished source may retire it *and* whether what the row says about its own
+  /// contents counts as a fact about the library. An eighth status meaning
+  /// "still here" joins both at once; one meaning "no longer here" leaves both.
+  /// Written as a filter rather than a literal list so that deciding it is a
+  /// fact about the new status, not a hunt for the two places that care.
+  fn in_library() -> Vec<Status> {
+    Status::ALL
+      .into_iter()
+      .filter(|s| *s != Status::Gone && *s != Status::Excluded)
+      .collect()
+  }
+}
+
+impl Display for Status {
+  fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+
+impl FromStr for Status {
+  type Err = UnknownStatus;
+
+  /// Parse a `status` column. There is no fallback and no unknown variant on
+  /// purpose: a value this build has no name for is a finding about the
+  /// database, and reading it as any of the seven is how one bad row becomes a
+  /// library-wide reclassification nobody notices.
+  fn from_str(text: &str) -> Result<Self, Self::Err> {
+    Status::ALL
+      .into_iter()
+      .find(|s| s.as_str() == text)
+      .ok_or_else(|| UnknownStatus {
+        value: text.to_string(),
+        src_path: None,
+      })
+  }
+}
+
+/// A `status` value this build has no name for, and the row that said it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownStatus {
+  value: String,
+  /// The row holding it, when there was a row to ask: [`FromStr`] has none, and
+  /// [`status_column`] fills this in from the one it is standing at.
+  src_path: Option<String>,
+}
+
+impl Display for UnknownStatus {
+  fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    let who = match &self.src_path {
+      Some(src) => format!("the row for {src}"),
+      None => "a `status` column".to_string(),
+    };
+    write!(
+      f,
+      "{who} says `status = {}`, which is not a status ({}); nothing \
+       reads, moves or retires such a row until it does",
+      self.value,
+      Status::ALL
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+    )
+  }
+}
+
+impl StdError for UnknownStatus {}
+
+/// A row this build cannot read, and what its `status` column actually says.
+///
+/// Reported rather than defaulted: the same instinct that keeps `check` from
+/// calling an unreadable file an unstamped one. Such a row is left out of every
+/// listing and every write, and is not retired by `mark_gone` either — the only
+/// thing that happens to it is this finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableRow {
+  pub src_path: String,
+  /// What the column holds, verbatim.
+  pub status: String,
+}
 
 /// The `meta` row holding the salt every `dir=` digest is mixed with.
 const SALT_KEY: &str = "salt";
@@ -58,7 +266,7 @@ pub struct Record {
   pub format: Option<String>,
   /// Normalized "20240714-143022" (EXIF date, else mtime), taken at ingest.
   pub taken_at: Option<String>,
-  pub status: String,
+  pub status: Status,
   pub decision: Option<String>,
   /// P(true) for each question, as JSON: `{"portrait":0.91,"blur":0.02,...}`.
   /// Written and read by `decide::Answers`, so what a question means lives in
@@ -414,7 +622,7 @@ impl HashIndex {
 #[derive(Debug)]
 pub struct ClusterRow {
   pub src_path: String,
-  pub status: String,
+  pub status: Status,
   /// The source's own content hash, which is the half of a `dup=` line that still
   /// matches after the source has been renamed, moved, or copied without its
   /// timestamps.
@@ -440,7 +648,7 @@ pub struct DecisionRow {
   /// that and for nothing else — it is also what the rows are sorted by, which is
   /// what makes two renders of one database byte-identical.
   pub src_path: String,
-  pub status: String,
+  pub status: Status,
   /// The two hashes, which under `[output] identity = "none"` are the whole record:
   /// enough to recognise the photo again, not enough to remember it.
   pub sha256: Option<String>,
@@ -615,16 +823,34 @@ impl Manifest {
   pub fn set_state(
     &self,
     src_path: &str,
-    status: &str,
+    status: Status,
     decision: Option<&str>,
     out_path: &str,
   ) -> Result<()> {
     let conn = self.conn();
     conn.execute(
             "UPDATE photos SET status = ?1, decision = ?2, out_path = ?3, ingested_at = ?4 WHERE src_path = ?5",
-            params![status, decision, out_path, naming::now_secs(), src_path],
+            params![status.as_str(), decision, out_path, naming::now_secs(), src_path],
         )?;
     Ok(())
+  }
+
+  /// Write a `status` the type has no name for.
+  ///
+  /// Test-only on purpose: after this step there is no way left to *put* such a
+  /// value in through the API, which is the point, and the test that asks what
+  /// happens to one still has to be able to make one. It stands in for the three
+  /// ways a library really acquires it — a row written by a build since retired,
+  /// a hand in `sqlite3`, and a column that has rotted.
+  #[cfg(test)]
+  pub(crate) fn set_raw_status(&self, src_path: &str, status: &str) {
+    let conn = self.conn();
+    conn
+      .execute(
+        "UPDATE photos SET status = ?1 WHERE src_path = ?2",
+        params![status, src_path],
+      )
+      .unwrap();
   }
 
   /// Every row that claims an output file, with the path it claims. Used to
@@ -676,7 +902,8 @@ impl Manifest {
              occasion_id = NULL",
             params![
                 &r.src_path, &r.size, &r.mtime_ns, &r.sha256, &r.phash, &r.format, &r.taken_at,
-                &r.status, &r.decision, &r.answers, &r.near_of, &r.near_dist, &r.out_path,
+                r.status.as_str(), &r.decision, &r.answers, &r.near_of, &r.near_dist,
+                &r.out_path,
                 &r.out_bytes, &r.error,
                 r.ingested_at.unwrap_or_else(naming::now_secs),
             ],
@@ -697,7 +924,7 @@ impl Manifest {
              out_path = COALESCE(?6, out_path) \
              WHERE src_path = ?7",
             params![
-                STATUS_ERROR,
+                Status::Error.as_str(),
                 &r.size,
                 &r.mtime_ns,
                 &r.error,
@@ -836,8 +1063,8 @@ impl Manifest {
                 mtime_ns,
                 naming::now_secs(),
                 old,
-                STATUS_GONE,
-                STATUS_PLACED
+                Status::Gone.as_str(),
+                Status::Placed.as_str()
             ],
         )?;
     if moved > 0 {
@@ -873,7 +1100,7 @@ impl Manifest {
       .query_map([], |r| {
         Ok(ClusterRow {
           src_path: r.get(0)?,
-          status: r.get(1)?,
+          status: status_column(r, 1)?,
           sha256: r.get(2)?,
           near_of: r.get(3)?,
           near_dist: r.get(4)?,
@@ -911,11 +1138,11 @@ impl Manifest {
         ORDER BY src_path",
     )?;
     let rows = stmt.query_map(
-      params![STATUS_EXCLUDED, STATUS_ERROR],
+      params![Status::Excluded.as_str(), Status::Error.as_str()],
       |r| {
         Ok(DecisionRow {
           src_path: r.get(0)?,
-          status: r.get(1)?,
+          status: status_column(r, 1)?,
           sha256: r.get(2)?,
           phash: r.get(3)?,
           decision: r.get(4)?,
@@ -925,13 +1152,23 @@ impl Manifest {
         })
       },
     )?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    // Propagated rather than `filter_map`-ed away like the read-only listings:
+    // every row here is a decision, and a row that failed to parse and was
+    // dropped anyway is an exclusion that quietly left the record. It cannot
+    // happen as written — the `WHERE` above selects two of the seven statuses,
+    // both of which parse — which is exactly why it is worth spelling out.
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
   }
 
   /// Mark rows under `root` whose source file vanished as `gone`. Outputs
   /// are never deleted; this only records reality in the manifest. Excluded
   /// rows are skipped: that decision is about the contents, so it outlives
   /// the original.
+  ///
+  /// The list of what *may* be retired comes from [`Status::in_library`] rather
+  /// than from a pair of `!=`, so a `status` this build has no name for is left
+  /// exactly as it is. Retiring a row is a reclassification, and reclassifying a
+  /// row nobody can read is the one way a bad value could stop being a finding.
   pub fn mark_gone(
     &self,
     root: &str,
@@ -942,10 +1179,17 @@ impl Manifest {
     let seen: HashSet<&str> =
       seen.iter().map(|s| s.as_str()).collect();
     let conn = self.conn();
-    let mut stmt =
-            conn.prepare("SELECT src_path FROM photos WHERE status != ?1 AND status != ?2")?;
+    let (placeholders, retire) =
+      Status::placeholders(&Status::in_library());
+    let sql = format!(
+      "SELECT src_path FROM photos \
+         WHERE status IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let paths: Vec<String> = stmt
-      .query_map(params![STATUS_GONE, STATUS_EXCLUDED], |r| r.get(0))?
+      .query_map(rusqlite::params_from_iter(retire.iter()), |r| {
+        r.get(0)
+      })?
       .filter_map(|r| r.ok())
       .collect();
     let mut n = 0;
@@ -953,12 +1197,49 @@ impl Manifest {
       if p.starts_with(&prefix) && !seen.contains(p.as_str()) {
         conn.execute(
           "UPDATE photos SET status = ?1 WHERE src_path = ?2",
-          params![STATUS_GONE, p],
+          params![Status::Gone.as_str(), p],
         )?;
         n += 1;
       }
     }
     Ok(n)
+  }
+
+  /// Every row whose `status` column holds something this build has no name
+  /// for, in `src_path` order.
+  ///
+  /// The finding behind [`Status::from_str`] having no fallback. Nothing else
+  /// can be said about such a row and nothing else is done to it: it is left out
+  /// of every listing, never weighed by `stats`, never requeued, never retired,
+  /// and the whole library is not held hostage to it — which is why this is a
+  /// query of its own rather than a variant on [`Status`] that everything would
+  /// then have to tolerate.
+  ///
+  /// [`ingest`] asks it once, before building the queue, so that one unreadable
+  /// row costs the run one photo rather than every photo in it.
+  ///
+  /// Tested against [`Status::ALL`] in SQL, not by reading every row: a library
+  /// of seventy-five thousand photos answers this in one scan either way, and a
+  /// row that failed to parse could not be handed back to be reported.
+  pub fn unreadable_rows(&self) -> Result<Vec<UnreadableRow>> {
+    let conn = self.conn();
+    let (placeholders, statuses) = Status::placeholders(&Status::ALL);
+    let sql = format!(
+      "SELECT src_path, status FROM photos \
+         WHERE status NOT IN ({placeholders}) \
+        ORDER BY src_path"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+      rusqlite::params_from_iter(statuses.iter()),
+      |r| {
+        Ok(UnreadableRow {
+          src_path: r.get(0)?,
+          status: r.get(1)?,
+        })
+      },
+    )?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
   }
 
   /// The library-wide facts, both minted once and both marked `regenerate = 0`.
@@ -1066,17 +1347,34 @@ impl Manifest {
   /// exactly the floor the rest of the tool uses.
   pub fn stats(&self, min_category: f64) -> Result<Stats> {
     let conn = self.conn();
+    // Every row, under the name its own column holds: a status this build has no
+    // name for shows up there under that name rather than folded into one of the
+    // seven — which is why this is the one breakdown carrying no status guard.
     let by_status = group_counts(
-            &conn,
-            "SELECT status, COUNT(*) FROM photos GROUP BY status ORDER BY status",
-        )?;
+      &conn,
+      "SELECT status, COUNT(*) FROM photos \
+         GROUP BY status ORDER BY status",
+      &[],
+    )?;
+    // Every guard from here on asks the type first: a row nobody can read is
+    // reported by `check`, not weighed here as a photo. `by_decision` spans the
+    // whole library — keepers, exclusions and retired rows all had one — so it is
+    // bounded by the seven rather than by [`Status::in_library`]. A row outside
+    // the seven is a decision this build cannot name, so it belongs in no count
+    // of them.
+    let (named, all) = Status::placeholders(&Status::ALL);
     let by_decision = group_counts(
-            &conn,
-            "SELECT decision, COUNT(*) FROM photos WHERE decision IS NOT NULL GROUP BY decision ORDER BY decision",
-        )?;
+      &conn,
+      &format!(
+        "SELECT decision, COUNT(*) FROM photos \
+                 WHERE decision IS NOT NULL AND status IN ({named}) \
+                 GROUP BY decision ORDER BY decision"
+      ),
+      &all,
+    )?;
     let (placed_source_bytes, placed_out_bytes): (i64, i64) = conn.query_row(
             "SELECT COALESCE(SUM(size), 0), COALESCE(SUM(out_bytes), 0) FROM photos WHERE status = ?1",
-            params![STATUS_PLACED],
+            params![Status::Placed.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
     // Exact duplicates also record `near_of`; only near-duplicates record
@@ -1098,15 +1396,25 @@ impl Manifest {
     // in `exclude/` beside the keepers, right above a `placed:` line that counts
     // only what is left. Duplicates never reached the model, so they have no
     // answers to contribute either.
+    //
+    // The list is [`Status::in_library`], which is the same one `mark_gone` asks,
+    // rather than a pair of statuses to exclude: that way a status this build has
+    // no name for falls outside as a matter of course, on the ground that a row
+    // nobody can read gets reported rather than weighed — not because somebody
+    // added it to a list of things to leave out.
+    let (library, library_values) =
+      Status::placeholders(&Status::in_library());
     let by_category = {
-      let mut stmt = conn.prepare(
+      let sql = format!(
         "SELECT answers FROM photos \
-         WHERE answers IS NOT NULL AND status NOT IN (?1, ?2)",
-      )?;
+         WHERE answers IS NOT NULL AND status IN ({library})"
+      );
+      let mut stmt = conn.prepare(&sql)?;
       let rows: Vec<String> = stmt
-        .query_map(params![STATUS_GONE, STATUS_EXCLUDED], |r| {
-          r.get(0)
-        })?
+        .query_map(
+          rusqlite::params_from_iter(library_values.iter()),
+          |r| r.get(0),
+        )?
         .filter_map(|r| r.ok())
         .collect();
       crate::decide::tally(&rows, min_category)
@@ -1175,22 +1483,42 @@ impl Manifest {
   /// rows are read and then ignored by the grouping itself: a photo you threw out
   /// does not belong to the party, and it must not help reach `min_photos`.
   ///
+  /// Both halves of that are the same question — [`Status::is_groupable`] — so
+  /// the `WHERE` is built from the statuses that answer it rather than from one
+  /// constant, and `placed` is asked of the type on the way out. A third status
+  /// that meant "in the library" would join both lists at once, or neither, but
+  /// could not be grouped by this query and ungrouped by the pass reading it.
+  ///
   /// Rows with no `taken_at` are left out entirely: nothing can be derived from
   /// them, and an id would be a guess wearing a timestamp.
   pub fn occasion_rows(&self) -> Result<Vec<OccasionRow>> {
     let conn = self.conn();
-    let mut stmt = conn.prepare(
-            "SELECT src_path, taken_at, mtime_ns, occasion_id, status = ?1 FROM photos \
-             WHERE taken_at IS NOT NULL AND (status = ?1 OR occasion_id IS NOT NULL)",
-        )?;
+    let groupable: Vec<Status> = Status::ALL
+      .into_iter()
+      .filter(|s| s.is_groupable())
+      .collect();
+    let (placeholders, values) = Status::placeholders(&groupable);
+    let sql = format!(
+      "SELECT src_path, taken_at, mtime_ns, occasion_id, status \
+         FROM photos \
+        WHERE taken_at IS NOT NULL \
+          AND (status IN ({placeholders}) \
+               OR occasion_id IS NOT NULL)"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
-      .query_map(params![STATUS_PLACED], |r| {
+      .query_map(rusqlite::params_from_iter(values.iter()), |r| {
+        let status: String = r.get(4)?;
         Ok(OccasionRow {
           src_path: r.get(0)?,
           taken_at: r.get(1)?,
           mtime_ns: r.get(2)?,
           occasion_id: r.get(3)?,
-          placed: r.get(4)?,
+          // A status nothing can read is not groupable, and is not *hidden* by
+          // that either: [`Manifest::unreadable_rows`] is where a value nobody
+          // has a name for gets reported.
+          placed: Status::from_str(&status)
+            .is_ok_and(|s| s.is_groupable()),
         })
       })?
       .filter_map(|r| r.ok())
@@ -1336,7 +1664,7 @@ impl Manifest {
              (SELECT COUNT(DISTINCT occasion_id) FROM photos \
               WHERE occasion_id IS NOT NULL) \
              FROM photos WHERE status = ?1",
-      params![STATUS_PLACED],
+      params![Status::Placed.as_str()],
       |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     Ok(SessionList {
@@ -1529,7 +1857,7 @@ impl Manifest {
              ORDER BY COALESCE(taken_at, ''), src_path",
     )?;
     let rows = stmt.query_map(
-      params![STATUS_PLACED, Decision::Keep.as_str(), all],
+      params![Status::Placed.as_str(), Decision::Keep.as_str(), all],
       |r| {
         Ok(CaptionTarget {
           src_path: r.get(0)?,
@@ -1564,7 +1892,7 @@ impl Manifest {
     let (keepers, described, landmarks) = conn.query_row(
       "SELECT COUNT(*), COUNT(alt), COUNT(landmark) FROM photos \
              WHERE status = ?1 AND decision = ?2",
-      params![STATUS_PLACED, Decision::Keep.as_str()],
+      params![Status::Placed.as_str(), Decision::Keep.as_str()],
       |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     Ok(CaptionCounts {
@@ -1617,8 +1945,10 @@ impl Manifest {
     sql.push_str(&format!(
       " ORDER BY COALESCE(taken_at, '') DESC, src_path LIMIT {limit}"
     ));
-    let mut args: Vec<String> =
-      vec![STATUS_PLACED.into(), Decision::Keep.as_str().into()];
+    let mut args: Vec<String> = vec![
+      Status::Placed.as_str().into(),
+      Decision::Keep.as_str().into(),
+    ];
     args.extend(terms.iter().map(|t| t.to_ascii_lowercase()));
     // The guard goes before the counts: `caption_counts` takes the same lock, and
     // the connection behind it is not re-entrant.
@@ -1699,7 +2029,7 @@ fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<Record> {
     phash: row.get(4)?,
     format: row.get(5)?,
     taken_at: row.get(6)?,
-    status: row.get(7)?,
+    status: status_column(row, 7)?,
     decision: row.get(8)?,
     answers: row.get(9)?,
     near_of: row.get(10)?,
@@ -1716,13 +2046,43 @@ fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<Record> {
   })
 }
 
+/// Read a `status` column as a [`Status`], naming the row when it cannot.
+///
+/// The SQL boundary in both directions: rows go out as [`Status::as_str`] and
+/// come back through here. Column 0 is `src_path` in every statement that reads
+/// one, which is what lets the failure point at the row to fix rather than at a
+/// value to go and look for.
+fn status_column(
+  row: &rusqlite::Row,
+  index: usize,
+) -> rusqlite::Result<Status> {
+  let value: String = row.get(index)?;
+  Status::from_str(&value).map_err(|mut unknown| {
+    unknown.src_path = Some(row.get(0).unwrap_or_default());
+    Error::FromSqlConversionFailure(
+      index,
+      Type::Text,
+      Box::new(unknown),
+    )
+  })
+}
+
+/// A `SELECT col, COUNT(*) … GROUP BY … ORDER BY …` into pairs.
+///
+/// `statuses` fills a `status IN (…)` the caller built with
+/// [`Status::placeholders`]; pass `&[]` for a breakdown that weighs no status at
+/// all, which is exactly one of the three below and is the exception rather than
+/// the default.
 fn group_counts(
   conn: &Connection,
   sql: &str,
+  statuses: &[&'static str],
 ) -> Result<Vec<(String, i64)>> {
   let mut stmt = conn.prepare(sql)?;
   let rows = stmt
-    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .query_map(rusqlite::params_from_iter(statuses.iter()), |r| {
+      Ok((r.get(0)?, r.get(1)?))
+    })?
     .filter_map(|r| r.ok())
     .collect();
   Ok(rows)
@@ -1741,12 +2101,12 @@ mod tests {
     Manifest::open(Path::new(":memory:")).unwrap()
   }
 
-  fn rec(path: &str, status: &str) -> Record {
+  fn rec(path: &str, status: Status) -> Record {
     Record {
       src_path: path.into(),
       size: 100,
       mtime_ns: 42,
-      status: status.into(),
+      status,
       ..Default::default()
     }
   }
@@ -1755,18 +2115,147 @@ mod tests {
   fn upsert_get_replace() {
     let m = mem();
     assert!(m.get("/a.jpg").unwrap().is_none());
-    m.upsert(&rec("/a.jpg", STATUS_PLACED)).unwrap();
+    m.upsert(&rec("/a.jpg", Status::Placed)).unwrap();
     let r = m.get("/a.jpg").unwrap().unwrap();
-    assert_eq!(r.status, STATUS_PLACED);
-    m.upsert(&rec("/a.jpg", STATUS_DUP_NEAR)).unwrap();
+    assert_eq!(r.status, Status::Placed);
+    m.upsert(&rec("/a.jpg", Status::DupNear)).unwrap();
     let r = m.get("/a.jpg").unwrap().unwrap();
-    assert_eq!(r.status, STATUS_DUP_NEAR);
+    assert_eq!(r.status, Status::DupNear);
+  }
+
+  /// Every status is a string out and the same status back, and the seven are
+  /// all there is.
+  ///
+  /// The one test the "no migration" decision needs: the column is TEXT, these
+  /// are its values, and nothing but [`Status::as_str`] and
+  /// [`Status::from_str`] stands between them. If a variant is added and the
+  /// round trip is not asked of it, this is the test that says so.
+  #[test]
+  fn every_status_round_trips_through_the_column() {
+    let mut spelled: Vec<&str> =
+      Status::ALL.iter().map(|s| s.as_str()).collect();
+    assert_eq!(spelled.len(), 7, "the seven, no more");
+    spelled.sort_unstable();
+    spelled.dedup();
+    assert_eq!(spelled.len(), 7, "one spelling each");
+    for status in Status::ALL {
+      let word = status.as_str();
+      assert_eq!(
+        word.parse::<Status>(),
+        Ok(status),
+        "`{word}` must read back as {status}"
+      );
+      assert_eq!(status.to_string(), word);
+      let m = mem();
+      m.upsert(&rec("/a.jpg", status)).unwrap();
+      assert_eq!(
+        m.get("/a.jpg").unwrap().unwrap().status,
+        status,
+        "{status} must survive the column it is written to"
+      );
+    }
+  }
+
+  /// A value the type has no name for fails, and says which one it was.
+  ///
+  /// There is no `Status::Unknown`, and reading a nonsense value as any of the
+  /// seven is what this rules out: `placed` would re-weigh a row as a photo,
+  /// `gone` would hide it, and both would look like a normal run.
+  #[test]
+  fn a_status_nobody_knows_fails_naming_itself() {
+    let error = "shelved".parse::<Status>().unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("shelved"), "{message}");
+    // And enumerates what it wanted, from the type: an operator reading this
+    // has no reason to have opened this file.
+    for status in Status::ALL {
+      assert!(
+        message.contains(status.as_str()),
+        "{message} should list {status}"
+      );
+    }
+  }
+
+  /// A row whose `status` this build cannot read is a finding, and is otherwise
+  /// left alone.
+  ///
+  /// Every one of these is the alternative to the one bad default: counting it
+  /// as a photo, grouping it, retiring it, exporting it, or handing it to a run
+  /// that would then overwrite it. `check` is where such a row surfaces, and
+  /// `get` — the read that every write is guarded by — refuses to answer rather
+  /// than guess, which is why the row cannot be requeued either.
+  #[test]
+  fn a_row_nobody_can_read_is_reported_and_left_alone() {
+    let m = mem();
+    let mut row = rec("/src/a.jpg", Status::Placed);
+    row.taken_at = Some("20240615-132000".into());
+    row.decision = Some("keep".into());
+    row.answers = Some(r#"{"screenshot":0.91}"#.into());
+    row.out_path = Some("/out/final/20240615-132000.jpg".into());
+    m.upsert(&row).unwrap();
+    m.set_raw_status("/src/a.jpg", "shelved");
+
+    assert_eq!(
+      m.unreadable_rows().unwrap(),
+      vec![UnreadableRow {
+        src_path: "/src/a.jpg".into(),
+        status: "shelved".into()
+      }],
+      "the row is reported, with the value that made it unreadable"
+    );
+    // Not read, so not requeued, not rewritten, not reclassified.
+    let error = format!("{:#}", m.get("/src/a.jpg").unwrap_err());
+    assert!(error.contains("shelved"), "{error}");
+    assert!(error.contains("/src/a.jpg"), "{error}");
+
+    // Not a photo, in the one number that weighs them; and not hidden either,
+    // since the breakdown lists it under the name the column actually has.
+    let stats = m.stats(0.5).unwrap();
+    assert_eq!(stats.placed_source_bytes, 0);
+    assert_eq!(stats.placed_out_bytes, 0);
+    assert_eq!(stats.by_status, vec![("shelved".to_string(), 1)]);
+    // And weighed by nothing else it has to be *in* to be counted. Both of these
+    // are the row's own columns, which is what makes them easy to read without
+    // asking the status first — and a `keep` folded into `decisions:` or a
+    // `screenshot` folded into `categories:` is a photo the library is being
+    // described as holding, on the strength of a value nobody could read.
+    assert_eq!(stats.by_decision, Vec::new());
+    assert_eq!(stats.by_category, Vec::new());
+
+    // Not in an occasion. It is read — a row carrying a session id has to be,
+    // so that the id can be cleared — but it is not groupable, and the refresh
+    // takes the id away rather than deriving a new one from the timestamp.
+    m.set_occasions(&[(
+      "/src/a.jpg".into(),
+      Some("20240615-132000".into()),
+    )])
+    .unwrap();
+    let rows = m.occasion_rows().unwrap();
+    assert_eq!(rows.len(), 1, "read for the id it carries");
+    assert!(!rows[0].placed, "not groupable");
+    let grouped =
+      occasion::refresh(&m, &Occasions::default()).unwrap();
+    assert_eq!(grouped.photos, 0, "it groups nothing");
+    assert!(
+      m.occasion_rows().unwrap().is_empty(),
+      "and the id it was holding is gone"
+    );
+
+    // Not exported: `decisions.tsv` is the record of decisions this build can
+    // name, and a row it cannot read is not one it should be rendering.
+    assert!(m.decisions().unwrap().is_empty());
+    // Not standing behind a cluster, and not a keeper awaiting a caption.
+    assert!(m.cluster_rows().unwrap().is_empty());
+    assert!(m.caption_targets(true).unwrap().is_empty());
+    // And not retired by a run that saw its source go missing: retiring it
+    // would be a reclassification made out of a parse failure.
+    assert_eq!(m.mark_gone("/src", &[]).unwrap(), 0);
   }
 
   #[test]
   fn hashes_roundtrip() {
     let m = mem();
-    let mut r = rec("/a.jpg", STATUS_PLACED);
+    let mut r = rec("/a.jpg", Status::Placed);
     r.phash = Some("a1b2c3d4e5f60708".into());
     r.sha256 = Some("deadbeef".into());
     m.upsert(&r).unwrap();
@@ -1784,35 +2273,35 @@ mod tests {
   #[test]
   fn mark_gone_only_under_root() {
     let m = mem();
-    m.upsert(&rec("/src/kept.jpg", STATUS_PLACED)).unwrap();
-    m.upsert(&rec("/src/deleted.jpg", STATUS_PLACED)).unwrap();
-    m.upsert(&rec("/other/photo.jpg", STATUS_PLACED)).unwrap();
+    m.upsert(&rec("/src/kept.jpg", Status::Placed)).unwrap();
+    m.upsert(&rec("/src/deleted.jpg", Status::Placed)).unwrap();
+    m.upsert(&rec("/other/photo.jpg", Status::Placed)).unwrap();
     let n =
       m.mark_gone("/src", &["/src/kept.jpg".to_string()]).unwrap();
     assert_eq!(n, 1);
     assert_eq!(
       m.get("/src/deleted.jpg").unwrap().unwrap().status,
-      STATUS_GONE
+      Status::Gone
     );
     assert_eq!(
       m.get("/src/kept.jpg").unwrap().unwrap().status,
-      STATUS_PLACED
+      Status::Placed
     );
     assert_eq!(
       m.get("/other/photo.jpg").unwrap().unwrap().status,
-      STATUS_PLACED
+      Status::Placed
     );
   }
 
   #[test]
   fn stats_and_review() {
     let m = mem();
-    let mut keep = rec("/a.jpg", STATUS_PLACED);
+    let mut keep = rec("/a.jpg", Status::Placed);
     keep.decision = Some("keep".into());
     keep.out_bytes = 20;
     keep.out_path =
       Some("/out/final/20240714-143022_aaaaaaaa.jpg".into());
-    let mut review = rec("/b.jpg", STATUS_PLACED);
+    let mut review = rec("/b.jpg", Status::Placed);
     review.decision = Some(Decision::Review.as_str().into());
     review.out_bytes = 30;
     review.answers =
@@ -1822,15 +2311,15 @@ mod tests {
     // Placed by a --no-decide pass: nothing decided it, so a human has to.
     m.upsert(&keep).unwrap();
     m.upsert(&review).unwrap();
-    let mut undecided = rec("/d.jpg", STATUS_PLACED);
+    let mut undecided = rec("/d.jpg", Status::Placed);
     undecided.out_path =
       Some("/out/review/20240714-143024_cccccccc.jpg".into());
     m.upsert(&undecided).unwrap();
     // An exact duplicate records near_of but no distance; only the
     // near-duplicate should count as flagged.
-    let mut exact = rec("/c.jpg", STATUS_DUP_EXACT);
+    let mut exact = rec("/c.jpg", Status::DupExact);
     exact.near_of = Some("/a.jpg".into());
-    let mut near = rec("/e.jpg", STATUS_DUP_NEAR);
+    let mut near = rec("/e.jpg", Status::DupNear);
     near.near_of = Some("/a.jpg".into());
     near.near_dist = Some(3);
     m.upsert(&exact).unwrap();
@@ -1838,7 +2327,7 @@ mod tests {
     // An exclusion keeps its answers — they are the story of why it went out —
     // but it is no longer in the library, so it must not be counted as one of
     // the library's categories.
-    let mut excluded = rec("/g.jpg", STATUS_EXCLUDED);
+    let mut excluded = rec("/g.jpg", Status::Excluded);
     excluded.decision = Some(Decision::Exclude.as_str().into());
     excluded.answers =
       Some(r#"{"screenshot":0.94,"document":0.6}"#.into());
@@ -1847,7 +2336,7 @@ mod tests {
     assert_eq!(
       s.by_status
         .iter()
-        .find(|(k, _)| k == STATUS_PLACED)
+        .find(|(k, _)| k == Status::Placed.as_str())
         .map(|(_, v)| *v),
       Some(3)
     );
@@ -1885,27 +2374,27 @@ mod tests {
   #[test]
   fn review_list_follows_the_folder() {
     let m = mem();
-    let mut excluded = rec("/a.jpg", STATUS_PLACED);
+    let mut excluded = rec("/a.jpg", Status::Placed);
     excluded.decision = Some(Decision::Exclude.as_str().into());
     excluded.out_path =
       Some("/out/review/20240714-143022_aaaaaaaa.jpg".into());
     // A no-decide pass placed it, then a run with a broken model errored on
     // it. Neither the decision nor `placed` describes this row any more.
-    let mut failed = rec("/b.jpg", STATUS_ERROR);
+    let mut failed = rec("/b.jpg", Status::Error);
     failed.error = Some("http status: 400".into());
     failed.out_path =
       Some("/out/review/20240714-143023_bbbbbbbb.jpg".into());
     // Same prefix, different folder.
-    let mut elsewhere = rec("/c.jpg", STATUS_PLACED);
+    let mut elsewhere = rec("/c.jpg", Status::Placed);
     elsewhere.decision = Some(Decision::Review.as_str().into());
     elsewhere.out_path =
       Some("/out/reviewer/20240714-143024_cccccccc.jpg".into());
     // A kept error copy lives in the errors folder, not here.
-    let mut kept = rec("/d.jpg", STATUS_ERROR);
+    let mut kept = rec("/d.jpg", Status::Error);
     kept.out_path =
       Some("/out/errors/20240714-143025_dddddddd.jpg".into());
     // Duplicates have no output at all.
-    let dup = rec("/e.jpg", STATUS_DUP_EXACT);
+    let dup = rec("/e.jpg", Status::DupExact);
     for r in [&excluded, &failed, &elsewhere, &kept, &dup] {
       m.upsert(r).unwrap();
     }
@@ -1930,15 +2419,15 @@ mod tests {
   #[test]
   fn review_list_can_narrow_to_one_decision() {
     let m = mem();
-    let mut excluded = rec("/a.jpg", STATUS_PLACED);
+    let mut excluded = rec("/a.jpg", Status::Placed);
     excluded.decision = Some(Decision::Exclude.as_str().into());
     excluded.out_path =
       Some("/out/review/20240714-143022_aaaaaaaa.jpg".into());
-    let mut unsure = rec("/b.jpg", STATUS_PLACED);
+    let mut unsure = rec("/b.jpg", Status::Placed);
     unsure.decision = Some(Decision::Review.as_str().into());
     unsure.out_path =
       Some("/out/review/20240714-143023_bbbbbbbb.jpg".into());
-    let mut undecided = rec("/c.jpg", STATUS_PLACED);
+    let mut undecided = rec("/c.jpg", Status::Placed);
     undecided.out_path =
       Some("/out/review/20240714-143024_cccccccc.jpg".into());
     for r in [&excluded, &unsure, &undecided] {
@@ -1968,27 +2457,27 @@ mod tests {
   #[test]
   fn captions_are_queued_for_keepers_only() {
     let m = mem();
-    let mut keeper = rec("/k.jpg", STATUS_PLACED);
+    let mut keeper = rec("/k.jpg", Status::Placed);
     keeper.decision = Some(Decision::Keep.as_str().into());
     keeper.out_path =
       Some("/out/final/20240615-180000_aaaaaaaa.jpg".into());
-    let mut unsure = rec("/r.jpg", STATUS_PLACED);
+    let mut unsure = rec("/r.jpg", Status::Placed);
     unsure.decision = Some(Decision::Review.as_str().into());
     unsure.out_path =
       Some("/out/review/20240615-180100_bbbbbbbb.jpg".into());
     // Placed by `--no-decide`: nobody has declared this one a keeper.
-    let mut undecided = rec("/u.jpg", STATUS_PLACED);
+    let mut undecided = rec("/u.jpg", Status::Placed);
     undecided.out_path =
       Some("/out/review/20240615-180200_cccccccc.jpg".into());
     // A keeper with no output has no JPEG to read.
-    let mut no_output = rec("/n.jpg", STATUS_PLACED);
+    let mut no_output = rec("/n.jpg", Status::Placed);
     no_output.decision = Some(Decision::Keep.as_str().into());
     // Out of the library, and never in one.
-    let mut excluded = rec("/e.jpg", STATUS_EXCLUDED);
+    let mut excluded = rec("/e.jpg", Status::Excluded);
     excluded.decision = Some(Decision::Exclude.as_str().into());
     excluded.out_path =
       Some("/out/exclude/20240615-180300_dddddddd.jpg".into());
-    let dup = rec("/d.jpg", STATUS_DUP_EXACT);
+    let dup = rec("/d.jpg", Status::DupExact);
     for r in
       [&keeper, &unsure, &undecided, &no_output, &excluded, &dup]
     {
@@ -2051,7 +2540,7 @@ mod tests {
   fn the_caption_queue_is_oldest_first() {
     let m = mem();
     let keeper = |src: &str, taken: Option<&str>| {
-      let mut r = rec(src, STATUS_PLACED);
+      let mut r = rec(src, Status::Placed);
       r.decision = Some(Decision::Keep.as_str().into());
       r.taken_at = taken.map(|t| t.to_string());
       r.out_path = Some(format!("/f/{src}.jpg"));
@@ -2088,7 +2577,7 @@ mod tests {
   #[test]
   fn a_reprocess_keeps_the_caption_and_drops_the_derived_id() {
     let m = mem();
-    let mut keeper = rec("/a.jpg", STATUS_PLACED);
+    let mut keeper = rec("/a.jpg", Status::Placed);
     keeper.decision = Some(Decision::Keep.as_str().into());
     keeper.taken_at = Some("20240615-180000".into());
     keeper.out_path =
@@ -2134,7 +2623,7 @@ mod tests {
 
     // A failed attempt, then a run that places it again: the caption outlives
     // both, because neither one can produce a better sentence.
-    m.mark_error(&rec("/a.jpg", STATUS_ERROR)).unwrap();
+    m.mark_error(&rec("/a.jpg", Status::Error)).unwrap();
     m.upsert(&keeper).unwrap();
     let (hits, counts) = m.captions(&["bicycle".into()], 10).unwrap();
     assert_eq!(hits.len(), 1, "still findable by what it says");
@@ -2153,7 +2642,7 @@ mod tests {
     let m = mem();
     let described =
       |src: &str, taken: &str, alt: &str, landmark: Option<&str>| {
-        let mut r = rec(src, STATUS_PLACED);
+        let mut r = rec(src, Status::Placed);
         r.decision = Some(Decision::Keep.as_str().into());
         r.taken_at = Some(taken.into());
         r.out_path = Some(format!("/f/{taken}.jpg"));
@@ -2174,12 +2663,12 @@ mod tests {
     );
     // A keeper nothing has described yet, and a caption belonging to a photo that
     // is no longer in the library.
-    let mut quiet = rec("/c.jpg", STATUS_PLACED);
+    let mut quiet = rec("/c.jpg", Status::Placed);
     quiet.decision = Some(Decision::Keep.as_str().into());
     quiet.out_path =
       Some("/out/final/20240617-090000_cccccccc.jpg".into());
     m.upsert(&quiet).unwrap();
-    let mut vetoed = rec("/e.jpg", STATUS_EXCLUDED);
+    let mut vetoed = rec("/e.jpg", Status::Excluded);
     vetoed.out_path =
       Some("/out/exclude/20240618-090000_dddddddd.jpg".into());
     m.upsert(&vetoed).unwrap();
@@ -2245,7 +2734,7 @@ mod tests {
   #[test]
   fn mark_error_keeps_previous_result() {
     let m = mem();
-    let mut placed = rec("/a.jpg", STATUS_PLACED);
+    let mut placed = rec("/a.jpg", Status::Placed);
     placed.sha256 = Some("deadbeef".into());
     placed.phash = Some("a1b2c3d4e5f60708".into());
     placed.decision = Some("keep".into());
@@ -2254,13 +2743,13 @@ mod tests {
     placed.out_bytes = 4242;
     m.upsert(&placed).unwrap();
 
-    let mut failed = rec("/a.jpg", STATUS_ERROR);
+    let mut failed = rec("/a.jpg", Status::Error);
     failed.size = 999;
     failed.error = Some("model unreachable".into());
     m.mark_error(&failed).unwrap();
 
     let r = m.get("/a.jpg").unwrap().unwrap();
-    assert_eq!(r.status, STATUS_ERROR);
+    assert_eq!(r.status, Status::Error);
     assert_eq!(r.error.as_deref(), Some("model unreachable"));
     assert_eq!(
       r.size, 999,
@@ -2275,7 +2764,7 @@ mod tests {
     // A kept JPEG in the errors folder takes over. The old output is gone
     // (that is why this photo was being reprocessed), so the row has to
     // point at the copy or the next attempt cannot clean it up.
-    let mut failed = rec("/a.jpg", STATUS_ERROR);
+    let mut failed = rec("/a.jpg", Status::Error);
     failed.out_path =
       Some("/out/errors/20240714-143022_a1b2c3d4.jpg".into());
     m.mark_error(&failed).unwrap();
@@ -2285,10 +2774,10 @@ mod tests {
     );
 
     // A brand-new path with no row gets the failure inserted instead.
-    m.mark_error(&rec("/brand-new.jpg", STATUS_ERROR)).unwrap();
+    m.mark_error(&rec("/brand-new.jpg", Status::Error)).unwrap();
     assert_eq!(
       m.get("/brand-new.jpg").unwrap().unwrap().status,
-      STATUS_ERROR
+      Status::Error
     );
   }
 
@@ -2299,7 +2788,7 @@ mod tests {
   #[test]
   fn a_folder_move_dates_the_row() {
     let m = mem();
-    let mut placed = rec("/a.jpg", STATUS_PLACED);
+    let mut placed = rec("/a.jpg", Status::Placed);
     placed.decision = Some("keep".into());
     placed.out_path = Some("/out/final/a.jpg".into());
     m.upsert(&placed).unwrap();
@@ -2320,7 +2809,7 @@ mod tests {
     // Exactly what the folder audit does when a JPEG turns up in `exclude/`.
     m.set_state(
       "/a.jpg",
-      STATUS_EXCLUDED,
+      Status::Excluded,
       Some("keep"),
       "/out/exclude/a.jpg",
     )
@@ -2569,10 +3058,10 @@ mod tests {
     let out = Scratch::new("keeper-sha");
     let live = out.file("20240714-143022_aaaaaaaa.jpg");
     let m = mem();
-    let mut dup = rec("/src/A-copy.jpg", STATUS_DUP_EXACT);
+    let mut dup = rec("/src/A-copy.jpg", Status::DupExact);
     dup.sha256 = Some("deadbeef".into());
     m.upsert(&dup).unwrap();
-    let mut keeper = rec("/src/a.jpg", STATUS_PLACED);
+    let mut keeper = rec("/src/a.jpg", Status::Placed);
     keeper.sha256 = Some("deadbeef".into());
     keeper.out_path = Some(live.clone());
     m.upsert(&keeper).unwrap();
@@ -2609,7 +3098,7 @@ mod tests {
   #[test]
   fn a_renamed_source_takes_its_row_and_its_cluster_with_it() {
     let m = mem();
-    let mut keeper = rec("/mnt/share/2008/a.jpg", STATUS_PLACED);
+    let mut keeper = rec("/mnt/share/2008/a.jpg", Status::Placed);
     keeper.sha256 = Some("deadbeef".into());
     keeper.phash = Some("a1b2c3d4e5f60708".into());
     keeper.taken_at = Some("20080324-143022".into());
@@ -2618,7 +3107,7 @@ mod tests {
     keeper.out_path =
       Some("/out/final/20080324-143022_a1b2c3d4.jpg".into());
     m.upsert(&keeper).unwrap();
-    let mut dup = rec("/mnt/share/2008/a-copy.jpg", STATUS_DUP_EXACT);
+    let mut dup = rec("/mnt/share/2008/a-copy.jpg", Status::DupExact);
     dup.sha256 = Some("other".into());
     dup.near_of = Some("/mnt/share/2008/a.jpg".into());
     m.upsert(&dup).unwrap();
@@ -2678,25 +3167,25 @@ mod tests {
   #[test]
   fn a_source_that_moved_back_is_not_gone_any_more() {
     let m = mem();
-    let mut row = rec("/src/a.jpg", STATUS_GONE);
+    let mut row = rec("/src/a.jpg", Status::Gone);
     row.sha256 = Some("deadbeef".into());
     m.upsert(&row).unwrap();
     m.relocate("/src/a.jpg", "/src/moved/a.jpg", 7, 8).unwrap();
     assert_eq!(
       m.get("/src/moved/a.jpg").unwrap().unwrap().status,
-      STATUS_PLACED,
+      Status::Placed,
       "found again is the whole of what this write knows how to say"
     );
 
     // And a status that is not `gone` is left exactly as it was: a rename is not a
     // re-decision, and an exclusion in particular outlives both its original and its
     // new address.
-    let mut vetoed = rec("/src/b.jpg", STATUS_EXCLUDED);
+    let mut vetoed = rec("/src/b.jpg", Status::Excluded);
     vetoed.decision = Some("exclude".into());
     m.upsert(&vetoed).unwrap();
     m.relocate("/src/b.jpg", "/src/moved/b.jpg", 7, 8).unwrap();
     let kept = m.get("/src/moved/b.jpg").unwrap().unwrap();
-    assert_eq!(kept.status, STATUS_EXCLUDED);
+    assert_eq!(kept.status, Status::Excluded);
     assert_eq!(kept.decision.as_deref(), Some("exclude"));
   }
 

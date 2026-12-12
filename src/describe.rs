@@ -688,7 +688,7 @@ fn note_packet(out_path: &str, rest: &provenance::Restamped) {
 mod tests {
   use super::*;
   use crate::decide::Decision;
-  use crate::manifest::{Record, STATUS_PLACED};
+  use crate::manifest::{Record, Status};
   use crate::model::Http;
   use exif::{In, Reader, Tag, Value as ExifValue};
   use std::io::{Cursor, ErrorKind};
@@ -1256,7 +1256,7 @@ mod tests {
       .unwrap();
       m.upsert(&Record {
         src_path: format!("/s/{i}.jpg"),
-        status: STATUS_PLACED.into(),
+        status: Status::Placed,
         decision: Some(Decision::Keep.as_str().into()),
         out_path: Some(
           dir.join(format!("{i}.jpg")).to_string_lossy().into_owned(),
@@ -1367,7 +1367,7 @@ mod tests {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
     m.upsert(&Record {
       src_path: "/s/0.jpg".into(),
-      status: STATUS_PLACED.into(),
+      status: Status::Placed,
       decision: Some(Decision::Keep.as_str().into()),
       out_path: Some(out.to_string_lossy().into_owned()),
       ..Default::default()
