@@ -2,7 +2,7 @@
 
 The reasoning behind the choices [README.md](../README.md) makes. Each section there carries a one-line version and links here.
 
-This is not a spec. Where the two disagree, the code is right and this document needs fixing. Module-level implementation rationale — why a file owns what it owns, what may not be decided where — lives in [internals.md](internals.md). `docs/plan-v1.md` through `docs/plan-v4.md` are the retired records of the four phases the tool has had; they overlap this file, and they are where a decision's history lives rather than its current justification.
+This is not a spec. Where the two disagree, the code is right and this document needs fixing. The plan in progress is [`PLAN.md`](../PLAN.md) in the repository root; [internals.md](internals.md) holds module-level implementation rationale. `docs/plan-v1.md` through `docs/plan-v4.md` are the retired records of the four phases the tool has had; they overlap this file, and they are where a decision's history lives rather than its current justification.
 
 ## The decision model
 
