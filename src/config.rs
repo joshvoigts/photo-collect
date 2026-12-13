@@ -340,6 +340,18 @@ fn one_or_many<'de, D: Deserializer<'de>>(
 }
 
 impl Config {
+  /// How many threads a pass gets: `[workers].count`, or one per CPU. The same
+  /// number for the ingest workers and for every sweep that reads one 64 KiB
+  /// prefix per file (`check`, `rebuild`), because what all three are bound by is
+  /// how fast the shares answer.
+  pub fn worker_count(&self) -> usize {
+    self.workers.count.filter(|n| *n > 0).unwrap_or_else(|| {
+      std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+    })
+  }
+
   /// Reject nonsense once, here, rather than turning a typo into thousands of
   /// identical per-file errors: `long_side = 0` yields a zero-sized resize and
   /// `quality = 0` fails the JPEG encoder, on every single photo.

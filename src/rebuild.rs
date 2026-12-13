@@ -44,14 +44,15 @@
 //! rebuild with no prior database therefore refuses to run until the salt is handed to
 //! it.
 
+use crate::audit::{decision_in, Evidence};
 use crate::cluster;
 use crate::config::Config;
 use crate::decide::{self, Answers, Decision};
+use crate::dirs::{canonical, Dirs, Folder};
 use crate::export;
 use crate::manifest::{HashIndex, Library, Manifest, Record, Status};
 use crate::naming;
 use crate::occasion;
-use crate::pipeline::{self, Dirs};
 use crate::provenance::{self, Reading};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -69,8 +70,10 @@ struct Found {
 
 /// Which folder a JPEG was read out of, and so what its row's status is.
 ///
-/// The same meaning `audit` gives the folders when a hand moves a file between them,
-/// spelled out again here because this list has a fourth member.
+/// Three of the four are a [`Folder`], so their meaning is the audit's and cannot
+/// drift from it — see [`crate::audit::decision_in`]. The fourth is here because a
+/// rebuild sweeps `errors/` too, and that folder is not an answer about the photo
+/// standing in it.
 ///
 /// **`errors/` is the one folder whose file says more than its row does, and the row
 /// stays as it is.** The copy in there is stamped, so a human can open the photo the
@@ -85,20 +88,19 @@ struct Found {
 /// here; improving on it in a way that changes what the library does next is not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
-  Final,
-  Review,
-  Exclude,
+  /// One of the three folders that hold an answer about a photo.
+  Folder(Folder),
+  /// `errors/`: a failure awaiting a retry, and the one folder this module reads
+  /// that the audit refuses to see a gesture in.
   Errors,
 }
 
 impl Origin {
   fn status(self) -> Status {
     match self {
-      // Both folders hold photos that are in the library: `review/` is one whose
-      // decision somebody still owes, which is a state the `decision` column says
-      // and not a different status.
-      Origin::Final | Origin::Review => Status::Placed,
-      Origin::Exclude => Status::Excluded,
+      Origin::Folder(folder) => folder.status(),
+      // A failure supersedes whatever state the photo was in, and nothing in a
+      // JPEG says which one that was. `error` holds the reason.
       Origin::Errors => Status::Error,
     }
   }
@@ -106,49 +108,32 @@ impl Origin {
   /// What the folder a photo is standing in says its decision is, given what the
   /// answers in its packet classified as.
   ///
-  /// **The same reading of the same evidence as [`crate::pipeline`]'s audit, from the
-  /// only evidence a rebuild has**: the folder is the record, and the probabilities are
-  /// what the model thought, which is not always where the photo is. An audit also has
-  /// the row — it can see whether the file moved at all, and what the row said before —
-  /// so the two are one rule with two vantage points rather than one function, and they
-  /// still part company on one gesture: a keeper dragged out of `exclude/` back into
-  /// `review/` is undecided to an audit (a hand withdrew a call) and `review` to a
-  /// rebuild (a packet that classified `keep`, standing in the queue). Step 4's `audit`
-  /// module is where both readings belong.
+  /// [`crate::audit::decision_in`] is the rule, and this hands it the only
+  /// evidence a rebuild has: the folder and the file, no row. The audit reads the
+  /// same rule with the row in hand and therefore doubts a `review` that came back
+  /// from somewhere else; a rebuild cannot tell that story, so a packet that
+  /// classified `keep` standing in the queue stays `review`.
   ///
-  /// The alternative — deriving the decision from the answers, which is what this
-  /// function did first — is not a cosmetic difference. It rewrites every hand
-  /// overrule in a library back into the model's own opinion: a receipt somebody
-  /// rescued into `final/` comes back as a keeper the model wanted excluded, which is
-  /// (i) the one signal `--re-ask` counts and warns about before overwriting a
-  /// person's work, (ii) the difference between `exclude(blur)` and `keep by hand` in
-  /// the record beside the folder, and (iii) a keeper that drops out of the caption
-  /// queue, whose `alt` is then sitting on a row nothing describes any more. A
-  /// recovery is not allowed to edit the decisions it was sent to preserve.
+  /// What is *not* a parameter anywhere, in either reader: deriving the decision
+  /// from the answers instead of from the folder. That is not a cosmetic
+  /// difference — it rewrites every hand overrule in a library back into the
+  /// model's own opinion: a receipt somebody rescued into `final/` comes back as a
+  /// keeper the model wanted excluded, which is (i) the one signal `--re-ask`
+  /// counts and warns about before overwriting a person's work, (ii) the
+  /// difference between `exclude(blur)` and `keep by hand` in the record beside the
+  /// folder, and (iii) a keeper that drops out of the caption queue, whose `alt` is
+  /// then sitting on a row nothing describes any more. A recovery is not allowed to
+  /// edit the decisions it was sent to preserve.
   fn decision(self, said: Option<Decision>) -> Option<String> {
-    let word =
-      |decision: Decision| Some(decision.as_str().to_string());
-    match self {
-      // In `final/` is somebody's yes, whatever the model said about it.
-      Origin::Final => word(Decision::Keep),
-      // The queue. A keeper dragged back here is a decision doubted; an exclusion
-      // dragged back is one withdrawn, which leaves the photo undecided and asks
-      // the next run about it. A photo the model itself put here still means what
-      // the model said.
-      Origin::Review => match said {
-        None | Some(Decision::Exclude) => None,
-        Some(_) => word(Decision::Review),
-      },
-      // Out of the library — and here the packet earns its keep, because a model's
-      // exclusion and a person's veto are one folder and two facts, and `decision`
-      // is the only thing that tells them apart.
-      Origin::Exclude => {
-        said.map(|decision| decision.as_str().to_string())
-      }
-      // A failure supersedes whatever was decided before it, and nothing in a JPEG
-      // says which decision the run was part-way through. `error` holds the reason.
-      Origin::Errors => None,
-    }
+    // `errors/` is not a folder with a meaning; see the type's own note.
+    let Origin::Folder(folder) = self else {
+      return None;
+    };
+    decision_in(
+      folder,
+      said.map(|decision| decision.as_str()),
+      Evidence::NoRow,
+    )
   }
 }
 
@@ -239,7 +224,7 @@ pub fn run(
   salt: Option<&str>,
 ) -> Result<Report> {
   let dirs = match from {
-    Some(root) => rooted(root, cfg),
+    Some(root) => Dirs::from_root(root, cfg),
     None => Dirs::resolve(cfg)?,
   };
   let library = salt_of(state_path, salt, from)?;
@@ -250,7 +235,7 @@ pub fn run(
   // the case the placeholder keys exist for.
   let digests = directory_digests(cfg, &library.salt);
 
-  let read = read_folders(&dirs, pipeline::worker_count(cfg))?;
+  let read = read_folders(&dirs, cfg.worker_count())?;
   if read.found.is_empty() {
     bail!(
       "nothing in the output folders carries provenance, so there is nothing \
@@ -262,7 +247,10 @@ pub fn run(
     );
   }
 
-  let records = records_dir(&dirs);
+  // Where `export` wrote the two records, by the one function that knows where
+  // they are: reading the library without them would rebuild it with no
+  // exclusions in it and say nothing about it.
+  let records = Dirs::records_dir(&dirs.exclude_dir)?;
   let decisions =
     export::read_decisions(&records.join(export::DECISIONS))?;
   let labels =
@@ -309,8 +297,10 @@ pub fn run(
     // are the same fact, and the four folders are the whole list, so there is no
     // leftover case to guess an answer for.
     match found.origin {
-      Origin::Final | Origin::Review => report.keepers += 1,
-      Origin::Exclude => report.excluded += 1,
+      Origin::Folder(Folder::Final | Folder::Review) => {
+        report.keepers += 1
+      }
+      Origin::Folder(Folder::Exclude) => report.excluded += 1,
       Origin::Errors => report.errored += 1,
     }
     write_row(&manifest, &record)?;
@@ -457,47 +447,6 @@ fn salt_of(
   }
 }
 
-/// The library rooted at a folder instead of at `[paths]`.
-///
-/// The folder *names* still come from config where config has them, so a library whose
-/// keeper folder is called `keepers` rebuilds from a backup the way it ingests normally.
-/// What `--from` changes is the prefix, not the layout.
-fn rooted(root: &Path, cfg: &Config) -> Dirs {
-  let pick = |configured: Option<&Path>, default: &str| {
-    let name = configured
-      .and_then(|p| p.file_name())
-      .map(|n| n.to_string_lossy().into_owned())
-      .unwrap_or_else(|| default.to_string());
-    root.join(name)
-  };
-  let errors = pick(cfg.paths.errors.as_deref(), "errors");
-  Dirs {
-    final_dir: pipeline::canonical(&pick(
-      cfg.paths.final_dir.as_deref(),
-      "final",
-    )),
-    review_dir: pipeline::canonical(&pick(
-      cfg.paths.review.as_deref(),
-      "review",
-    )),
-    exclude_dir: pipeline::canonical(&pick(
-      cfg.paths.exclude.as_deref(),
-      "exclude",
-    )),
-    errors_dir: errors.exists().then(|| pipeline::canonical(&errors)),
-  }
-}
-
-/// Where a library's two records live: the parent of `exclude/`, whoever spelled the
-/// path. Step 5's rule, applied to a library found on a folder rather than configured.
-fn records_dir(dirs: &Dirs) -> PathBuf {
-  dirs
-    .exclude_dir
-    .parent()
-    .map(Path::to_path_buf)
-    .unwrap_or_else(|| dirs.exclude_dir.clone())
-}
-
 /// `sha256(salt ‖ dir)` for every directory the sources hold, mapped back to the
 /// directory.
 ///
@@ -518,7 +467,7 @@ fn directory_digests(
       // operator came for.
       continue;
     }
-    let mut stack = vec![pipeline::canonical(root)];
+    let mut stack = vec![canonical(root)];
     while let Some(dir) = stack.pop() {
       let Ok(entries) = std::fs::read_dir(&dir) else {
         continue;
@@ -563,14 +512,17 @@ struct Read {
 /// file hold up the thread that was handed it. Thirty thousand keepers is roughly
 /// 120 MB and no pixel decode anywhere in it.
 fn read_folders(dirs: &Dirs, workers: usize) -> Result<Read> {
+  // The folders and their order are `dirs`'; `errors/` is this module's own
+  // addition, and the reason the list is built rather than written out.
+  let mut folders: Vec<(Origin, &Path)> = dirs
+    .answers()
+    .map(|(folder, dir)| (Origin::Folder(folder), dir))
+    .collect();
+  folders.extend(
+    dirs.errors_dir.as_deref().map(|dir| (Origin::Errors, dir)),
+  );
   let mut candidates: Vec<(Origin, PathBuf)> = Vec::new();
-  for (origin, dir) in [
-    (Origin::Final, Some(dirs.final_dir.as_path())),
-    (Origin::Review, Some(dirs.review_dir.as_path())),
-    (Origin::Exclude, Some(dirs.exclude_dir.as_path())),
-    (Origin::Errors, dirs.errors_dir.as_deref()),
-  ] {
-    let Some(dir) = dir else { continue };
+  for (origin, dir) in folders {
     candidates
       .extend(jpegs(dir).into_iter().map(|path| (origin, path)));
   }
@@ -673,11 +625,11 @@ fn row(
   // copy is the one a later reader would start distrusting.
   let error = match found.origin {
     Origin::Errors => reason.map(str::to_string),
-    Origin::Exclude => decision
+    Origin::Folder(Folder::Exclude) => decision
       .is_none()
       .then(|| reason.map(str::to_string))
       .flatten(),
-    Origin::Final | Origin::Review => None,
+    Origin::Folder(Folder::Final | Folder::Review) => None,
   };
   // What a failure's JPEG knows about itself and its row does not: see
   // [`Origin::Errors`]. The four columns below are that list — read off the packet
@@ -974,10 +926,8 @@ mod tests {
         // `run` canonicalizes the source root, and `directory_digests` digests the
         // canonical spelling, so a test that keyed a row by `/var/...` while the
         // library stored `/private/var/...` would be testing nothing.
-        s: pipeline::canonical(&s),
-        exclude: pipeline::canonical(
-          &root.0.join("lib").join("exclude"),
-        ),
+        s: canonical(&s),
+        exclude: canonical(&root.0.join("lib").join("exclude")),
         db: root.0.join("db.sqlite3"),
         _root: root,
       }
@@ -1476,7 +1426,7 @@ mod tests {
       "and the label out of the copy's records"
     );
 
-    let root = pipeline::canonical(&backup);
+    let root = canonical(&backup);
     let root = root.to_string_lossy().into_owned();
     let outs: Vec<String> = Manifest::open(&fx.db)
       .unwrap()

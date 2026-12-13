@@ -32,6 +32,7 @@
 
 use crate::config::Config;
 use crate::decide::{self, Answers, Criteria, Decision};
+use crate::dirs::Dirs;
 use crate::manifest::{DecisionRow, Manifest, SessionLabel, Status};
 use crate::naming;
 use crate::provenance::{self, Identity, IdentityForm};
@@ -186,9 +187,6 @@ pub fn refresh(cfg: &Config, manifest: &Manifest) -> Result<()> {
 
 /// The folder the records live in, made to exist and proved writable.
 ///
-/// The folder the records live in, in the parent of `exclude/`: one folder for the
-/// records, chosen by a reason rather than by where it happens to be.
-///
 /// Called at the start of a run, not just at the end, which is the whole point: a
 /// six-hour ingest that cannot leave its decision record behind has to be told before
 /// it spends six hours, and a `decisions.tsv` that quietly stopped being written is a
@@ -220,43 +218,18 @@ pub fn prepare(cfg: &Config) -> Result<PathBuf> {
   Ok(dir)
 }
 
-/// The parent of `exclude/`: one folder for the records, chosen by a reason rather
-/// than by where it happens to be.
+/// The parent of `exclude/`: [`Dirs::records_dir`], applied to `[paths].exclude`.
 ///
-/// `exclude/`'s parent is the right one of the three — it is the folder whose
-/// contents get deleted on purpose, this file's whole job is to outlive them, and
-/// step 2 already promised exports live beside the photos.
-///
-/// The path is anchored but not canonicalized, which is deliberate. Canonicalizing
-/// `exclude/` and taking its parent — the obvious version — fails on a library that
-/// has not run yet, and the fallback then prints one spelling of the records folder
-/// before the first run and another after it, which is exactly the sort of thing a
-/// human comparing two `exports:` lines reads as two different folders. A relative
-/// `[paths].exclude = "exclude"` also has no parent until it is anchored, and an
-/// empty one would put the records in whatever directory the tool happened to be
-/// started from. Nothing here compares this path against a manifest path — the
-/// identity column comes from `src_path`, not from the folder — so the spelling only
-/// has to be the same twice, not the canonical one.
-///
-/// Public because `rebuild` reads the two files back, and a reader that looked in a
-/// folder of its own choosing would be reading some other library's history.
-pub fn records_dir(cfg: &Config) -> Result<PathBuf> {
+/// This command is the one that renders the two records; [`crate::rebuild`] is the
+/// one that reads them back. Both ask `dirs` where they are, because two functions
+/// that each walk up from `exclude/` agree only until one of them grows a fallback
+/// the other does not — and a reader that looks in a folder the writer never wrote
+/// to rebuilds a library with no exclusions in it and reports success.
+fn records_dir(cfg: &Config) -> Result<PathBuf> {
   let configured = cfg.paths.exclude.as_deref().context(
     "no exclude directory: set [paths].exclude or pass --exclude",
   )?;
-  let exclude = if configured.is_absolute() {
-    configured.to_path_buf()
-  } else {
-    std::env::current_dir()
-      .context("finding the current directory")?
-      .join(configured)
-  };
-  exclude.parent().map(Path::to_path_buf).with_context(|| {
-    format!(
-      "{} has no parent folder to hold the records beside it",
-      exclude.display()
-    )
-  })
+  Dirs::records_dir(configured)
 }
 
 /// The whole `decisions.tsv` for these rows: exclusions and failures, and nothing for

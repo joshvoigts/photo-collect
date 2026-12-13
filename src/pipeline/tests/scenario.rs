@@ -178,12 +178,7 @@ impl Library {
     let from =
       self.sc.row(name).out_path.expect("a photo with a file");
     let dirs = Dirs::resolve(&self.cfg).unwrap();
-    let dir = match into {
-      Folder::Final => dirs.final_dir,
-      Folder::Review => dirs.review_dir,
-      Folder::Exclude => dirs.exclude_dir,
-    };
-    move_to(&from, &dir);
+    move_to(&from, dirs.dir_of(into));
   }
 
   /// Every JPEG in the four folders, bytes and all: the thing a run must not touch

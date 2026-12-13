@@ -1,18 +1,34 @@
+//! The run: a queue of sources, a pool of workers, and the passes that follow.
+//!
+//! Three questions live elsewhere now. Where the folders are is [`crate::dirs`];
+//! what the folders say is [`crate::audit`]; what a model is allowed to see is
+//! [`crate::model`]. What is left here is the only thing with a side effect: read
+//! the sources, decode, dedupe, ask, place — and then the four after-run passes,
+//! which stay in this file because their whole content is the *order* (see the end
+//! of [`ingest`]) and splitting them across a module boundary would hide exactly
+//! the thing that matters about them.
+//!
+//! [`run`] is what a CLI calls: it turns config and flags into the two models a
+//! run may speak to. [`ingest`] is the seam those models come in through, and
+//! therefore where a photo *lands* is testable. Nothing here decides anything
+//! the folders and the model have not already decided, and — as everywhere in this
+//! tool — provenance decides nothing at all.
+
+use crate::audit::{audit, Move, MoveKind};
 use crate::cluster;
 use crate::config::{Config, NearPolicy};
 use crate::decide::{self, Answers, Criteria, Decision};
 use crate::decode;
 use crate::decode::Format;
 use crate::describe;
+use crate::dirs::{canonical, Dirs};
 use crate::export;
-use crate::manifest::{
-  HashIndex, Manifest, Record, Status, UnreadableRow,
-};
+use crate::manifest::{HashIndex, Manifest, Record, Status};
 use crate::model::{Http, Judge, Prompt, Writer};
 use crate::naming;
 use crate::occasion;
 use crate::phash;
-use crate::provenance::{self, Identity, Reading};
+use crate::provenance;
 use crate::rebuild;
 use crate::walk::{self, Found};
 use anyhow::{anyhow, bail, Context, Result};
@@ -108,39 +124,115 @@ pub struct Summary {
   pub restamped: usize,
 }
 
-/// The tail an ingest's summary line grows when the cascade moved rows: printed
-/// only when it did, because a line that prints on every run is a line that stops
-/// being read, and because `renamed 0` next to `gone 0` would read like two things
-/// that nearly happened rather than one that did not need to.
-///
-/// `re-stamped` rides along only when packets were rewritten, which is the run where
-/// the library's files changed as well as its rows — the one an operator comparing a
-/// backup against last night's would otherwise have no way to account for.
-pub fn cascade_note(
-  renamed: usize,
-  retouched: usize,
-  restamped: usize,
-) -> String {
-  let mut parts: Vec<String> = Vec::new();
-  for (count, word) in [
-    (renamed, "renamed"),
-    (retouched, "re-keyed"),
-    (restamped, "re-stamped"),
-  ] {
-    if count > 0 {
-      parts.push(format!("{count} {word}"));
-    }
+impl Summary {
+  /// The line an ingest prints: every number the run has, in the order the run
+  /// earns them — the walk, the queue, the placements, the dedup, the failures,
+  /// the retirements.
+  ///
+  /// It lives with the struct because it is the one place the run's own numbers
+  /// are read: spelled out in `main` instead, a counter added to `Summary` would
+  /// print nothing, and a summary line that quietly leaves a number out is a
+  /// summary line that lies. The cascade's three are [`Summary::cascade`]'s, and
+  /// the walk's four are shared with [`Summary::preview`] and [`Summary::idle`].
+  pub fn line(&self) -> String {
+    format!(
+      "scanned {} · queued {} · placed {} (keep {} · review {} · exclude {}) · dup_exact {} · dup_near {} · small {} · errors {} ({} jpegs kept) · gone {}{}",
+      self.scanned,
+      self.todo,
+      self.placed,
+      self.keep,
+      self.review,
+      self.exclude,
+      self.dup_exact,
+      self.dup_near,
+      self.too_small,
+      self.errors,
+      self.error_jpegs,
+      self.gone,
+      self.skipped()
+    )
   }
-  parts.join(" · ")
-}
 
-/// The tail a run's summary line gets when it could not scan every root. Empty
-/// when it could, so a normal run does not grow a zero.
-pub fn skipped_note(skipped_roots: usize) -> String {
-  if skipped_roots == 0 {
-    String::new()
-  } else {
-    format!(" · sources skipped {skipped_roots}")
+  /// What a `--dry-run` prints: what the walk found and what it would hand to a
+  /// model, and nothing about decisions it never made.
+  pub fn preview(&self) -> String {
+    let tail = self.skipped();
+    format!(
+      "scanned {} photos, {} to process{}",
+      self.scanned, self.todo, tail
+    )
+  }
+
+  /// What a run with nothing queued prints. The retirements ride at the end
+  /// because they are the only thing such a run can report having done, and a
+  /// source tree that went quiet is news precisely when nothing else is.
+  pub fn idle(&self) -> String {
+    let gone = if self.gone > 0 {
+      format!(" · {} recorded gone", self.gone)
+    } else {
+      String::new()
+    };
+    format!("nothing to do{}{}", self.skipped(), gone)
+  }
+
+  /// The tail an ingest's summary grows when the cascade moved rows: printed
+  /// only when it did, because a line that prints on every run is a line that
+  /// stops being read, and because `renamed 0` next to `gone 0` would read like
+  /// two things that nearly happened rather than one that did not need to.
+  ///
+  /// `re-stamped` rides along only when packets were rewritten, which is the run
+  /// where the library's files changed as well as its rows — the one an operator
+  /// comparing a backup against last night's would otherwise have no way to
+  /// account for.
+  pub fn cascade(&self) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (count, word) in [
+      (self.renamed, "renamed"),
+      (self.retouched, "re-keyed"),
+      (self.restamped, "re-stamped"),
+    ] {
+      if count > 0 {
+        parts.push(format!("{count} {word}"));
+      }
+    }
+    parts.join(" · ")
+  }
+
+  /// Fold a set of counts into the numbers the walk produced.
+  ///
+  /// `ingest` knows the queue's half of a summary before the workers start and the
+  /// counters' half only once they finish, and this is where the two meet. Every
+  /// field adds, because every field counts something a run did once: the walk's
+  /// numbers are empty in what the workers hand back and the counters' are empty in
+  /// what they were handed, so no field has to be named as an exception — which is
+  /// the point. A counter added to `Summary` needs no third thought here.
+  fn absorb(&mut self, counts: Summary) {
+    self.scanned += counts.scanned;
+    self.todo += counts.todo;
+    self.gone += counts.gone;
+    self.skipped_roots += counts.skipped_roots;
+    self.placed += counts.placed;
+    self.dup_exact += counts.dup_exact;
+    self.dup_near += counts.dup_near;
+    self.keep += counts.keep;
+    self.review += counts.review;
+    self.exclude += counts.exclude;
+    self.too_small += counts.too_small;
+    self.errors += counts.errors;
+    self.error_jpegs += counts.error_jpegs;
+    self.renamed += counts.renamed;
+    self.retouched += counts.retouched;
+    self.restamped += counts.restamped;
+  }
+
+  /// The tail a line gets when the run could not scan every root. Empty when it
+  /// could, so a normal run does not grow a zero.
+  fn skipped(&self) -> String {
+    if self.skipped_roots == 0 {
+      String::new()
+    } else {
+      format!(" · sources skipped {}", self.skipped_roots)
+    }
   }
 }
 
@@ -161,6 +253,44 @@ struct Counters {
   touched: AtomicUsize,
   /// Keepers whose packet was rewritten to name a source that moved.
   restamped: AtomicUsize,
+}
+
+impl Counters {
+  /// What the workers counted, as a [`Summary`] whose walk fields are zero.
+  ///
+  /// The one place each atomic is read, and the one place the two lists of numbers
+  /// stand beside each other: `touched` is the counter and `retouched` is the
+  /// number an operator reads, and the day they are wired up apart is the day a
+  /// re-keyed library prints as a restamped one.
+  ///
+  /// The walk's four fields are written out rather than left to `..Default::default()`
+  /// on purpose. A fifth one added to `Summary` then fails to compile here, where
+  /// somebody has to decide which half of a run owns it, instead of arriving as a
+  /// zero that [`Summary::line`] prints as a fact — which is the exact lie this
+  /// function was written to stop.
+  fn snapshot(&self) -> Summary {
+    let read = |n: &AtomicUsize| n.load(Ordering::Relaxed);
+    Summary {
+      // The walk's, not the workers'. `ingest` folds these in, and `absorb` is
+      // where the two halves meet.
+      scanned: 0,
+      todo: 0,
+      gone: 0,
+      skipped_roots: 0,
+      placed: read(&self.placed),
+      dup_exact: read(&self.dup_exact),
+      dup_near: read(&self.dup_near),
+      keep: read(&self.keep),
+      review: read(&self.review),
+      exclude: read(&self.exclude),
+      too_small: read(&self.too_small),
+      errors: read(&self.errors),
+      error_jpegs: read(&self.error_jpegs),
+      renamed: read(&self.renamed),
+      retouched: read(&self.touched),
+      restamped: read(&self.restamped),
+    }
+  }
 }
 
 /// A failed attempt. `kept` is set when the photo was already converted: its
@@ -219,595 +349,6 @@ struct Ctx<'a> {
   /// is unmounted or bare. Empty is therefore "no source moved this run, as far as
   /// anything can be proved", and every file that needs work gets it.
   scanned: &'a [PathBuf],
-}
-
-/// Where a photo's JPEG is. The folder a file is in *is* the human's answer
-/// about it, so these three double as the gestures a person can make with a
-/// file manager.
-///
-/// `errors/` is deliberately not one of these: a photo in it is not an answer
-/// about the photo, it is a failure awaiting a retry, and `audit` must not read a
-/// gesture into it. `rebuild` reads that folder anyway — an errored photo's JPEG is
-/// stamped, so its identity and hashes are recoverable even when its decision is
-/// not — and says so with its own kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Folder {
-  Final,
-  Review,
-  Exclude,
-}
-
-/// The gesture a folder move amounts to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MoveKind {
-  /// Now in `final/`: accepted.
-  Accept,
-  /// Now in `exclude/`: out of the library, for good.
-  Exclude,
-  /// Now in `review/`: back to the human.
-  Reopen,
-}
-
-impl MoveKind {
-  pub fn verb(self) -> &'static str {
-    match self {
-      MoveKind::Accept => "accept",
-      MoveKind::Exclude => "exclude",
-      MoveKind::Reopen => "reopen",
-    }
-  }
-}
-
-/// A row that disagrees with the folder its file turned up in. Applying it
-/// writes the folder's meaning into the manifest; the probabilities are left
-/// alone so the disagreement stays visible.
-#[derive(Debug)]
-pub struct Move {
-  pub src_path: String,
-  pub out_path: String,
-  pub kind: MoveKind,
-  status: Status,
-  decision: Option<String>,
-}
-
-impl Move {
-  fn apply_to(&self, r: &mut Record) {
-    r.status = self.status;
-    r.decision = self.decision.clone();
-    r.out_path = Some(self.out_path.clone());
-  }
-}
-
-/// What the folders say that the manifest does not.
-#[derive(Debug, Default)]
-pub struct Audit {
-  pub moves: Vec<Move>,
-  /// Placed rows whose JPEG is in no folder; the next ingest re-creates them.
-  pub missing: Vec<String>,
-  /// Files in the output folders with no row behind them.
-  pub orphans: Vec<PathBuf>,
-}
-
-impl Audit {
-  pub fn is_empty(&self) -> bool {
-    self.moves.is_empty()
-      && self.missing.is_empty()
-      && self.orphans.is_empty()
-  }
-
-  pub fn count(&self, kind: MoveKind) -> usize {
-    self.moves.iter().filter(|m| m.kind == kind).count()
-  }
-}
-
-/// A row whose JPEG is a different photo than the row says it is.
-///
-/// The filename is not nothing — it carries the capture second and 32 bits of the
-/// perceptual hash, so a hand-swapped file has to be a photo that still hashes
-/// close enough to deserve the name it was given. The packet says what the name
-/// cannot, which is *where the file came from*: the same `sha=`, the same
-/// `phash=`, the same source identity as the row claims. That is the difference
-/// between "this JPEG is where its name says it belongs" and "this JPEG came from
-/// the photo that row says it came from".
-#[derive(Debug)]
-pub struct Swap {
-  pub out_path: PathBuf,
-  /// The row under dispute. Rows are keyed by source path, which is exactly the
-  /// thing the file and the row disagree about.
-  pub src_path: String,
-  /// Every field that disagreed, not just the first: a photo swapped in to cover
-  /// something is missing on all three at once, and naming them all is what says
-  /// so.
-  pub fields: Vec<Field>,
-}
-
-/// One claim a stamped file and the row claiming it can make about the same
-/// source, and disagree on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Field {
-  /// `sha=`: these bytes are not the bytes the row hashed.
-  Sha,
-  /// `phash=`: this is not the picture the row hashed.
-  Phash,
-  /// `src=`, or `dir=` and `name=`: the file says it came from somewhere else.
-  Source,
-}
-
-impl Field {
-  pub fn as_str(self) -> &'static str {
-    match self {
-      Field::Sha => "sha",
-      Field::Phash => "phash",
-      Field::Source => "source",
-    }
-  }
-}
-
-/// What reading every claimed output file said about the rows that claim them.
-///
-/// Only `check` pays for this. It is one 64 KiB read per keeper — 120 MB over
-/// thirty thousand, and no decode — which an audit is allowed to spend and an
-/// ingest is not: a run that opened every keeper on its way to deciding that
-/// nothing had changed would trade the cheap `(path, size, mtime)` skip for the
-/// scan that skip exists to avoid. A file is read in order to be written, or by
-/// the command whose whole job is asking files what they say.
-#[derive(Debug, Default)]
-pub struct Origins {
-  /// Rows whose file disagrees about where it came from.
-  pub swaps: Vec<Swap>,
-  /// Rows whose file holds no packet at all, so nothing in it vouches for it:
-  /// output from a build that wrote none, or somebody's photo renamed into one of
-  /// our folders.
-  pub unstamped: Vec<PathBuf>,
-  /// Reads that said nothing, with what the parser said about them. Counted here
-  /// and never among the unstamped, because a share that blinked is not a folder
-  /// full of unprovenanced photos — and the day those two answers mean the same
-  /// thing is the day a sweep writes an empty record over a whole library.
-  pub unreadable: Vec<Unreadable>,
-  /// Files whose packet agreed with the row claiming them: the number that says
-  /// the sweep looked at all of them rather than skipping past.
-  pub agreed: usize,
-}
-
-/// A claimed output file that could not be read, and why.
-#[derive(Debug)]
-pub struct Unreadable {
-  pub out_path: PathBuf,
-  pub why: String,
-}
-
-impl Origins {
-  fn is_empty(&self) -> bool {
-    self.swaps.is_empty()
-      && self.unstamped.is_empty()
-      && self.unreadable.is_empty()
-  }
-
-  /// Ask one file where it came from and record what it said.
-  fn ask(&mut self, row: &Record, salt: &str) {
-    let Some(out) = row.out_path.as_deref() else {
-      return;
-    };
-    let out_path = Path::new(out);
-    match provenance::read_provenance(out_path) {
-      Reading::Provenanced(prov) => {
-        let fields = disagrees(&prov, row, salt);
-        if fields.is_empty() {
-          self.agreed += 1;
-        } else {
-          self.swaps.push(Swap {
-            out_path: out_path.to_path_buf(),
-            src_path: row.src_path.clone(),
-            fields,
-          });
-        }
-      }
-      Reading::Absent => {
-        self.unstamped.push(out_path.to_path_buf());
-      }
-      Reading::Unreadable(why) => {
-        self.unreadable.push(Unreadable {
-          out_path: out_path.to_path_buf(),
-          why: format!("{why:#}"),
-        });
-      }
-    }
-  }
-
-  fn absorb(&mut self, other: Origins) {
-    self.swaps.extend(other.swaps);
-    self.unstamped.extend(other.unstamped);
-    self.unreadable.extend(other.unreadable);
-    self.agreed += other.agreed;
-  }
-
-  /// Put the findings in path order.
-  ///
-  /// The sweep pulls rows off one cursor, and `Manifest::outputs` has no
-  /// `ORDER BY` to be stable against, so what the threads hand back is ordered by
-  /// timing. Sorting here is what makes two runs over an unchanged library print
-  /// the same thing — and a finding list nobody can diff against last run's is a
-  /// list nobody reads twice.
-  fn settle(&mut self) {
-    self.swaps.sort_by(|a, b| a.out_path.cmp(&b.out_path));
-    self.unstamped.sort();
-    self.unreadable.sort_by(|a, b| a.out_path.cmp(&b.out_path));
-  }
-}
-
-/// Which of a file's claims about its source the row does not agree with.
-///
-/// A disagreement needs two claims, so a field present on one side only is never
-/// one: an undersized photo carries no `phash` on either side, a file written in
-/// `none` mode says nothing about where it came from, and — the case that decides
-/// this — the row `mark_error` writes for a photo that has never been placed
-/// records the failure and no hashes at all, while the JPEG it leaves in
-/// `errors/` is stamped with both on purpose, so a failed run's photos stay
-/// recognisable without a source tree. Reading the missing column as a
-/// contradiction would report every photo a down model server touched as a keeper
-/// swapped out from under its row, which is the one finding `check` must never
-/// manufacture: it is what teaches an operator to ignore the audit.
-fn disagrees(
-  prov: &provenance::Provenance,
-  row: &Record,
-  salt: &str,
-) -> Vec<Field> {
-  let mut fields = Vec::new();
-  // Both spellings come out of the same `hex` helper, so this is a string
-  // comparison — between two claims, or nothing at all.
-  for (field, in_row, in_file) in [
-    (Field::Sha, row.sha256.as_deref(), prov.sha256.as_deref()),
-    (Field::Phash, row.phash.as_deref(), prov.phash.as_deref()),
-  ] {
-    let against = match (in_row, in_file) {
-      (Some(in_row), Some(in_file)) => !same_hex(in_row, in_file),
-      _ => false,
-    };
-    if against {
-      fields.push(field);
-    }
-  }
-  // Which form a file is written in is told by the keys inside it and never by
-  // config, so the row is rendered into *the file's* form rather than the file
-  // being read as though it agreed with whatever `[output].identity` says today.
-  // The one function that knows how each form is spelled is what renders it,
-  // which is also what makes a `dir=` that no longer resolves — a lost salt, a
-  // remounted share — show up here as the disagreement that it is.
-  //
-  // A row keyed by a `provenance::pending` placeholder is exempt, and it is the
-  // same exemption one level up: such a row is a keeper `rebuild` found with no
-  // source tree mounted, and it says so in its own key. Rendering a placeholder
-  // through `dir=` would report every one of them as a swapped file, which is the
-  // noise that teaches an operator to skip the audit — and the placeholder is not
-  // wrong, it is waiting for the run that has the share mounted.
-  if provenance::is_pending(&row.src_path) {
-    return fields;
-  }
-  let form = prov.identity.form();
-  if let Some(form) = form {
-    let claim = form.identity(salt, Path::new(&row.src_path));
-    if !same_identity(&prov.identity, &claim) {
-      fields.push(Field::Source);
-    }
-  }
-  fields
-}
-
-/// A hex field in a packet against the one the row holds — `sha=`, `phash=`, or
-/// the `dir=` digest, all of them lowercase out of the same `hex` helper. The
-/// tolerance is for the packet somebody re-wrote with another tool.
-fn same_hex(in_row: &str, in_file: &str) -> bool {
-  in_row.eq_ignore_ascii_case(in_file)
-}
-
-/// The same question about the source, which is a path in `plain` and a digest
-/// plus a basename in `name`.
-///
-/// `dir=` gets the hex tolerance and `name=` does not: the digest is hex in the
-/// same blob as the two hashes, so a packet another tool re-wrote changed every
-/// digit in it or none, while a basename's case means something on the filesystem
-/// the row is naming. Two different variants never agree — the row could not be
-/// rendered into the form the file is in, which is a disagreement worth saying.
-fn same_identity(in_file: &Identity, in_row: &Identity) -> bool {
-  match (in_file, in_row) {
-    (
-      Identity::Name { dir, name },
-      Identity::Name {
-        dir: dir_row,
-        name: name_row,
-      },
-    ) => same_hex(dir_row, dir) && name == name_row,
-    (Identity::Plain(path), Identity::Plain(path_row)) => {
-      path == path_row
-    }
-    _ => false,
-  }
-}
-
-/// Everything `photo-collect check` prints: what the folders say the manifest
-/// should say, what the files themselves say about the rows pointing at them, and
-/// which rows this build cannot read at all.
-#[derive(Debug, Default)]
-pub struct Report {
-  pub audit: Audit,
-  pub origins: Origins,
-  /// Rows whose `status` column names no state, and so appear in none of the
-  /// other findings: nothing can say what such a row means, least of all an
-  /// audit that reads statuses.
-  pub unreadable_rows: Vec<UnreadableRow>,
-}
-
-impl Report {
-  pub fn is_empty(&self) -> bool {
-    self.audit.is_empty()
-      && self.origins.is_empty()
-      && self.unreadable_rows.is_empty()
-  }
-}
-
-/// The output folders, spelled the way rows record them.
-///
-/// Shared with [`crate::rebuild`], which reads the same three folders plus
-/// `errors/` and needs the same canonical spelling the rows use: two resolvers of
-/// `[paths]` would disagree about where the library is, and a rebuild that reads a
-/// different folder than an ingest writes is a rebuild that reports an empty library.
-pub struct Dirs {
-  pub final_dir: PathBuf,
-  pub review_dir: PathBuf,
-  /// Where excluded photos live, whoever excluded them.
-  pub exclude_dir: PathBuf,
-  /// Absent when `[paths].errors` is unset: failures then leave no file.
-  pub errors_dir: Option<PathBuf>,
-}
-
-impl Dirs {
-  /// Resolve without creating, so an audit can run against a library whose
-  /// folders are missing. A path that cannot be canonicalized is used as
-  /// given; that only happens when it does not exist yet.
-  pub fn resolve(cfg: &Config) -> Result<Self> {
-    let final_dir = cfg.paths.final_dir.as_ref().context(
-      "no final directory: set [paths].final or pass --final",
-    )?;
-    let review_dir = cfg.paths.review.as_ref().context(
-      "no review directory: set [paths].review or pass --review",
-    )?;
-    let exclude_dir = cfg.paths.exclude.as_ref().context(
-      "no exclude directory: set [paths].exclude or pass --exclude",
-    )?;
-    Ok(Self {
-      final_dir: canonical(final_dir),
-      review_dir: canonical(review_dir),
-      exclude_dir: canonical(exclude_dir),
-      errors_dir: cfg.paths.errors.as_deref().map(canonical),
-    })
-  }
-
-  /// Create the folders, then settle on their canonical spelling: a folder
-  /// has no canonical form until it exists, and writing `/var/...` where a
-  /// later run writes `/private/var/...` would stop matching on macOS.
-  /// `.part` files from a killed run are cleared at the same time.
-  fn prepare(&self) -> Result<Self> {
-    for dir in self.present() {
-      std::fs::create_dir_all(dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
-      sweep_parts(dir);
-    }
-    Ok(Self {
-      final_dir: canonical(&self.final_dir),
-      review_dir: canonical(&self.review_dir),
-      exclude_dir: canonical(&self.exclude_dir),
-      errors_dir: self.errors_dir.as_deref().map(canonical),
-    })
-  }
-
-  /// Every folder config names, including the optional errors folder. What
-  /// `rebuild` reads, and what a run creates, sweeps, and audits for orphans.
-  pub fn present(&self) -> impl Iterator<Item = &Path> {
-    std::iter::once(self.final_dir.as_path())
-      .chain(std::iter::once(self.review_dir.as_path()))
-      .chain(std::iter::once(self.exclude_dir.as_path()))
-      .chain(self.errors_dir.as_deref())
-  }
-
-  /// Where `name` lives now, if anywhere. An exclusion outranks a copy left
-  /// behind in another folder, then acceptance, then the queue.
-  fn locate(&self, name: &str) -> Option<(Folder, PathBuf)> {
-    use Folder::{Exclude, Final, Review};
-    let candidates = [
-      (Exclude, Some(self.exclude_dir.as_path())),
-      (Final, Some(self.final_dir.as_path())),
-      (Review, Some(self.review_dir.as_path())),
-    ];
-    candidates.into_iter().find_map(|(folder, dir)| {
-      let path = dir?.join(name);
-      path.exists().then_some((folder, path))
-    })
-  }
-}
-
-/// The canonical spelling of a path, or the path as given when it cannot be
-/// canonicalized — which is only when it does not exist yet.
-pub fn canonical(path: &Path) -> PathBuf {
-  std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Compare the manifest with the folders and say where they disagree. Reads
-/// only: `check` reports this, `run` applies it before deciding what to do.
-fn audit(dirs: &Dirs, manifest: &Manifest) -> Result<Audit> {
-  let mut audit = Audit::default();
-  let mut known: HashSet<String> = HashSet::new();
-  for r in manifest.outputs()? {
-    let Some(name) = r
-      .out_path
-      .as_deref()
-      .and_then(|p| Path::new(p).file_name())
-      .map(|n| n.to_string_lossy().into_owned())
-    else {
-      continue;
-    };
-    // Every claimed name counts as known, whatever the row's status, so a
-    // row that points at `errors/` does not report its own file as stray.
-    known.insert(name.clone());
-    // Only placed and excluded rows have a folder-decided state. An error
-    // row's copy is wherever the failure left it, which is already right.
-    if !matches!(r.status, Status::Placed | Status::Excluded) {
-      continue;
-    }
-    let Some((folder, path)) = dirs.locate(&name) else {
-      if r.status == Status::Placed {
-        audit.missing.push(r.src_path.clone());
-      }
-      continue;
-    };
-    let out_path = path.to_string_lossy().into_owned();
-    let (kind, status, decision) = match folder {
-      // The decision is left alone, so `decision` keeps saying who put
-      // the photo here: `exclude` for the model, anything else for you.
-      Folder::Exclude => {
-        (MoveKind::Exclude, Status::Excluded, r.decision.clone())
-      }
-      Folder::Final => (
-        MoveKind::Accept,
-        Status::Placed,
-        Some(Decision::Keep.as_str().to_string()),
-      ),
-      Folder::Review => (
-        MoveKind::Reopen,
-        Status::Placed,
-        // A keeper dragged back here means "look again"; the row keeps
-        // that opinion. Anything else is a call someone now doubts, so
-        // it goes back to undecided and the next run asks the model
-        // again — which is the whole point of dragging it out of
-        // `exclude/`.
-        if r.decision.as_deref() == Some(Decision::Keep.as_str()) {
-          Some(Decision::Review.as_str().to_string())
-        } else {
-          None
-        },
-      ),
-    };
-    // A folder says something the manifest does not already know only when the
-    // file is not where the row says it is. Comparing the *derived* decision as
-    // well — the rule this used to settle on — re-opens a photo that never
-    // moved: a photo the model banded holds `review`, which this arm re-derives
-    // as nothing, so every ordinary run records a `reopen`, the move blanks the
-    // decision, an undecided placed row is unfinished work (`cause`), and the
-    // whole review pile is re-asked forever — and reported to `check` as a
-    // gesture nobody made. What a folder can say is where the file is.
-    let moved = status != r.status
-      || r.out_path.as_deref() != Some(out_path.as_str());
-    if moved {
-      audit.moves.push(Move {
-        src_path: r.src_path,
-        out_path,
-        kind,
-        status,
-        decision,
-      });
-    }
-  }
-
-  for dir in dirs.present() {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-      continue;
-    };
-    for path in entries.flatten().map(|e| e.path()) {
-      if !path.extension().is_some_and(|e| e == "jpg") {
-        continue;
-      }
-      let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-      if !known.contains(&name) {
-        audit.orphans.push(path);
-      }
-    }
-  }
-  audit.orphans.sort();
-  Ok(audit)
-}
-
-/// How many threads a pass gets: `[workers].count`, or one per CPU. The same
-/// number for the ingest workers and for every sweep that reads one 64 KiB prefix
-/// per file (`check`, `rebuild`), because what all three are bound by is how fast
-/// the shares answer.
-pub fn worker_count(cfg: &Config) -> usize {
-  cfg.workers.count.filter(|n| *n > 0).unwrap_or_else(|| {
-    std::thread::available_parallelism()
-      .map(|n| n.get())
-      .unwrap_or(4)
-  })
-}
-
-/// Read every claimed output file and ask it where it came from.
-///
-/// A `check`-only pass: see [`Origins`] for what it costs and why `ingest` does
-/// not spend it. Only rows that claim a file that is actually there are asked —
-/// one whose file is gone is `audit.missing` already, and a `gone` row's JPEG, if
-/// it survived the source, is a keeper no live row is standing behind rather than
-/// a claim that can be wrong.
-fn verify(
-  manifest: &Manifest,
-  salt: &str,
-  workers: usize,
-) -> Result<Origins> {
-  let rows: Vec<Record> = manifest
-    .outputs()?
-    .into_iter()
-    .filter(|r| r.status.claims_file())
-    .filter(|r| {
-      r.out_path.as_deref().is_some_and(|p| Path::new(p).exists())
-    })
-    .collect();
-  // Scoped threads pulling from one cursor: the reads are independent and
-  // dominated by how fast the share answers, which is the same reason `run` hands
-  // its workers a queue rather than a slice each — a static split lets one stalled
-  // file hold up the thread that was handed it, and over SMB the tail is not
-  // uniform. No lock is involved: the cursor is an atomic, and each thread keeps
-  // its own findings until they are merged and sorted at the end. Both shared
-  // values are borrowed out here so the `move` closures copy a reference rather
-  // than try to take the row list with them.
-  let rows: &[Record] = &rows;
-  let cursor = AtomicUsize::new(0);
-  let next = &cursor;
-  std::thread::scope(|scope| {
-    let pool: Vec<_> = (0..workers.max(1).min(rows.len().max(1)))
-      .map(|_| {
-        scope.spawn(move || {
-          let mut asked = Origins::default();
-          while let Some(row) =
-            rows.get(next.fetch_add(1, Ordering::Relaxed))
-          {
-            asked.ask(row, salt);
-          }
-          asked
-        })
-      })
-      .collect();
-    let mut asked = Origins::default();
-    for handle in pool {
-      asked.absorb(handle.join().map_err(|_| {
-        anyhow::anyhow!("provenance reader panicked")
-      })?);
-    }
-    asked.settle();
-    Ok(asked)
-  })
-}
-
-/// Report only: what `photo-collect check` prints.
-pub fn check(cfg: &Config, state_path: &Path) -> Result<Report> {
-  let dirs = Dirs::resolve(cfg)?;
-  let manifest = Manifest::open(state_path)?;
-  // The salt is half of every `dir=` digest, so it is half of every identity
-  // comparison: without it a `name`-mode file has nothing to be checked against.
-  let salt = manifest.library()?.salt;
-  Ok(Report {
-    audit: audit(&dirs, &manifest)?,
-    origins: verify(&manifest, &salt, worker_count(cfg))?,
-    unreadable_rows: manifest.unreadable_rows()?,
-  })
 }
 
 /// The source roots, canonicalized, with any root nested inside another dropped:
@@ -1133,12 +674,7 @@ fn ingest(
   };
 
   if opts.dry_run {
-    println!(
-      "scanned {} photos, {} to process{}",
-      summary.scanned,
-      summary.todo,
-      skipped_note(summary.skipped_roots)
-    );
+    println!("{}", summary.preview());
     preview_captions(&manifest, opts.captions)?;
     return Ok(summary);
   }
@@ -1171,15 +707,7 @@ fn ingest(
 
   if todo.is_empty() {
     summary.gone = retire(&manifest)?;
-    println!(
-      "nothing to do{}{}",
-      skipped_note(summary.skipped_roots),
-      if summary.gone > 0 {
-        format!(" · {} recorded gone", summary.gone)
-      } else {
-        String::new()
-      }
-    );
+    println!("{}", summary.idle());
     settle_occasions(&manifest, cfg)?;
     // A cluster is assembled from what the rows say, not from what this run did,
     // so a run with nothing to process still has work for this pass — and the run
@@ -1205,7 +733,7 @@ fn ingest(
   // the files only when the operator has said the column is the thing in doubt.
   let index = if opts.from_files {
     let (index, unnamed) =
-      rebuild::index(cfg, &dirs, &salt, worker_count(cfg))?;
+      rebuild::index(cfg, &dirs, &salt, cfg.worker_count())?;
     // The second number is not subtracted from the first: an unnamed keeper is
     // still in the index, keyed by the placeholder its packet resolves to, because
     // leaving it out would re-encode the library the flag was meant to fall back
@@ -1228,7 +756,7 @@ fn ingest(
   let done = Arc::new(AtomicUsize::new(0));
   let claimed = Arc::new(Mutex::new(HashSet::new()));
 
-  let workers = worker_count(cfg);
+  let workers = cfg.worker_count();
   let total = todo.len();
   // Workers pull the next file from a shared queue. A std mpsc receiver
   // cannot be shared, and dynamic pulling beats static chunking when one
@@ -1318,18 +846,7 @@ fn ingest(
     Ok(())
   })?;
 
-  summary.placed = counters.placed.load(Ordering::Relaxed);
-  summary.dup_exact = counters.dup_exact.load(Ordering::Relaxed);
-  summary.dup_near = counters.dup_near.load(Ordering::Relaxed);
-  summary.keep = counters.keep.load(Ordering::Relaxed);
-  summary.review = counters.review.load(Ordering::Relaxed);
-  summary.exclude = counters.exclude.load(Ordering::Relaxed);
-  summary.too_small = counters.too_small.load(Ordering::Relaxed);
-  summary.errors = counters.errors.load(Ordering::Relaxed);
-  summary.error_jpegs = counters.error_jpegs.load(Ordering::Relaxed);
-  summary.renamed = counters.renamed.load(Ordering::Relaxed);
-  summary.retouched = counters.touched.load(Ordering::Relaxed);
-  summary.restamped = counters.restamped.load(Ordering::Relaxed);
+  summary.absorb(counters.snapshot());
   // Retirements, now that the cascade has had its say: a row whose source turned up
   // under another name was moved by the pass above and is in `seen` under the new
   // one, so nothing here retires it.
@@ -1621,19 +1138,6 @@ fn output_missing(r: &Record) -> bool {
 /// is where the row says it is.
 fn output_present(r: &Record) -> bool {
   r.out_path.as_deref().is_some_and(|p| Path::new(p).exists())
-}
-
-/// Remove `.part` files a killed run left in an output folder.
-fn sweep_parts(dir: &Path) {
-  let Ok(entries) = std::fs::read_dir(dir) else {
-    return;
-  };
-  for entry in entries.flatten() {
-    let path = entry.path();
-    if path.extension().is_some_and(|e| e == "part") {
-      let _ = std::fs::remove_file(path);
-    }
-  }
 }
 
 /// Rule 2 of the cascade: a row exists somewhere under a path this walk did not
@@ -2349,8 +1853,10 @@ mod tests {
   mod scenario;
 
   use super::*;
+  use crate::audit::{check, Field, Report};
   use crate::config::{Paths, Workers};
-  use crate::manifest::Listing;
+  use crate::dirs::{Dirs, Folder};
+  use crate::manifest::{Listing, UnreadableRow};
   use crate::model::{FakeJudge, FakeWriter};
   use crate::provenance::{dir_digest, Identity, IdentityForm};
   use std::fs::{FileTimes, OpenOptions};
@@ -5210,23 +4716,6 @@ mod tests {
       &claimed,
     );
     assert_eq!(reused, first);
-  }
-
-  #[test]
-  fn sweep_removes_only_partial_files() {
-    let dir = TempDir::new("sweep");
-    let partial = dir.0.join("20240714-143022_deadbeef.jpg.part");
-    let keeper = dir.0.join("keeper.jpg");
-    std::fs::write(&partial, b"half a file").unwrap();
-    std::fs::write(&keeper, b"a whole file").unwrap();
-
-    sweep_parts(&dir.0);
-
-    assert!(
-      !partial.exists(),
-      "a killed run's leftovers are cleared"
-    );
-    assert!(keeper.exists(), "finished output is untouched");
   }
 
   /// The point of step 1, end to end: the JPEG a run leaves in a folder says the

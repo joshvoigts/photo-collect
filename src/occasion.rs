@@ -803,6 +803,123 @@ fn date_and_clock(stamp: &str) -> Option<(String, String)> {
   ))
 }
 
+// The listing `photo-collect occasions` prints. The rows come out of the manifest
+// already formatted; what lives here is the only spelling a human ever sees of a
+// session, which is also the spelling `--name` writes against.
+
+/// One session as a line: id, how many, when it ran, what anyone has called it,
+/// what the photos in it are of, and the filenames inside the folder.
+///
+/// The span starts at the id because the id *is* the start — the session's first
+/// photo, spelled as its file was named. `MIN(taken_at)` would be the other
+/// choice, and in a session that mixes EXIF stamps with mtime stamps it names a
+/// time on the wrong clock, sometimes before the session began.
+pub fn session_line(
+  s: &Session,
+  label: &str,
+  label_width: usize,
+  categories: &str,
+  cat_width: usize,
+) -> String {
+  let files = match (s.names.first(), s.names.last()) {
+    (Some(first), Some(last)) if s.names.len() > 4 => {
+      format!("{first} .. {last}")
+    }
+    _ => s.names.join(" "),
+  };
+  let id = s.id.as_str();
+  format!(
+    "{:<16} {:>5} photos  {:<14}  {:<label_width$}  {:<cat_width$}  {}",
+    s.id,
+    s.photos,
+    format!("{}→{}", when(id, Some(id)), when(id, s.last.as_deref())),
+    label,
+    categories,
+    if files.is_empty() {
+      "-".to_string()
+    } else {
+      files
+    },
+  )
+}
+
+/// The session a write applies to.
+///
+/// It is the listing, and only when the listing is one session. That is the whole
+/// safety rule for the one field in this tool that no pass can recompute: an id is
+/// written when the grouper produced it and the operator is looking at it, so a
+/// typo cannot put `Sample wedding` on somebody else's afternoon — the id either
+/// appears on your screen or the command refuses and says what would narrow it.
+pub fn target(sessions: &[Session]) -> Result<String> {
+  match sessions {
+    [only] => Ok(only.id.clone()),
+    [] => bail!("nothing to name: the listing is empty"),
+    many => bail!(
+      "{} sessions listed: name one of them with --session <ID>, or a \
+       --since that leaves a single session",
+      many.len()
+    ),
+  }
+}
+
+/// A session's label as the listing prints it: a human's name plain, and a
+/// model's suggestion with a `?` on the front.
+///
+/// The marker is not decoration. The difference between the two is that somebody
+/// agreed to one and nobody agreed to the other, and a listing that printed them
+/// identically would have the tool present its own guess as the library's history —
+/// which is exactly what a screen reader, or a screenshot, cannot tell apart.
+pub fn label(s: &Session) -> String {
+  match (&s.name, &s.suggested) {
+    (Some(name), _) => name.clone(),
+    (None, Some(guess)) => format!("? {guess}"),
+    (None, None) => String::new(),
+  }
+}
+
+/// `14:30` for a photo on the day its session id names, `06-16 02:10` for one
+/// after midnight: a session that ran into the next day should say so rather
+/// than look like it happened twice.
+pub fn when(id: &str, taken_at: Option<&str>) -> String {
+  let Some((date, time)) = taken_at.and_then(|t| t.split_once('-'))
+  else {
+    return "?".to_string();
+  };
+  let clock = match (time.get(0..2), time.get(2..4)) {
+    (Some(h), Some(m)) => format!("{h}:{m}"),
+    _ => "--:--".to_string(),
+  };
+  match (id.split('-').next(), date.get(4..6), date.get(6..8)) {
+    (Some(id_date), Some(mo), Some(d)) if id_date != date => {
+      format!("{mo}-{d} {clock}")
+    }
+    _ => clock,
+  }
+}
+
+/// The session's categories, strongest first, cut where the line stops being
+/// readable and the remainder counted rather than dropped.
+pub fn dominant(categories: &[(String, i64)], max: usize) -> String {
+  let head: Vec<&str> = categories
+    .iter()
+    .take(max)
+    .map(|(id, _)| id.as_str())
+    .collect();
+  if head.is_empty() {
+    return "no categories yet".to_string();
+  }
+  let rest = categories.len() - head.len();
+  format!(
+    "{}{}",
+    head.join(","),
+    if rest > 0 {
+      format!(" +{rest}")
+    } else {
+      String::new()
+    }
+  )
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -961,6 +1078,167 @@ mod tests {
       }
     )
     .is_empty());
+  }
+
+  #[test]
+  fn a_session_that_ran_past_midnight_says_so() {
+    assert_eq!(
+      when("20240615-230000", Some("20240615-234000")),
+      "23:40"
+    );
+    assert_eq!(
+      when("20240615-230000", Some("20240616-002000")),
+      "06-16 00:20"
+    );
+    // A row that never got a timestamp is a hole in the span, not a crash and
+    // not a silent `00:00`; a half-written one shows the gap rather than a time
+    // that was never in the file.
+    assert_eq!(when("20240615-230000", None), "?");
+    assert_eq!(when("20240615-230000", Some("20240615")), "?");
+    assert_eq!(when("20240615-230000", Some("20240615-1")), "--:--");
+    // The id reads as the start of its own span, which is what the line uses it
+    // for: it is the session's first photo, not a value aggregated over rows.
+    assert_eq!(
+      when("20240615-230000", Some("20240615-230000")),
+      "23:00"
+    );
+  }
+
+  /// The span starts at the id, and the filenames start in the same column
+  /// whatever a session's categories or label happen to be.
+  #[test]
+  fn a_line_starts_at_its_id_and_lines_up_with_the_next() {
+    let session = |categories: &[&str]| Session {
+      id: "20240615-180000".into(),
+      photos: 5,
+      last: Some("20240615-184000".into()),
+      categories: categories
+        .iter()
+        .map(|c| (c.to_string(), 3))
+        .collect(),
+      names: vec![
+        "20240615-134500.jpg".into(),
+        "20240615-180000.jpg".into(),
+        "20240615-182000.jpg".into(),
+        "20240615-183000.jpg".into(),
+        "20240615-184000.jpg".into(),
+      ],
+      name: None,
+      suggested: None,
+    };
+    let short = session(&["portrait"]);
+    let long = session(&[
+      "portrait",
+      "occasion",
+      "food",
+      "architecture",
+      "urban",
+    ]);
+    let (a, b) = (
+      dominant(&short.categories, 4),
+      dominant(&long.categories, 4),
+    );
+    let width = a.chars().count().max(b.chars().count());
+    let line_a = session_line(&short, "", 0, &a, width);
+    let line_b = session_line(&long, "", 0, &b, width);
+    // 18:00, the id's own clock — not 13:45, which is where the scanned print in
+    // the same session sits and which would read as a session starting before it
+    // began.
+    assert!(line_a.contains("18:00→18:40"), "{line_a}");
+    assert_eq!(
+      line_a.find("20240615-134500"),
+      line_b.find("20240615-134500"),
+      "the filenames line up: {line_a}\n{line_b}"
+    );
+    assert!(
+      line_b.contains(" +1"),
+      "the fifth category is counted, not dropped: {line_b}"
+    );
+  }
+
+  /// A confirmed name and a model's guess have to be told apart by the line
+  /// itself: a listing that printed both plain would present the tool's own guess
+  /// as the library's history, and nobody reading a pasted line could tell which
+  /// one they were looking at.
+  #[test]
+  fn a_suggestion_is_marked_and_a_name_is_not() {
+    let named = Session {
+      id: "20240615-180000".into(),
+      photos: 312,
+      last: Some("20240615-211000".into()),
+      categories: vec![("occasion".into(), 288)],
+      names: vec!["20240615-180000_a1b2c3d4.jpg".into()],
+      name: Some("Sample wedding".into()),
+      // A session can hold both: the guess is what the model said, the name is
+      // what the human chose, and the name is the one that prints.
+      suggested: Some("party, backyard".into()),
+    };
+    assert_eq!(label(&named), "Sample wedding");
+    let guessed = Session {
+      name: None,
+      ..named.clone()
+    };
+    assert_eq!(label(&guessed), "? party, backyard");
+    let untitled = Session {
+      name: None,
+      suggested: None,
+      ..named.clone()
+    };
+    assert_eq!(label(&untitled), "");
+
+    // The label column is padded to the widest on the page, so a named session
+    // and its unnamed neighbour still print their filenames in one column.
+    let wide = "Sample wedding, 2024";
+    let named_line = session_line(&named, wide, 22, "occasion", 12);
+    let plain_line = session_line(&untitled, "", 22, "occasion", 12);
+    assert_eq!(
+      named_line.find("20240615-180000_a1b2c3d4"),
+      plain_line.find("20240615-180000_a1b2c3d4"),
+      "{named_line}\n{plain_line}"
+    );
+    assert!(named_line.contains("Sample wedding"), "{named_line}");
+  }
+
+  /// A label can only be written to the session you are looking at, which is
+  /// what makes a typo incapable of filing one afternoon under another
+  /// afternoon's name.
+  #[test]
+  fn a_write_needs_the_listing_to_be_one_session() {
+    let at = |id: &str| Session {
+      id: id.into(),
+      photos: 5,
+      last: None,
+      categories: vec![],
+      names: vec![],
+      name: None,
+      suggested: None,
+    };
+    assert_eq!(
+      target(&[at("20240615-180000")]).unwrap(),
+      "20240615-180000"
+    );
+    let none: Vec<Session> = Vec::new();
+    assert!(target(&none).unwrap_err().to_string().contains("empty"));
+    let many = vec![at("20240615-180000"), at("20240609-120233")];
+    let err = target(&many).unwrap_err().to_string();
+    assert!(err.contains("2 sessions listed"), "{err}");
+    assert!(err.contains("--session"), "{err}");
+  }
+
+  #[test]
+  fn categories_are_cut_where_the_line_stops_being_readable() {
+    let cats = |ids: &[&str]| -> Vec<(String, i64)> {
+      ids.iter().map(|id| (id.to_string(), 1)).collect()
+    };
+    assert_eq!(dominant(&[], 4), "no categories yet");
+    assert_eq!(
+      dominant(&cats(&["portrait", "food"]), 4),
+      "portrait,food"
+    );
+    assert_eq!(
+      dominant(&cats(&["a", "b", "c", "d", "e", "f"]), 4),
+      "a,b,c,d +2"
+    );
   }
 
   /// The case that splits a day today: a camera writing local stamps and files
