@@ -1,6 +1,6 @@
 use crate::decide::Decision;
 use crate::naming;
-use crate::provenance::{hex, PAYLOAD_VERSION};
+use crate::provenance::hex;
 use anyhow::{Context, Result};
 use rusqlite::types::Type;
 use rusqlite::{params, Connection, Error, OptionalExtension as _};
@@ -24,11 +24,10 @@ use std::sync::{Mutex, MutexGuard};
 /// and [`crate::pipeline::cause`] answer for.
 ///
 /// One value in the wild is spelled none of these ways: `rejected`, what
-/// `excluded` was called while only a human could reach it. [`Manifest::open`]
-/// rewrites it before anything can read a row, which is now load-bearing rather
-/// than tidy — it is the reason the strict parse cannot trip on the one bad
-/// status real databases are known to contain. A library holding any *other*
-/// such value is not repaired and not guessed at; it is reported, by
+/// `excluded` was called while only a human could reach it. There is no migration
+/// for it: `Manifest::open` runs this build's schema and nothing else, so a library
+/// holding it is a `check` finding and a `rebuild`, not a row to repair in place.
+/// A library holding any *other* such value is reported, by
 /// [`Manifest::unreadable_rows`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Status {
@@ -234,12 +233,10 @@ pub struct UnreadableRow {
 
 /// The `meta` row holding the salt every `dir=` digest is mixed with.
 const SALT_KEY: &str = "salt";
-/// The `meta` row holding the payload version the library was created under.
-const PAYLOAD_KEY: &str = "pc";
 
-/// The two library-wide facts that live in no photo.
+/// The one library-wide fact that lives in no photo.
 ///
-/// They are the reason the manifest is *nearly* disposable rather than entirely:
+/// It is the reason the manifest is *nearly* disposable rather than entirely:
 /// everything the manifest knows about a given photo is also in that photo's file,
 /// but a salt has no photo to live in, and a digest hides a path only while the
 /// salt is somewhere else.
@@ -252,9 +249,6 @@ pub struct Library {
   /// matches, and the cascade rewrites the digests that no longer resolve on the
   /// next run over the mounted tree.
   pub salt: String,
-  /// The provenance payload version this library was created under, which is what
-  /// says whether its files predate a format change.
-  pub payload_version: u32,
 }
 
 /// One manifest row. Used for both inserts and reads.
@@ -497,34 +491,16 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 CREATE INDEX IF NOT EXISTS photos_status ON photos(status);
 CREATE INDEX IF NOT EXISTS photos_decision ON photos(decision);
+CREATE INDEX IF NOT EXISTS photos_occasion ON photos(occasion_id);
 "#;
 
-/// The two `meta` rows, each minted only if this library does not already have one.
+/// Insert the salt row unless this library already has one.
 ///
-/// `regenerate = 0` is the column that makes a row more than a cache entry: it
-/// says the value may not be minted a second time, because something already
-/// written depends on it. The salt is that row — a library re-salted stops
-/// resolving every `dir=` digest in it, which turns one run into the pass that
-/// re-reads 120 GB of sources. The rule that honours the column is v3 step 6's:
-/// anything writing a fresh database over an old one copies these rows across
-/// rather than letting `open` mint new ones. `stats` reports them under names
-/// that say as much, because a value nobody may regenerate needs exactly one
-/// place to be backed up from.
-fn seed_meta(conn: &Connection) -> Result<()> {
-  seed(conn, SALT_KEY, mint_salt)?;
-  // The payload version is not secret, but it is history: rewriting it to the
-  // version this build writes would erase the only record of which format the
-  // files on disk are in.
-  seed(conn, PAYLOAD_KEY, || Ok(PAYLOAD_VERSION.to_string()))
-}
-
-/// Insert a `meta` row unless this library already has one.
-///
-/// The value comes from a closure rather than as an argument because the only
-/// interesting one costs a `/dev/urandom` read, and `open` runs for read-only
-/// commands too: handed in directly, a salt would be minted on every open just to
-/// be thrown away, and "minted on the first open of an empty database" would be
-/// true of the SQL but not of the code.
+/// The value comes from a closure rather than as an argument because it costs a
+/// `/dev/urandom` read and `open` runs for read-only commands too: handed in
+/// directly, a salt would be minted on every open just to be thrown away, and
+/// "minted on the first open of an empty database" would be true of the SQL but
+/// not of the code.
 ///
 /// `INSERT OR IGNORE` stays as the guard against two processes opening the same
 /// new database at once — first one in wins, which is exactly what a row nobody
@@ -710,6 +686,10 @@ pub struct Manifest {
 
 impl Manifest {
   /// Open (creating if needed) the manifest database. `:memory:` works for tests.
+  ///
+  /// The schema is this build's and there are no migrations: `SCHEMA` is the whole
+  /// of it. A database this build cannot read is a finding for `check` and a job
+  /// for `rebuild`, not something to guess column by column.
   pub fn open(path: &Path) -> Result<Self> {
     if let Some(parent) = path.parent() {
       std::fs::create_dir_all(parent)
@@ -722,85 +702,7 @@ impl Manifest {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
         )?;
     conn.execute_batch(SCHEMA)?;
-    seed_meta(&conn)?;
-    // Databases written before `out_bytes` existed need the column; the
-    // schema above already includes it for new ones.
-    let has_out_bytes: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = 'out_bytes'",
-            [],
-            |r| r.get(0),
-        )?;
-    if has_out_bytes == 0 {
-      conn.execute_batch(
-                "ALTER TABLE photos ADD COLUMN out_bytes INTEGER NOT NULL DEFAULT 0;",
-            )?;
-    }
-    // The three-question build stored one REAL per question. Questions are a
-    // map now (see `decide::Answers`), so old databases gain the column and lose
-    // the trio: probabilities for questions nobody asks any more cannot answer
-    // "what is this a photo of", and the `decision` beside them — the thing that
-    // says where the JPEG belongs — is left exactly as it was. Such a row simply
-    // has no categories until it is asked again (`ingest --re-ask`).
-    let has_answers: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = 'answers'",
-            [],
-            |r| r.get(0),
-        )?;
-    if has_answers == 0 {
-      conn.execute_batch(
-        "ALTER TABLE photos ADD COLUMN answers TEXT;",
-      )?;
-    }
-    for retired in ["p_keep", "p_sensitive", "p_blur"] {
-      let present: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = ?1",
-        [retired],
-        |r| r.get(0),
-      )?;
-      if present > 0 {
-        conn.execute_batch(&format!(
-          "ALTER TABLE photos DROP COLUMN {retired};"
-        ))?;
-      }
-    }
-    // Occasions are derived, so a database from before them is simply a library
-    // nothing has grouped yet: the column arrives NULL and the first refresh
-    // fills it in. It is not in the batch above because that batch runs before
-    // the column exists in an old database, and an index on a missing column is
-    // an error rather than a no-op.
-    let has_occasion: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = 'occasion_id'",
-            [],
-            |r| r.get(0),
-        )?;
-    if has_occasion == 0 {
-      conn.execute_batch(
-        "ALTER TABLE photos ADD COLUMN occasion_id TEXT;",
-      )?;
-    }
-    conn.execute_batch(
-      "CREATE INDEX IF NOT EXISTS photos_occasion ON photos(occasion_id);",
-    )?;
-    // The two caption columns arrive the same way — NULL means never asked, so
-    // a database from before the description pass is simply a library nobody has
-    // described yet, and `alt IS NULL` selects every keeper, which is exactly the
-    // backfill `ingest --describe` is meant to run. No index: the caption lookup
-    // is a substring scan no index can serve.
-    for column in ["alt", "landmark"] {
-      let present: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name = ?1",
-        [column],
-        |r| r.get(0),
-      )?;
-      if present == 0 {
-        conn.execute_batch(&format!(
-          "ALTER TABLE photos ADD COLUMN {column} TEXT;"
-        ))?;
-      }
-    }
-    // `rejected` was this state's name while only a human could reach it.
-    // The folder and the meaning both widened, so the value follows.
-    conn.execute_batch("UPDATE photos SET status = 'excluded' WHERE status = 'rejected';")?;
+    seed(&conn, SALT_KEY, mint_salt)?;
     Ok(Self {
       conn: Mutex::new(conn),
     })
@@ -1309,12 +1211,12 @@ impl Manifest {
     Ok(rows.filter_map(|r| r.ok()).collect())
   }
 
-  /// The library-wide facts, both minted once and both marked `regenerate = 0`.
+  /// The library's salt: minted once, and marked `regenerate = 0`.
   ///
-  /// Reading them is cheap and everyone can do it; *minting* them is what only
-  /// an empty database may do. Anything that writes a fresh manifest over an old
-  /// one inherits these rows — which is how v3 step 6's `rebuild` avoids minting a
-  /// second salt and orphaning every digest in the library.
+  /// Reading it is cheap and everyone can do it; *minting* it is what only an
+  /// empty database may do. Anything that writes a fresh manifest over an old one
+  /// inherits the row — which is how `rebuild` avoids minting a second salt and
+  /// orphaning every digest in the library.
   ///
   /// It is a `Result` rather than a default because the one caller that *writes*
   /// must not proceed without a salt: a run that minted its own would stamp
@@ -1322,31 +1224,27 @@ impl Manifest {
   /// prints the failure instead of `?`-ing out of the rest of its own report.
   pub fn library(&self) -> Result<Library> {
     let conn = self.conn();
-    let get = |key: &str| -> Result<String> {
-      conn
+    Ok(Library {
+      salt: conn
         .query_row(
           "SELECT value FROM meta WHERE key = ?1",
-          [key],
+          [SALT_KEY],
           |r| r.get::<_, String>(0),
         )
-        .with_context(|| format!("no `{key}` in the manifest"))
-    };
-    Ok(Library {
-      salt: get(SALT_KEY)?,
-      payload_version: get(PAYLOAD_KEY)?.parse().with_context(
-        || format!("`{PAYLOAD_KEY}` is not a number"),
-      )?,
+        .with_context(|| {
+          format!("no `{SALT_KEY}` in the manifest")
+        })?,
     })
   }
 
-  /// Write the two library facts into a database that has just been created,
-  /// instead of letting `open` mint its own.
+  /// Write the salt into a database that has just been created, instead of letting
+  /// `open` mint its own.
   ///
   /// This is the rule [`Library`] exists to state, applied: `rebuild` writes a fresh
   /// manifest on purpose, and "generated on first open" applied to a rebuild would
   /// mint a second salt — after which every `dir=` digest in the library stops
   /// resolving, every source looks new, and the one run this plan declares
-  /// unacceptable is the run the plan shipped. So the values come from the database
+  /// unacceptable is the run the plan shipped. So the value comes from the database
   /// that was renamed aside, and `regenerate` is written `0` again rather than left
   /// at the table's default, which is what keeps a *third* generation from happening
   /// by accident.
@@ -1355,17 +1253,11 @@ impl Manifest {
   /// `open` cannot tell a new library from a rebuilt one. The caller knows, and says
   /// so here.
   pub fn inherit(&self, library: &Library) -> Result<()> {
-    let conn = self.conn();
-    let write = |key: &str, value: String| -> Result<()> {
-      conn.execute(
-            "INSERT INTO meta (key, value, regenerate) VALUES (?1, ?2, 0) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, regenerate = 0",
-            params![key, value],
-          )?;
-      Ok(())
-    };
-    write(SALT_KEY, library.salt.clone())?;
-    write(PAYLOAD_KEY, library.payload_version.to_string())?;
+    self.conn().execute(
+      "INSERT INTO meta (key, value, regenerate) VALUES (?1, ?2, 0) \
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, regenerate = 0",
+      params![SALT_KEY, library.salt],
+    )?;
     Ok(())
   }
 
@@ -2939,104 +2831,8 @@ mod tests {
     );
   }
 
-  /// Two generations of manifest are opened without a rebuild: the one written
-  /// before `out_bytes`, and the three-question one whose probabilities have no
-  /// questions to answer any more.
-  #[test]
-  fn opens_a_database_written_by_older_builds() {
-    // Simulate an older manifest: the columns are absent until `open` adds them.
-    let dir = std::env::temp_dir().join(format!(
-      "pc-migrate-{}-{}",
-      std::process::id(),
-      naming::now_secs()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("db.sqlite3");
-    {
-      let conn = Connection::open(&path).unwrap();
-      conn.execute_batch(
-                "CREATE TABLE photos (
-                   id INTEGER PRIMARY KEY, src_path TEXT NOT NULL UNIQUE,
-                   size INTEGER NOT NULL DEFAULT 0, mtime_ns INTEGER NOT NULL DEFAULT 0,
-                   sha256 TEXT, phash TEXT, format TEXT, taken_at TEXT,
-                   status TEXT NOT NULL, decision TEXT, p_keep REAL, p_sensitive REAL,
-                   p_blur REAL, near_of TEXT, near_dist INTEGER, out_path TEXT,
-                   error TEXT, ingested_at INTEGER NOT NULL);
-                 INSERT INTO photos (src_path, status, decision, p_keep, p_sensitive, p_blur,
-                                     ingested_at)
-                     VALUES ('/old.jpg', 'placed', 'keep', 0.9, 0.1, 0.05, 0);",
-            )
-            .unwrap();
-    }
-    let m = Manifest::open(&path).unwrap();
-    let r = m.get("/old.jpg").unwrap().unwrap();
-    assert_eq!(r.out_bytes, 0);
-    // The decision says where the JPEG belongs, so it outlives the questions
-    // that produced it. The probabilities do not: they describe a question set
-    // nothing asks, and keeping them would mean a category nobody asked for.
-    assert_eq!(r.decision.as_deref(), Some("keep"));
-    assert_eq!(r.answers, None);
-    let left: Vec<String> = m
-      .stats(0.5)
-      .unwrap()
-      .by_category
-      .into_iter()
-      .map(|(id, _)| id)
-      .collect();
-    assert!(
-      left.is_empty(),
-      "a pre-question row claims no category: {left:?}"
-    );
-    // `occasion_id` arrives the same way, and a database that old is simply a
-    // library nothing has grouped yet: reading it for the grouper works, and
-    // finds nothing, rather than failing on a missing column.
-    assert!(m.occasion_rows().unwrap().is_empty());
-    occasion::refresh(&m, &Occasions::default()).unwrap();
-    // So do the caption columns. The old row is a keeper, so it is already a
-    // photo `--describe` would queue — with no output to read, which is the
-    // other half of the filter, and why the queue is empty rather than wrong.
-    let counts = m.caption_counts().unwrap();
-    assert_eq!(
-      (counts.keepers, counts.described, counts.landmarks),
-      (1, 0, 0),
-      "a database from before the description pass is one nothing has described"
-    );
-    assert!(
-      m.caption_targets(true).unwrap().is_empty(),
-      "no JPEG, nothing to caption"
-    );
-    // And so does the naming table. It is a table rather than a column, so the
-    // migration is `CREATE TABLE IF NOT EXISTS` — but a database from before it
-    // still has to answer a read and a write, because the listing reads the
-    // labels before anyone has ever written one.
-    assert_eq!(
-      (
-        m.name_counts().unwrap().named,
-        m.name_counts().unwrap().suggested
-      ),
-      (0, 0)
-    );
-    m.set_name("20240615-130000", "a name typed in").unwrap();
-    assert_eq!(
-      m.name_counts().unwrap().named,
-      0,
-      "on a session this \
-      library does not have, the label is kept but not claimed"
-    );
-    drop(m);
-    // Reopening is the same question twice over: the migration must not try to
-    // add a column that is there or drop one that is not.
-    let m = Manifest::open(&path).unwrap();
-    assert_eq!(
-      m.get("/old.jpg").unwrap().unwrap().decision.as_deref(),
-      Some("keep")
-    );
-    drop(m);
-    std::fs::remove_dir_all(&dir).unwrap();
-  }
-
-  /// A database on disk, for the two facts that are only interesting across a
-  /// re-open: the salt, and the payload version beside it.
+  /// A database on disk, for the fact that is only interesting across a re-open:
+  /// the path salt.
   fn temp_db(tag: &str) -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!(
       "pc-{tag}-{}-{}",
@@ -3048,15 +2844,15 @@ mod tests {
     (dir, db)
   }
 
-  /// The two `meta` rows are minted on the first open of an empty database, and
-  /// a second open reads them rather than making new ones.
+  /// The salt is minted on the first open of an empty database, and a second open
+  /// reads it rather than making a new one.
   ///
   /// The column is asserted as well as the value: `regenerate = 0` is the promise
   /// that a future `rebuild` — which opens a *fresh* database on purpose — copies
   /// the salt across instead of minting a second one, and a salt nobody can point
   /// at is a library that silently re-reads itself.
   #[test]
-  fn the_salt_and_the_payload_version_are_minted_once() {
+  fn the_salt_is_minted_once() {
     let (dir, db) = temp_db("salt");
     let first = Manifest::open(&db).unwrap().library().unwrap();
     assert_eq!(
@@ -3070,18 +2866,13 @@ mod tests {
       "{}",
       first.salt
     );
-    assert_eq!(
-      first.payload_version, PAYLOAD_VERSION,
-      "a new library is on the current format"
-    );
 
     // Re-opening is not re-minting: the digest written into thirty thousand
     // JPEGs has to mean the same thing next month.
     let again = Manifest::open(&db).unwrap().library().unwrap();
     assert_eq!(again.salt, first.salt);
-    assert_eq!(again.payload_version, first.payload_version);
 
-    // And both rows say they may not be regenerated.
+    // And the row says it may not be regenerated.
     let m = Manifest::open(&db).unwrap();
     let frozen: Vec<String> = m
       .conn()
@@ -3093,7 +2884,7 @@ mod tests {
       .unwrap()
       .map(|r| r.unwrap())
       .collect();
-    assert_eq!(frozen, vec!["pc".to_string(), "salt".to_string()]);
+    assert_eq!(frozen, vec!["salt".to_string()]);
     drop(m);
     std::fs::remove_dir_all(&dir).unwrap();
   }
@@ -3325,7 +3116,6 @@ mod tests {
     fresh.inherit(&prior).unwrap();
     let after = fresh.library().unwrap();
     assert_eq!(after.salt, prior.salt);
-    assert_eq!(after.payload_version, prior.payload_version);
 
     let frozen: i64 = fresh
       .conn()
@@ -3336,8 +3126,8 @@ mod tests {
       )
       .unwrap();
     assert_eq!(
-      frozen, 2,
-      "both inherited rows still say nobody may regenerate them"
+      frozen, 1,
+      "the inherited row still says nobody may regenerate it"
     );
     std::fs::remove_dir_all(&dir).unwrap();
   }

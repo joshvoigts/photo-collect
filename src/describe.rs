@@ -1,35 +1,11 @@
 //! Descriptions: alt text for the keepers, written by a model that can write.
 //!
-//! A different model than the one that decides. `decide` asks sixteen yes/no
-//! questions and reads a calibrated probability off one token — zero generated
-//! tokens, and no way to say anything that is not one of those sixteen. A caption
-//! needs a vision-language model with a generative head (`[describe].url`, e.g.
-//! `lfm-vl`), served by the same `llama-server` binary on its ordinary
-//! OpenAI-compatible endpoint.
+//! A prompt and a parser. The request, the retries, and the stripping of
+//! provenance that makes a photo safe to send anywhere all live behind
+//! [`crate::model::Writer`], which this module is handed.
 //!
-//! So what is left here is a prompt and a parser. The request, the retries, and
-//! the stripping of provenance that makes a photo safe to send anywhere all live
-//! behind [`crate::model::Writer`], which this module is handed — the same shape
-//! [`crate::occasion`] uses for the naming pass, and for the same reason: whether
-//! a caption is *true of the photo* is a question about these two lines, and
-//! nothing about a caption should need a port to be tested.
-//!
-//! The purpose is **accessibility first**: alt text for a screen reader, and a
-//! sentence that survives a photo being emailed somewhere its filename cannot
-//! follow. Search over the captions is a bonus that falls out of having them, and
-//! `photo-collect grep` is the keyword stopgap, named for what it is.
-//!
-//! Nothing here decides anything. `alt` and `landmark` are metadata on a row that
-//! is already placed: no photo changes folder, category or decision because of
-//! what a captioner said about it. That is what keeps this step cheap to undo —
-//! and what makes it safe for the caption to be wrong.
-//!
-//! Cost is the reason for the two rules that follow. A decision request generates
-//! no tokens; a caption generates tens, so the pass is opt-in (`--describe`) and
-//! runs over **keepers only**, after triage — captioning the pile about to be
-//! excluded is pure waste. `photos.alt` is the resume marker the same way
-//! `answers` is: NULL means never asked, so the column carries its own progress
-//! and a run that is killed resumes where it stopped.
+//! Why a second model, why keepers only, and why a wrong caption costs nothing:
+//! [docs/internals.md](../docs/internals.md#describe).
 
 use crate::config::Describe;
 use crate::manifest::{CaptionCounts, Manifest};

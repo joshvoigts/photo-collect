@@ -1,48 +1,12 @@
 //! Rebuild: the claim that the files are the record, made testable.
 //!
-//! Steps 1 through 5 write facts into JPEGs and into two generated files beside the
-//! folders. This module is the proof: read a library back from those, write a fresh
-//! manifest, print what was found. Where a rebuilt library is not the library that was
-//! lost, the difference is not a limitation of the design — it is a bug in one of the
-//! steps above, and the printed counts are what make it visible.
+//! Reads a library back out of the JPEGs and the two generated records beside them
+//! and writes a fresh manifest. It decides nothing and it is not a run: no photo is
+//! placed, no JPEG is written, no model is asked anything.
 //!
-//! **Nothing here decides anything, and nothing here is a run.** No photo is placed,
-//! no JPEG is written, no model is asked anything. It reads the three output folders
-//! plus `errors/`, reads `decisions.tsv` and `occasions.tsv`, and writes rows.
-//! Placement stays the folders' business — which is why a row's *status* comes from the
-//! folder its JPEG is sitting in while its `decision` comes from the answers in the
-//! packet. The folder says where the photo belongs; the packet says what the model
-//! thought; the two are allowed to disagree exactly as long as they do after any
-//! ordinary run.
-//!
-//! **What it cannot recover, stated rather than glossed.** The answers for a keeper
-//! whose file is gone. An exclusion whose JPEG was emptied *and* whose `decisions.tsv`
-//! line went with it. The `landmark` of a described photo, which is a small model's
-//! guess about a place and lives nowhere but the database — recovering it would mean
-//! paying for the caption again, which is not worth a field in a JPEG for something
-//! that should never be trusted as a fact. And, for the photos with no JPEG of their
-//! own — the duplicates a keeper answers for, the failures that left no file — the
-//! numbers of the *source file*: its size, its mtime, and the format it was read as.
-//! Those are why every stamped packet carries them; a photo that produced no file has
-//! no packet, and neither its keeper nor its line in `decisions.tsv` ever read one. A
-//! content hash is the exception, and survives both ways — the keeper's list carries
-//! one for every copy it stands for, and the record has a column for it — while a
-//! failure's perceptual hash comes back out of that column and a duplicate's does not.
-//! The loss is one read per photo on the next ingest, which re-meets the source, puts
-//! the row back the way it was, and asks nobody anything: a hash answers for a copy and
-//! the decoder answers for a RAW.
-//!
-//! Everything else — hashes, capture time, the source's size and mtime, the caption,
-//! the cluster, the exclusions, the names of the occasions — is here, because steps 1
-//! through 5 put it where a reader could find it. The one exception inside that
-//! "everything" is `errors/`, which is a folder whose file knows far more than its row
-//! should; see [`Origin::Errors`].
-//!
-//! **The salt is inherited, never minted.** [`Manifest::inherit`] says why: a rebuild
-//! that minted a second salt would orphan every `dir=` digest in the library, turning
-//! one recovery into the 120 GB read pass this plan refuses to schedule. A `--from`
-//! rebuild with no prior database therefore refuses to run until the salt is handed to
-//! it.
+//! What it cannot recover and says so about, why `errors/` is read but not
+//! believed, and why the path salt is inherited rather than minted:
+//! [docs/internals.md](../docs/internals.md#rebuild).
 
 use crate::audit::{decision_in, Evidence};
 use crate::cluster;
@@ -447,17 +411,13 @@ fn salt_of(
         );
         Ok(Library {
           salt: salt.to_string(),
-          ..library
         })
       }
       _ => Ok(library),
     };
   }
   match salt {
-    Some(salt) => Ok(Library {
-      salt: salt.to_string(),
-      payload_version: provenance::PAYLOAD_VERSION,
-    }),
+    Some(salt) => Ok(Library { salt: salt.to_string() }),
     None => bail!(
       "no manifest at {} to inherit this library's path salt from{}, and every \
        `dir=` digest in these files was made with it. Pass it with `--salt <hex>` \

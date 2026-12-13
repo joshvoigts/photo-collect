@@ -1,18 +1,13 @@
 //! The run: a queue of sources, a pool of workers, and the passes that follow.
 //!
-//! Three questions live elsewhere now. Where the folders are is [`crate::dirs`];
-//! what the folders say is [`crate::audit`]; what a model is allowed to see is
-//! [`crate::model`]. What is left here is the only thing with a side effect: read
-//! the sources, decode, dedupe, ask, place — and then the four after-run passes,
-//! which stay in this file because their whole content is the *order* (see the end
-//! of [`ingest`]) and splitting them across a module boundary would hide exactly
-//! the thing that matters about them.
+//! The only module here with a side effect: read the sources, decode, dedupe, ask,
+//! place. Where the folders are is [`crate::dirs`]; what the folders say is
+//! [`crate::audit`]; what a model is allowed to see is [`crate::model`]. [`run`]
+//! turns config and flags into the two models a run may speak to, and [`ingest`] is
+//! the seam they come in through — so where a photo lands is testable.
 //!
-//! [`run`] is what a CLI calls: it turns config and flags into the two models a
-//! run may speak to. [`ingest`] is the seam those models come in through, and
-//! therefore where a photo *lands* is testable. Nothing here decides anything
-//! the folders and the model have not already decided, and — as everywhere in this
-//! tool — provenance decides nothing at all.
+//! Why the after-run passes stay in this file rather than each getting a module:
+//! [docs/internals.md](../docs/internals.md#pipeline).
 
 use crate::audit::{audit, Move, MoveKind};
 use crate::cluster;

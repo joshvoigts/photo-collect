@@ -1,27 +1,13 @@
 //! Occasions: the runs of photos that came off one camera in one afternoon.
 //!
-//! The `occasion` question asks whether a celebration is *visible in the frame*.
-//! It cannot answer which photos belong to the party, and no question can: that
-//! fact is in none of the four hundred shots, it is in the fact that they were
-//! taken between one lunch and one dinner. So it is not asked, it is derived —
-//! from `taken_at`, which every placed row already has.
+//! Derived from `taken_at`, never asked: the pass rewrites `occasion_id` from
+//! scratch every run, so nothing goes stale. A session is metadata on a row that
+//! is already placed — no photo changes folder or decision because of what it
+//! landed next to.
 //!
-//! Nothing here decides anything. A session is metadata on the row: no photo
-//! changes folder, category, or decision because of what it landed next to. That
-//! is what makes the whole step cheap to undo, and cheap to get wrong.
-//!
-//! The derivation is total — it reads the manifest and rewrites `occasion_id`
-//! from scratch — so nothing goes stale. `gap_hours` and `min_photos` are config
-//! precisely because a wrong answer is a config edit away rather than a
-//! migration: running it twice writes the same ids, and a library that changes
-//! shape is corrected by the next pass.
-//!
-//! Naming a session is the other half of this file, and it is the one thing here
-//! that cannot be derived. A label is worth having because `Sample wedding` beats a
-//! timestamp, and it is worth *deriving a guess of* because the categories and the
-//! captions are already in the database — but a guess is all it ever is until a
-//! human says otherwise, which is why `suggested` and `name` are two columns rather
-//! than one, and why nothing but `occasions --name` writes the second.
+//! Why the `occasion` question cannot answer this, and why a label is a guess
+//! until a human types one:
+//! [docs/internals.md](../docs/internals.md#occasion).
 
 use crate::config::Occasions;
 use crate::describe;

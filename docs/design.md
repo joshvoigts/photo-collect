@@ -2,7 +2,7 @@
 
 The reasoning behind the choices [README.md](../README.md) makes. Each section there carries a one-line version and links here.
 
-This is not a spec. Where the two disagree, the code is right and this document needs fixing. `docs/plan-v1.md` through `docs/plan-v4.md` are the retired records of the four phases the tool has had; they overlap this file, and they are where a decision's history lives rather than its current justification.
+This is not a spec. Where the two disagree, the code is right and this document needs fixing. Module-level implementation rationale — why a file owns what it owns, what may not be decided where — lives in [internals.md](internals.md). `docs/plan-v1.md` through `docs/plan-v4.md` are the retired records of the four phases the tool has had; they overlap this file, and they are where a decision's history lives rather than its current justification.
 
 ## The decision model
 
@@ -148,9 +148,9 @@ Whichever form a file was written in is told by the keys inside it, never by wha
 
 A duplicate's whole identity in that form is its content hash, which for an exact copy *is* the keeper's hash, so the two cannot be told apart and a rebuilt `none` library comes back with keepers and no duplicate rows. Nothing is invented to break that tie. The next ingest re-meets those sources and files them by hash again, which costs a read and no model call — but `rebuild`'s `duplicate paths` count is 0 for such a library, and that is the mode's price, not a bug to report.
 
-### Why the manifest holds only two things nothing can recompute
+### Why the manifest holds only one thing nothing can recompute
 
-The path salt, and the payload version beside it. Both are library-wide values with no photo to live in, which is why `stats` reports both. Everything the manifest knows about a *photo* is either inside that photo's file or written out beside the folders. The one exception is `photos.landmark`, which lives only in the database: recoverable only by paying for the caption again, and not worth a field in a JPEG for something that should never be trusted as a fact.
+The path salt — a library-wide value with no photo to live in, which is why `stats --show-salt` reports it. Everything the manifest knows about a *photo* is either inside that photo's file or written out beside the folders. The one exception is `photos.landmark`, which lives only in the database: recoverable only by paying for the caption again, and not worth a field in a JPEG for something that should never be trusted as a fact.
 
 ## The two records beside the photos
 

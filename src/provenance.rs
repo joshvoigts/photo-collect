@@ -1,28 +1,13 @@
 //! Provenance: what a stamped JPEG says about where it came from.
 //!
-//! `final/` is meant to be self-describing, and that only works if every fact
-//! worth keeping is inside the JPEG. This module owns both ends of it:
-//! [`Provenance::to_exif`] builds the block, [`splice_app1`] puts it into a file,
-//! [`strip_app1`] takes it back off on the way out to a model, and
-//! [`from_exif`] reads one out of bytes — with [`read_provenance`] opening the
-//! file those bytes came from and saying what a failure about it meant. Nothing
-//! else writes a stamped byte, and nothing else has to: the three things that
-//! touch a stamped file later (a changed cluster, a changed identity form, a
-//! caption) all hold a finished file and splice into it.
+//! This module owns both ends of the packet: building it, splicing it into a file,
+//! stripping it off on the way out to a model, and reading it back. Nothing else
+//! writes a stamped byte.
 //!
-//! Two rules the whole module is built around.
-//!
-//! **Nothing here decides anything.** A photo's folder comes from the folder it is
-//! in and the decision model, never from a field written inside it. So a payload
-//! that will not fit is not an error that costs a photo: fields are given up in a
-//! stated order, the giving-up is reported, and the photo is written anyway.
-//!
-//! **The model never sees any of it.** `[model].url` is an arbitrary http(s) URL
-//! and a source path is the least shareable thing in this file, so the packet goes
-//! in on the way *to disk* and comes off on the way *to the network*. That is a
-//! decision rather than a side effect, and it is the reason the packet is spliced
-//! into finished bytes instead of handed to the encoder: the encoder's output *is*
-//! the request body, and half the payload does not exist yet when it runs.
+//! It decides nothing, and the model never sees any of it. Why the packet is
+//! spliced into finished bytes rather than handed to the encoder, and the order
+//! fields are given up in when a payload will not fit:
+//! [docs/internals.md](../docs/internals.md#provenance).
 
 use crate::naming;
 use anyhow::{anyhow, bail, Context as _, Error, Result};
@@ -52,13 +37,12 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
   out
 }
 
-/// The payload version, written as `pc=`.
+/// The tag, written as `pc=1`, that says a `UserComment` is ours at all.
 ///
-/// It is what says a `UserComment` is ours at all: `kamadak-exif` hands back
-/// whatever comment a file happens to carry, and most of them are somebody's note
-/// about the photo. A different version is a library that predates a format change
-/// or a build that postdates one, which is a fact to be told rather than parsed
-/// over.
+/// `kamadak-exif` hands back whatever comment a file happens to carry, and most of
+/// them are somebody's note about the photo. A `pc=` this build does not know is
+/// refused rather than parsed over, so the day the payload changes shape there is
+/// something to bump.
 pub const PAYLOAD_VERSION: u32 = 1;
 
 /// Our own ceiling on the payload: half the real one, with room for fields nobody

@@ -569,12 +569,12 @@ fn main() -> Result<()> {
          their own form)",
         cfg.output.identity.as_str()
       );
-      // The two values with no photo to live in, and the only two the manifest
-      // holds that nothing can recompute — so both are reported here, in one
-      // place someone can copy from. The salt is behind a flag rather than in
-      // plain sight: its whole job is to stay out of band from the `dir=`
-      // digests, and a `stats` pasted into a bug report next to the JPEG it is
-      // about is both halves of the pair. `--show-salt` is deliberate instead.
+      // The value with no photo to live in, and the only one the manifest holds
+      // that nothing can recompute — so it is reported here, in one place someone
+      // can copy from. The salt is behind a flag rather than in plain sight: its
+      // whole job is to stay out of band from the `dir=` digests, and a `stats`
+      // pasted into a bug report next to the JPEG it is about is both halves of
+      // the pair. `--show-salt` is deliberate instead.
       //
       // `stats` is also what gets reached for when a manifest looks wrong, so a
       // missing row is printed as a finding rather than `?`-ed: the twenty lines
@@ -588,10 +588,9 @@ fn main() -> Result<()> {
             "hidden (stats --show-salt)".into()
           };
           println!(
-            "library: payload {} · path salt {salt} — neither is ever \
-             regenerated and neither lives in a photo; losing the salt costs \
-             one read pass over the sources, not a library",
-            library.payload_version
+            "library: path salt {salt} — never regenerated, and it lives in \
+             no photo; losing it costs one read pass over the sources, not a \
+             library"
           );
         }
         Err(error) => {

@@ -1,29 +1,13 @@
 //! What the folders say.
 //!
-//! This module takes the four [`Dirs`] and the manifest's rows, reads the JPEGs'
-//! packets, and returns findings. **It never writes.** `pipeline::ingest` applies
-//! what [`audit`] returns; `photo-collect check` is this same read with the applying
-//! left out, which is why the two live here together rather than a hundred lines
-//! apart in a file named for the run.
+//! Two reads at two costs: [`audit`] stats every claimed output file to find the
+//! gestures a person made with a file manager, and [`verify`] opens each JPEG and
+//! asks the packet inside where it came from — a price only `check` pays. Neither
+//! writes anything; `pipeline::ingest` applies what the first returns.
 //!
-//! Two questions get answered here, at two costs:
-//!
-//! - [`audit`] stats every claimed output file to find the gestures a person makes
-//!   with a file manager — a keeper dragged into `final/`, an exclusion dragged out
-//!   of `exclude/`. Cheap enough for the front of every run, because it is one
-//!   `stat` per row.
-//! - [`verify`] opens each one and asks the packet inside where it came from. Only
-//!   `check` pays for that; see [`Origins`] for what it costs and why a run may not.
-//!
-//! **The folders' meaning lives in this file once.** What a photo's folder says
-//! its `decision` is — the part with a second reading, and the part that drifted —
-//! is one function, [`decision_in`], and its two callers: the audit, which also
-//! has the row, and [`crate::rebuild`], which has nothing but the file. They differ
-//! only in the [`Evidence`] they hand it. That difference used to be spelled twice,
-//! in two matches three modules apart, and the gap between them was a bug:
-//! re-deriving a decision from a folder re-opens a photo that never moved, which
-//! re-asks a whole review pile on every ordinary run. What a folder plainly *is* —
-//! the row state behind it — has no second reading, and sits on [`Folder`] itself.
+//! [`decision_in`] is the folders' meaning spelled once, for this module and for
+//! [`crate::rebuild`], which reads it with no row in hand:
+//! [docs/internals.md](../docs/internals.md#audit).
 
 use crate::config::Config;
 use crate::decide::Decision;

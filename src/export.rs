@@ -1,34 +1,12 @@
 //! The residue: the decisions with no JPEG to look at, written out beside the photos.
 //!
-//! Steps 1 through 4 put a photo's facts inside its keeper, and [`crate::rebuild`]
-//! is the claim that those facts are enough. Three things have no keeper to carry
-//! them: the exclusions, the failures, and the occasion names. The first two are
-//! precisely the rows a run must not pay for twice — an exclusion whose record is
-//! gone gets re-decoded, re-encoded and re-asked, and re-creates a JPEG somebody
-//! deleted on purpose — and the third is the only value in this database that no
-//! pass can recompute. So all three go in two generated files in the parent of
-//! `exclude/`, and the manifest becomes a cache for them too.
+//! Two generated files in the parent of `exclude/` hold what has no keeper to carry
+//! it: the exclusions, the failures, and the session names. Both are a rendering of
+//! the manifest — one query and one write each — never a second copy to keep in
+//! step.
 //!
-//! **Generated, never maintained.** Both files are a rendering of the manifest: one
-//! query and one write each, at the end of every run and by `photo-collect export`,
-//! through the same functions either way. There is no merging and no ordering to get
-//! wrong, and no second record that can drift out of step with the first — a rendering
-//! cannot disagree, and a file nobody can edit by hand is worth more than one they
-//! can.
-//!
-//! **Beside the photos, because it has to be backed up with them.** `[paths]` lets
-//! `final`, `review` and `exclude` sit on three mounts, and a record split across
-//! three is three records, so there is one folder and one rule for it: `exclude/`'s
-//! parent. That is the folder whose contents get deleted on purpose, and this file's
-//! whole job is to outlive them.
-//!
-//! **Nothing here decides anything.** The folders and the decision model own
-//! placement, and this module reads the manifest and writes text. The opposite
-//! temptation is worth naming, because this is the one place the residue is written
-//! down twice: a photo listed in `decisions.tsv` is not excluded by being listed,
-//! and one that has fallen off the list — because a later run reprocessed its row
-//! into a keeper — is not un-decided by the omission. The file is an echo of the
-//! database, and the next render is the only thing that changes it.
+//! Why they sit beside the photos, and why being listed in one decides nothing:
+//! [docs/internals.md](../docs/internals.md#export).
 
 use crate::config::Config;
 use crate::decide::{self, Answers, Criteria, Decision};
