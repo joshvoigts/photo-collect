@@ -1,8 +1,12 @@
-use anyhow::{anyhow, bail, Context, Result};
+// `anyhow!` itself is only used by the two optional decoders, so it is imported
+// inside each of them rather than here: a build with neither feature would
+// otherwise fail on an unused import.
+use anyhow::{bail, Context, Result};
 use image::{
   imageops::{self, FilterType},
   ImageFormat, RgbImage,
 };
+use std::fmt::{self, Display, Formatter};
 use std::io::Cursor;
 use std::path::Path;
 #[cfg(feature = "heic")]
@@ -19,6 +23,23 @@ pub enum Format {
 }
 
 impl Format {
+  /// Every format, in the order the type declares them.
+  ///
+  /// The one list [`as_str`] and [`parse`] read, on the model of
+  /// [`crate::manifest::Status::ALL`]: the two are one table seen from either
+  /// side, and a name spelled twice is a name that quietly stops round-tripping
+  /// the day a sixth format joins one arm and not the other.
+  ///
+  /// [`as_str`]: Format::as_str
+  /// [`parse`]: Format::parse
+  pub const ALL: [Format; 5] = [
+    Format::Jpeg,
+    Format::Png,
+    Format::Tiff,
+    Format::Heic,
+    Format::Raw,
+  ];
+
   pub fn as_str(self) -> &'static str {
     match self {
       Format::Jpeg => "jpeg",
@@ -27,6 +48,60 @@ impl Format {
       Format::Heic => "heic",
       Format::Raw => "raw",
     }
+  }
+
+  /// The inverse of [`Format::as_str`], for reading a row's `format` column
+  /// back. A name this build has no variant for is simply `None`, which is
+  /// what the caller wants to be told.
+  ///
+  /// An inherent `-> Option` rather than the [`std::str::FromStr`] `Status`
+  /// carries, and the difference is what a stranger does with it: an unreadable
+  /// `status` is a finding the tool reports and refuses to guess past, and a
+  /// `format` this build has no name for is only a question with no answer.
+  /// `Format::ALL` makes the two agree without making them the same shape.
+  pub fn parse(text: &str) -> Option<Format> {
+    Format::ALL.into_iter().find(|f| f.as_str() == text)
+  }
+
+  /// The cargo feature that compiles this format's decoder in, and `None` for
+  /// the formats that are always in.
+  ///
+  /// Read together with [`Format::supported`], which is the same fact from the
+  /// other end and one direction only: `None` means always decodable, `Some`
+  /// means the decoder *can* be left out — and whether this build left it out is
+  /// what `supported()` answers. What must not happen is a format that names no
+  /// feature ever being the one a build is missing, because that is the case
+  /// [`decode`]'s catch-all has no honest message for, and it asserts this holds.
+  pub fn feature(self) -> Option<&'static str> {
+    match self {
+      Format::Heic => Some("heic"),
+      Format::Raw => Some("raw"),
+      _ => None,
+    }
+  }
+
+  /// Whether *this binary* can decode this format.
+  ///
+  /// A fact about the build rather than about a photo, and the one place the
+  /// two optional decoders are asked. [`decode`] refuses exactly what this
+  /// refuses; the queue asks it before reading a file it is about to skip and
+  /// records the photo as `unsupported`; and a later run retries such a row
+  /// when this answers yes — which is the only way that answer ever changes,
+  /// since it is the binary that moved, not the library. The two `cfg!`s here
+  /// are the two gated arms of [`decode`], which is what lets that match treat
+  /// its own leftover case as unreachable.
+  pub fn supported(self) -> bool {
+    match self {
+      Format::Jpeg | Format::Png | Format::Tiff => true,
+      Format::Heic => cfg!(feature = "heic"),
+      Format::Raw => cfg!(feature = "raw"),
+    }
+  }
+}
+
+impl Display for Format {
+  fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    f.write_str(self.as_str())
   }
 }
 
@@ -38,7 +113,15 @@ pub fn format_for_ext(path: &Path) -> Option<Format> {
     "png" => Some(Format::Png),
     "tif" | "tiff" => Some(Format::Tiff),
     "heic" | "heif" => Some(Format::Heic),
-    "cr2" | "nef" | "dng" => Some(Format::Raw),
+    // Every RAW extension the optional decoder reads, from the camera makers
+    // whose bodies people actually point at a photo library with. Long on
+    // purpose: a photo this build cannot decode is still a photo, recorded
+    // `unsupported`, which beats the walk calling it junk and nobody ever
+    // saying so.
+    "cr2" | "cr3" | "crw" | "nef" | "nrw" | "dng" | "arw" | "arq"
+    | "srf" | "sr2" | "raf" | "orf" | "rw2" | "pef" | "dcr"
+    | "kdc" | "mos" | "mef" | "mrw" | "srw" | "iiq" | "erf"
+    | "3fr" => Some(Format::Raw),
     _ => None,
   }
 }
@@ -66,8 +149,33 @@ pub fn decode(
     Format::Jpeg | Format::Png | Format::Tiff => {
       decode_raster(bytes, format, path)?
     }
+    #[cfg(feature = "heic")]
     Format::Heic => decode_heic(bytes)?,
+    #[cfg(feature = "raw")]
     Format::Raw => decode_raw(bytes)?,
+    // The formats whose decoder is not in this build. `Format::supported`
+    // asks the same two `cfg!`s and the queue asks it before it reads a file,
+    // so this is the answer for a caller that did not bother to ask.
+    //
+    // The allow is for the one build where nothing reaches it — both optional
+    // decoders compiled in — and it is kept rather than replaced by a second
+    // `cfg` on this arm so that the arm exists in every build at all. A build
+    // that grows a third gated decoder needs no new case here, only the new
+    // `cfg` above and the matching line in `supported`.
+    //
+    // What that trades away is exhaustiveness: a format that needs no feature
+    // and joins without its own arm lands here and is told to rebuild with
+    // something that does not exist. `expect` is the check, because `feature()`
+    // is `None` exactly where that has gone wrong — and a panic in a build that
+    // can never reach the arm costs nothing, while the wrong advice costs a
+    // rebuild.
+    #[allow(unreachable_patterns)]
+    f => bail!(
+      "{f} support is not compiled in; rebuild with --features {}",
+      f.feature().expect(
+        "`decode` fell through for a format that needs no feature"
+      )
+    ),
   };
   let size = (img.width(), img.height());
   Ok(Decoded {
@@ -150,6 +258,7 @@ fn read_exif(bytes: &[u8]) -> Option<(u16, Option<String>)> {
 
 #[cfg(feature = "heic")]
 fn decode_heic(bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
+  use anyhow::anyhow;
   use zune_heic::zune_core::bytestream::ZCursor;
   use zune_heic::zune_core::options::DecoderOptions;
   use zune_heic::HeifDecoder;
@@ -229,13 +338,9 @@ fn heic_to_rgb(
     .context("heic decode returned unexpected pixel count")
 }
 
-#[cfg(not(feature = "heic"))]
-fn decode_heic(_bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
-  bail!("HEIC support not compiled in; rebuild with --features heic")
-}
-
 #[cfg(feature = "raw")]
 fn decode_raw(bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
+  use anyhow::anyhow;
   use rawler::{
     decoders::RawDecodeParams, imgop::develop::RawDevelop,
     rawsource::RawSource,
@@ -263,11 +368,6 @@ fn decode_raw(bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
   let (orientation, date) = read_exif(bytes).unwrap_or((1, None));
   apply_orientation(&mut img, orientation);
   Ok((img, date))
-}
-
-#[cfg(not(feature = "raw"))]
-fn decode_raw(_bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
-  bail!("RAW support not compiled in; rebuild with --features raw")
 }
 
 /// Apply an EXIF orientation value (1-8) so pixels come out upright.
@@ -446,6 +546,86 @@ mod tests {
     assert_eq!(format_for_ext(Path::new("x.dng")), Some(Format::Raw));
     assert_eq!(format_for_ext(Path::new("notes.txt")), None);
     assert_eq!(format_for_ext(Path::new("noext")), None);
+  }
+
+  /// The RAW list is the optional decoder's list, so it is long. A Sony ARW
+  /// and a Leica RW2 are as much a photo library's property as a Canon CR2,
+  /// and naming them in a build *without* the feature is the point: the walk
+  /// finds them, the manifest calls them `unsupported`, and turning the
+  /// feature on is a re-run rather than a discovery.
+  #[test]
+  fn every_raw_extension_the_decoder_reads_is_a_photo() {
+    for ext in [
+      "CR2", "cr3", "crw", "nef", "nrw", "dng", "arw", "arq", "srf",
+      "sr2", "RAF", "orf", "rw2", "pef", "dcr", "kdc", "mos", "mef",
+      "mrw", "srw", "iiq", "erf", "3fr",
+    ] {
+      assert_eq!(
+        format_for_ext(Path::new(&format!("x.{ext}"))),
+        Some(Format::Raw),
+        "{ext} is a RAW the decoder reads"
+      );
+    }
+  }
+
+  /// A row's `format` column is written from [`Format::as_str`] and read back
+  /// by [`Format::parse`], so the two have to be each other's inverse. A name
+  /// from a newer build is not a format, and saying so is a `None` rather than
+  /// a panic.
+  ///
+  /// Off [`Format::ALL`] rather than a spelled-out list: the point is that the
+  /// one table has no second copy to fall out of step with, and a list written
+  /// here as well would only agree with the type by luck.
+  #[test]
+  fn a_format_round_trips_through_its_own_name() {
+    for f in Format::ALL {
+      assert_eq!(Format::parse(f.as_str()), Some(f));
+    }
+    assert_eq!(Format::parse(""), None);
+    assert_eq!(Format::parse("avif"), None);
+  }
+
+  /// What a build can read, and what it says about what it cannot. The two
+  /// gated answers are spelled from the features rather than hard-coded, so
+  /// this holds in a `--features raw` build and a `--no-default-features` one
+  /// alike — which is the same trick the queue's table test plays.
+  #[test]
+  fn a_build_says_what_it_can_read() {
+    assert!(Format::Jpeg.supported());
+    assert!(Format::Png.supported());
+    assert!(Format::Tiff.supported());
+    assert_eq!(Format::Heic.supported(), cfg!(feature = "heic"));
+    assert_eq!(Format::Raw.supported(), cfg!(feature = "raw"));
+
+    // The one direction the two answers have to agree in, over the whole type:
+    // a format that names no feature is never the one this build is missing, so
+    // the catch-all in `decode` always has a real feature to send an operator
+    // off to build. The other direction is not an invariant and is not asserted
+    // — naming a feature only says a build *could* leave that decoder out.
+    for f in Format::ALL {
+      assert!(
+        f.feature().is_some() || f.supported(),
+        "{f} needs no feature to be read, so it should not be the one this \
+         build cannot read"
+      );
+    }
+
+    let err = match decode(Path::new("x.dng"), b"junk", 512) {
+      Ok(_) => panic!("a RAW made of junk bytes decoded"),
+      Err(e) => e,
+    };
+    if cfg!(feature = "raw") {
+      assert!(
+        !err.to_string().contains("not compiled in"),
+        "a build with the decoder fails on the bytes rather than on the \
+         build: {err}"
+      );
+    } else {
+      assert_eq!(
+        err.to_string(),
+        "raw support is not compiled in; rebuild with --features raw"
+      );
+    }
   }
 
   #[test]

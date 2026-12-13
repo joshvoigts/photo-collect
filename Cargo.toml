@@ -13,7 +13,16 @@ default = ["heic"]
 heic = ["dep:zune-heic"]
 # RAW decoding is off by default: it is a heavy dependency (rawler pulls a full
 # RAW pipeline) and LGPL-2.1 (copyleft), so it is opt-in. Enable with
-# `--features raw` when you actually ingest RAW files.
+# `--features raw` when you actually ingest RAW files. Every RAW extension is
+# still recognised without the feature (decode::format_for_ext), so such files
+# are walked and recorded `unsupported` rather than going unnoticed, and a
+# rebuild with this feature on is the whole migration.
+#
+# Stripping a feature only ever subtracts decoding, never a photo: whatever a
+# build with the decoder placed is left exactly as it stands, down to the JPEG
+# and the decision (pipeline::process_one). That is what makes
+# `--no-default-features` safe to run over a library someone else ingested with
+# everything on.
 raw = ["dep:rawler"]
 
 [dependencies]

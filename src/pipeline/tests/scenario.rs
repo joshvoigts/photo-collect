@@ -73,10 +73,14 @@ const PHOTOS: [&str; 10] = [
 ///   perceptual hash can answer for it. `dup_near`, and the reason a keeper carries a
 ///   list of names inside its own JPEG: a photo with no file of its own is remembered
 ///   entirely by the keeper standing in for it.
-/// - `scan.cr2` — a RAW in a build without the feature. Only HEIC is recorded as
-///   `unsupported`, because only HEIC is a format this build might grow into; a RAW
-///   fails at the decode and leaves a row and no JPEG, so it is recoverable from one
-///   place only — the record beside `exclude/`.
+/// - `scan.cr2` — a RAW in a build without the `raw` feature, which is the
+///   default build. It is refused before its bytes are read and recorded
+///   `unsupported`, which makes it the one row in the box that is a claim about
+///   *this binary* rather than about the photo: it is in no record beside the
+///   folders, so it is also the one row a rebuild does not bring back and the next
+///   `ingest` makes again from a `stat`. Compile `raw` in and the same fixture is an
+///   ordinary `error`, so every expectation below reads the feature instead of
+///   assuming either answer.
 /// - `dodgy.jpg` — converted, then refused by the model. It owns the copy in
 ///   `errors/`, which is the only reason a rebuild can find it at all.
 struct Library {
@@ -93,7 +97,7 @@ impl Library {
     sc.copy("portrait-copy.jpg", "portrait.jpg");
     sc.same_photo("portrait-reexport.jpg", "portrait.jpg");
     sc.photo("receipt.jpg", Verdict::Say(RECEIPT));
-    sc.undecodable("scan.cr2");
+    sc.unsupported("scan.cr2");
     sc.photo("sunset.jpg", Verdict::Say(KEEP));
     sc.sized("thumb.jpg", THUMB, Verdict::Say(KEEP));
     sc.photo("wobbly.jpg", Verdict::Say(UNSURE));
@@ -225,14 +229,20 @@ impl Library {
   /// folders; the source path is the list's own label, so a rebuild that re-keyed a
   /// row shows up as a row lost and a row gained rather than as a diff inside a row
   /// nobody can line up.
-  fn columns(&self) -> Vec<(String, Vec<(&'static str, String)>)> {
+  ///
+  /// A photo with no row at all is `None` rather than a one-column list saying so:
+  /// "there is no row" is not a column, and handing it back as one meant
+  /// [`drift`] had to recognise a made-up value before it could read the real ones.
+  fn columns(
+    &self,
+  ) -> Vec<(String, Option<Vec<(&'static str, String)>>)> {
     let m = Manifest::open(&self.sc.fx.db).unwrap();
     let mut out = Vec::new();
     for name in PHOTOS {
       let key =
         self.sc.fx.s.join(name).to_string_lossy().into_owned();
       let Some(r) = m.get(&key).unwrap() else {
-        out.push((name.into(), vec![("row", "absent".into())]));
+        out.push((name.into(), None));
         continue;
       };
       // Read by name rather than through the caption listing: this column is
@@ -243,7 +253,7 @@ impl Library {
       let alt = m.caption_of(&key).unwrap().unwrap_or_default();
       out.push((
         name.into(),
-        vec![
+        Some(vec![
           ("status", r.status.as_str().to_string()),
           ("size", measured(r.size)),
           ("mtime", measured(r.mtime_ns)),
@@ -262,7 +272,7 @@ impl Library {
           ("out_bytes", r.out_bytes.to_string()),
           ("error", or(r.error)),
           ("alt", alt),
-        ],
+        ]),
       ));
     }
     out
@@ -381,19 +391,45 @@ const FILE_FACTS: [&str; 4] = ["size", "mtime", "phash", "format"];
 /// already waiting for it — and it is only ever forgiven in that direction: a missing
 /// value where a file had one. A rebuild that *changed* one of them, or lost one its own
 /// JPEG claimed, prints here like any other bug.
+///
+/// **A row that says `unsupported` is allowed to be gone entirely**, which is the third
+/// and last thing a rebuild loses and the only one that is not a row about a photo at
+/// all: it says what this binary cannot read. That is not in the record beside the
+/// folders because the record holds what nothing else can re-derive, and this can be —
+/// the next `ingest` writes it again off one `stat`. `a_library_survives_losing_its_manifest`
+/// asserts the gap exists, then shows the run that fills it.
 fn drift(
-  before: &[(String, Vec<(&'static str, String)>)],
-  after: &[(String, Vec<(&'static str, String)>)],
+  before: &[(String, Option<Vec<(&'static str, String)>>)],
+  after: &[(String, Option<Vec<(&'static str, String)>>)],
 ) -> Vec<String> {
   let mut out = Vec::new();
   for (name, was) in before {
-    let now = after
-      .iter()
-      .find(|(n, _)| n == name)
-      .map(|(_, columns)| columns)
-      .unwrap_or_else(|| {
-        panic!("no row for {name} after the rebuild")
+    // `before` is the library as it stood, so every photo in it has a row. One
+    // without is the fixture's problem rather than the rebuild's, and blaming
+    // the rebuild for it would send a reader to the wrong half of the test.
+    let Some(was) = was else {
+      panic!("{name} had no row to begin with, so nothing here can be drift");
+    };
+    let (_, now) =
+      after.iter().find(|(n, _)| n == name).unwrap_or_else(|| {
+        panic!("{name} is not in the listing at all")
       });
+    // One row is allowed to be gone, and it is the one whose status is a claim
+    // about the *binary*: an `unsupported` row is not in the record beside the
+    // folders, which holds what nothing else can re-derive — a judgement, or a
+    // failure's text. Nothing is lost with it, because the next ingest of a
+    // mounted tree makes the row again off one `stat`, which is what the run at
+    // the end of this scenario is there to show. Any other row that comes back
+    // missing is the loss this test exists to catch, and says so here.
+    let Some(now) = now else {
+      assert_eq!(
+        cell(was, "status", name).as_str(),
+        Status::Unsupported.as_str(),
+        "{name} has no row after the rebuild, and only an `unsupported` row \
+         is allowed to lose one"
+      );
+      continue;
+    };
     let owns_a_file = !cell(now, "out", name).is_empty();
     for (column, was) in was {
       let is = cell(now, column, name);
@@ -498,10 +534,23 @@ fn a_library_survives_losing_its_manifest() {
      them asked"
   );
   assert_eq!(
-    (first.errors, first.error_jpegs),
-    (2, 1),
-    "the RAW fails before it is decoded and leaves a row; the refused photo \
-     fails after it and leaves a row *and* the JPEG a human can open"
+    first.error_jpegs,
+    1,
+    "one of the two photos that produced nothing left a JPEG a human can open"
+  );
+  assert_eq!(
+    first.errors + first.unsupported,
+    2,
+    "the RAW and the refused photo, whichever way this build reads a RAW"
+  );
+  // Which of the two counts the RAW lands in is a fact about the binary: with
+  // `raw` compiled in it is refused by the decoder after its bytes are read,
+  // without it by the build before they are.
+  assert_eq!(
+    first.unsupported,
+    usize::from(!cfg!(feature = "raw")),
+    "`unsupported` is exactly the RAW, and exactly in the builds that cannot \
+     decode it"
   );
   assert_eq!(
     lib.sc.asked(),
@@ -680,8 +729,11 @@ fn a_library_survives_losing_its_manifest() {
     ),
     // Three keepers because the veto moved `portrait.jpg` out of `final/`; two
     // errors because one of them is a failure with no JPEG at all, which only the
-    // record beside the folder can still speak for.
-    (3, 3, 2, 2, 0, 0, 0),
+    // record beside the folder can still speak for. That second one is the RAW,
+    // and only in a build that can decode a RAW: without the feature its row is
+    // `unsupported`, which is no kind of decision and so has no line beside the
+    // folders — see below, where the gap is named rather than assumed away.
+    (3, 3, 1 + usize::from(cfg!(feature = "raw")), 2, 0, 0, 0),
     "{}",
     rebuilt.line()
   );
@@ -704,13 +756,10 @@ fn a_library_survives_losing_its_manifest() {
     "the rebuilt library is the library that was lost"
   );
 
-  // …and the one thing `drift` forgave was really forgivable, or the claim above is
-  // vacuous. These three rows have no JPEG of their own — the two copies speak for
-  // their keeper's list, the RAW for a line beside `exclude/` — and neither of those
-  // ever read a source file.
-  for name in
-    ["portrait-copy.jpg", "portrait-reexport.jpg", "scan.cr2"]
-  {
+  // …and the things `drift` forgave were really forgivable, or the claim above
+  // is vacuous. These two rows have no JPEG of their own: they speak for their
+  // keeper's list, and neither the list nor the keeper ever read a source file.
+  for name in ["portrait-copy.jpg", "portrait-reexport.jpg"] {
     let r = lib.sc.row(name);
     assert_eq!(
       (r.size, r.mtime_ns),
@@ -719,6 +768,23 @@ fn a_library_survives_losing_its_manifest() {
        the run below exists to pay for"
     );
   }
+  // …and the RAW is not merely ignorant but gone, in exactly the builds that
+  // could not read it. That is the absence `drift` was told to allow, and the
+  // one thing a rebuild may lose outright: the row says what this *binary*
+  // cannot do, which is nothing a record beside a folder exists to preserve,
+  // and which the run below makes again off a `stat`. Compile `raw` in and the
+  // row is an ordinary error with an ordinary line in that record.
+  let scan =
+    lib.sc.fx.s.join("scan.cr2").to_string_lossy().into_owned();
+  assert_eq!(
+    Manifest::open(&lib.sc.fx.db)
+      .unwrap()
+      .get(&scan)
+      .unwrap()
+      .is_some(),
+    cfg!(feature = "raw"),
+    "the one row about the binary is the one row not recovered"
+  );
 
   // ── And the rebuilt library agrees with its own files. ───────────────────
   //
@@ -751,8 +817,9 @@ fn a_library_survives_losing_its_manifest() {
   let third = lib.run(DECIDING, None).unwrap();
   assert_eq!(
     third.todo, 3,
-    "the two copies and the RAW: every row whose cache key the rebuild could not \
-     know, and no other"
+    "the two copies and the RAW: every photo whose row the rebuild could not \
+     know the source of — and in a build without `raw`, the RAW had no row at \
+     all to correct until this run wrote one"
   );
   assert_eq!(
     lib.sc.asked(),

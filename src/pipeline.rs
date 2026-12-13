@@ -104,6 +104,19 @@ pub struct Summary {
   pub exclude: usize,
   /// Photos excluded by the size floor, before the model was asked.
   pub too_small: usize,
+  /// Photos this build cannot decode at all: a HEIC without `heic`, a RAW
+  /// without `raw`. The number exists because the alternative is a run that
+  /// prints `errors 0` about three thousand files it never opened, and because
+  /// what they are waiting for is a different binary — which no flag of ours
+  /// supplies, so an operator has to be the one to go and build it.
+  ///
+  /// Per-run, like every other number on this line, so tomorrow's run records
+  /// nothing new and prints zero. The standing count — how many rows are still
+  /// waiting, whatever this run did — is read off the rows instead: `stats`
+  /// under `unsupported:`, and the tail [`Summary::idle`] grows on the run that
+  /// has nothing else to report, which is the run where a zero here would be
+  /// most easily read as "all done".
+  pub unsupported: usize,
   pub errors: usize,
   /// Failures that left a JPEG behind in the errors folder.
   pub error_jpegs: usize,
@@ -136,7 +149,7 @@ impl Summary {
   /// the walk's four are shared with [`Summary::preview`] and [`Summary::idle`].
   pub fn line(&self) -> String {
     format!(
-      "scanned {} · queued {} · placed {} (keep {} · review {} · exclude {}) · dup_exact {} · dup_near {} · small {} · errors {} ({} jpegs kept) · gone {}{}",
+      "scanned {} · queued {} · placed {} (keep {} · review {} · exclude {}) · dup_exact {} · dup_near {} · small {} · unsupported {} · errors {} ({} jpegs kept) · gone {}{}",
       self.scanned,
       self.todo,
       self.placed,
@@ -146,6 +159,7 @@ impl Summary {
       self.dup_exact,
       self.dup_near,
       self.too_small,
+      self.unsupported,
       self.errors,
       self.error_jpegs,
       self.gone,
@@ -166,13 +180,30 @@ impl Summary {
   /// What a run with nothing queued prints. The retirements ride at the end
   /// because they are the only thing such a run can report having done, and a
   /// source tree that went quiet is news precisely when nothing else is.
-  pub fn idle(&self) -> String {
+  ///
+  /// `unreadable` is handed in rather than taken from `self`, and that is the
+  /// point of it: it is the one number on this line the run did not earn. It
+  /// counts the rows waiting on a decoder this binary was not built with, which
+  /// is a fact about the library and the reader together, while
+  /// [`Summary::unsupported`] counts what *this* run recorded — and a run with
+  /// nothing queued recorded nothing, so reading the second number off the first
+  /// would have this line tell someone with three thousand RAWs on a share that
+  /// there is nothing to do. That is the one thing it must never say, and it
+  /// costs one indexed count on the one run with nothing else to spend.
+  pub fn idle(&self, unreadable: usize) -> String {
     let gone = if self.gone > 0 {
       format!(" · {} recorded gone", self.gone)
     } else {
       String::new()
     };
-    format!("nothing to do{}{}", self.skipped(), gone)
+    // Phrased about the build, not the photos, because that is what the reader
+    // has to go and change.
+    let waiting = if unreadable > 0 {
+      format!(" · {unreadable} rows this build cannot read")
+    } else {
+      String::new()
+    };
+    format!("nothing to do{}{}{}", self.skipped(), gone, waiting)
   }
 
   /// The tail an ingest's summary grows when the cascade moved rows: printed
@@ -218,6 +249,7 @@ impl Summary {
     self.review += counts.review;
     self.exclude += counts.exclude;
     self.too_small += counts.too_small;
+    self.unsupported += counts.unsupported;
     self.errors += counts.errors;
     self.error_jpegs += counts.error_jpegs;
     self.renamed += counts.renamed;
@@ -245,6 +277,9 @@ struct Counters {
   review: AtomicUsize,
   exclude: AtomicUsize,
   too_small: AtomicUsize,
+  /// Photos whose format this build cannot decode. Not `errors`: nothing
+  /// failed, the decoder was simply never compiled in.
+  unsupported: AtomicUsize,
   errors: AtomicUsize,
   error_jpegs: AtomicUsize,
   /// Rows the cascade moved to a new source path.
@@ -284,6 +319,7 @@ impl Counters {
       review: read(&self.review),
       exclude: read(&self.exclude),
       too_small: read(&self.too_small),
+      unsupported: read(&self.unsupported),
       errors: read(&self.errors),
       error_jpegs: read(&self.error_jpegs),
       renamed: read(&self.renamed),
@@ -707,7 +743,12 @@ fn ingest(
 
   if todo.is_empty() {
     summary.gone = retire(&manifest)?;
-    println!("{}", summary.idle());
+    // The standing count rather than this run's, for the reason in
+    // [`Summary::idle`]: on the one run that prints nothing else, silence about
+    // the photos this build cannot open is the difference between "all done" and
+    // "go and build the feature".
+    let unreadable = manifest.count_status(Status::Unsupported)?;
+    println!("{}", summary.idle(unreadable));
     settle_occasions(&manifest, cfg)?;
     // A cluster is assembled from what the rows say, not from what this run did,
     // so a run with nothing to process still has work for this pass — and the run
@@ -821,11 +862,12 @@ fn ingest(
           let n = done.fetch_add(1, Ordering::Relaxed) + 1;
           if n.is_multiple_of(100) || n == total {
             println!(
-                            "[{n}/{total}] placed={} dup_exact={} dup_near={} small={} keep={} review={} exclude={} errors={}",
+                            "[{n}/{total}] placed={} dup_exact={} dup_near={} small={} unsupported={} keep={} review={} exclude={} errors={}",
                             counters.placed.load(Ordering::Relaxed),
                             counters.dup_exact.load(Ordering::Relaxed),
                             counters.dup_near.load(Ordering::Relaxed),
                             counters.too_small.load(Ordering::Relaxed),
+                            counters.unsupported.load(Ordering::Relaxed),
                             counters.keep.load(Ordering::Relaxed),
                             counters.review.load(Ordering::Relaxed),
                             counters.exclude.load(Ordering::Relaxed),
@@ -1042,10 +1084,33 @@ fn cause(
       }
     }
     Status::Error => opts.retry_errors,
-    // A build without HEIC recorded those files as unsupported; once
-    // the feature is compiled in they are worth another attempt. With
-    // it still off, retrying would only repeat the same outcome.
-    Status::Unsupported => heic_supported(),
+    // A build that could not decode this file recorded it as unsupported. What
+    // repays the row is a different *binary* rather than a different run, so it
+    // is owed another attempt exactly when this build can read what the row
+    // says it found — read off the row's own `format`, because RAW is just as
+    // growable a format as HEIC and the day a third one joins, this is the
+    // place that does not need telling.
+    //
+    // Anything the row cannot answer with a format name is owed a try too, and
+    // both of the ways that happens end the same way. A NULL predates the
+    // column being written for this status; a name this build cannot parse came
+    // from a newer one, whose spelling of the same format may not be this one's.
+    // Neither can be a format this build has never heard *of*: the walk only
+    // queues an extension it can classify (`walk::walk`), so the file here has a
+    // name this build knows, and `process_one` will write that name down.
+    //
+    // Which is also why the try is cheap enough to owe without proof. The
+    // short-circuit at the top of `process_one` runs before the file is read, so
+    // a retry this build cannot finish costs one `stat` and one row — the same
+    // thing skipping it costs — and it leaves the row better informed. The one
+    // thing it must not do is touch a row that already has a JPEG, and
+    // `process_one`'s `previous` guard is what keeps that promise.
+    Status::Unsupported => {
+      match r.format.as_deref().and_then(Format::parse) {
+        Some(f) => f.supported(),
+        None => true,
+      }
+    }
     // Placed but never decided came from a --no-decide pass: a run that
     // does have a model should finish the job instead of skipping it.
     // Either way, a row whose JPEG is no longer on disk is worth doing
@@ -1424,10 +1489,12 @@ fn try_process(
 }
 
 /// `previous` is a live output an earlier run placed for this photo, if any; it
-/// is ours to reuse as an output name. `cause` is why this file is here at all,
-/// which decides whether a content hash is allowed to answer for it — see
-/// [`relocate`]. Returns the path written, or `None` when the file produced no
-/// output (duplicate or unsupported format).
+/// is ours to reuse as an output name, and ours to hand back when this attempt
+/// cannot improve on it. `cause` is why this file is here at all, which decides
+/// whether a content hash is allowed to answer for it — see [`relocate`].
+/// Returns the path written — or `previous`, for a format this build cannot read
+/// and a photo it already has — or `None` when the file produced no output at all
+/// (a duplicate, or a format this build cannot read and never could).
 fn process_one(
   f: &Found,
   ctx: &Ctx<'_>,
@@ -1438,17 +1505,40 @@ fn process_one(
   let format = decode::format_for_ext(&f.path)
     .context("unrecognized photo format")?;
 
-  // HEIC without the feature compiled in: record and move on, before reading
-  // and hashing a file we are about to skip.
-  if format == Format::Heic && !heic_supported() {
+  // A format this build cannot decode — HEIC without `heic`, any RAW without
+  // `raw`: record it and move on, before reading and hashing a file we are
+  // about to skip. The `format` column is what makes the row answerable later:
+  // it says *which* decoder was missing, so a different binary knows whether
+  // this photo is owed another attempt (see [`cause`]).
+  if !format.supported() {
+    // Unless the row already holds a photo. `previous` is a JPEG this library
+    // has and the row points at, and this run only reached here because
+    // `--re-ask`, a `--no-decide` follow-up or a missing copy asked it to look
+    // at the photo again — not to take it back. Recording `unsupported` would
+    // overwrite the decision, the capture time and the hashes, since `upsert`
+    // replaces every column an ingest owns, and answering `None` would have
+    // [`try_process`] delete the JPEG along with them.
+    //
+    // So a placement outranks the note about this binary: it is the one thing
+    // here a rebuild cannot re-derive, and "the reader grew smaller" is a fact
+    // about the reader. Handing the path back is also what keeps the JPEG
+    // standing, because `try_process` deletes `previous` only when this
+    // attempt produced something else. The row goes on saying `placed`, and the
+    // photo stays where the folder put it until a build that can read it turns
+    // up — which is the same deal [`cause`] offers its row, from the other side.
+    if let Some(previous) = previous {
+      return Ok(Some(previous.into()));
+    }
     let rec = Record {
       src_path: key.into(),
       size: f.size,
       mtime_ns: f.mtime_ns,
+      format: Some(format.as_str().into()),
       status: Status::Unsupported,
       ..Default::default()
     };
     ctx.manifest.upsert(&rec)?;
+    ctx.counters.unsupported.fetch_add(1, Ordering::Relaxed);
     return Ok(None);
   }
 
@@ -1834,17 +1924,6 @@ fn claim_output_name(
   }
 }
 
-/// True when this build can decode HEIC files.
-#[cfg(feature = "heic")]
-fn heic_supported() -> bool {
-  true
-}
-
-#[cfg(not(feature = "heic"))]
-fn heic_supported() -> bool {
-  false
-}
-
 #[cfg(test)]
 mod tests {
   /// Step 3: one library, driven end to end. In its own file because it spans the
@@ -1955,10 +2034,11 @@ mod tests {
       ("--re-ask", RE_ASKING),
     ];
     let always = |c| [c, c, c, c];
-    // Whether this build can decode what it recorded as undecodable is a fact
-    // about the binary rather than about the library, so the expectation reads
-    // the same feature `cause` does instead of hard-coding one answer.
-    let heic = if heic_supported() {
+    // Whether this build can decode what a row recorded as undecodable is a
+    // fact about the binary rather than about the library, so the expectation
+    // asks the same question `cause` asks — of the row's `format`, below —
+    // instead of hard-coding one answer.
+    let heic = if Format::Heic.supported() {
       Cause::Work
     } else {
       Cause::Skip
@@ -1988,6 +2068,11 @@ mod tests {
       size: 1,
       mtime_ns: 1,
       status,
+      // `unsupported` is the one status whose answer depends on which
+      // decoders are in this binary, and the column it asks about is
+      // `format`. Every other status leaves it NULL, as the run does.
+      format: (status == Status::Unsupported)
+        .then(|| Format::Heic.to_string()),
       // Decided, so `placed` is not also being tested for the `--no-decide`
       // follow-up here; that has its own test below.
       decision: Some(Decision::Keep.as_str().into()),
@@ -2458,18 +2543,131 @@ mod tests {
     assert_eq!(place_for(None), Place::Review);
   }
 
-  /// Files recorded as unsupported by a build without HEIC should be retried
-  /// once the feature is compiled in, and left alone while it is not.
+  /// A row recorded as `unsupported` is retried once this build can read what
+  /// it says it found, and left alone while it cannot.
   #[test]
   fn unsupported_files_are_retried_only_when_this_build_can_read_them(
   ) {
+    let unsupported = |format: Option<&str>| Record {
+      src_path: "/x/a.heic".into(),
+      size: 1,
+      mtime_ns: 1,
+      status: Status::Unsupported,
+      format: format.map(str::to_string),
+      ..Default::default()
+    };
     assert_eq!(
       needs_processing(
-        Some(&row(Status::Unsupported, 1, 1)),
+        Some(&unsupported(Some("heic"))),
         &found(1, 1),
         DECIDING
       ),
-      heic_supported()
+      Format::Heic.supported()
+    );
+    // The same rule read off the row rather than assumed about the one feature
+    // that happened to exist first: a RAW waits on `raw`, not on `heic`.
+    assert_eq!(
+      needs_processing(
+        Some(&unsupported(Some("raw"))),
+        &found(1, 1),
+        DECIDING
+      ),
+      Format::Raw.supported()
+    );
+    // A row that predates the column being written for this status is owed a
+    // try unconditionally, because the try costs nothing it would not spend
+    // skipping it (`process_one` refuses before reading the file) and writes
+    // the format down — so the row teaches the next run what it is.
+    assert!(
+      needs_processing(
+        Some(&unsupported(None)),
+        &found(1, 1),
+        DECIDING
+      ),
+      "a row that will not say what it was is retried, not retired"
+    );
+  }
+
+  /// A binary that grew *smaller* must not reach into what a better-equipped one
+  /// already placed.
+  ///
+  /// This is the state a library is really in, not a contrivance: a build with
+  /// the decoder placed a photo, and the binary now in front of it was built
+  /// without — which the README tells anyone distributing the tool to do. Run
+  /// `--re-ask` on it and every placed row of that format comes back to
+  /// `process_one`, JPEG still live in the folder. Refusing there used to
+  /// overwrite the decision, the capture time and the hashes (`upsert` replaces
+  /// every column an ingest owns) and delete the JPEG with them, because
+  /// returning no output is how `try_process` learns the old one is dead.
+  ///
+  /// The two builds differ in one column only, and it is the column the decoder
+  /// is allowed to write: without the feature the placement is untouched, with
+  /// it the junk bytes fail and `mark_error` records that while keeping the
+  /// file, the hashes and the sentence. Both keep the photo. What no build is
+  /// allowed to do is decide a photo is not a photo because this reader cannot
+  /// read it.
+  #[test]
+  fn a_build_that_grew_smaller_leaves_a_placement_alone() {
+    let mut sc = Scenario::tagged("smaller-binary");
+    sc.unsupported("scan.cr2");
+    let cfg = sc.config();
+    let src = sc.fx.s.join("scan.cr2");
+    let md = std::fs::metadata(&src).unwrap();
+    let keeper = sc.fx.f.join("20240714-143022.jpg");
+    make_jpeg(&keeper, 7);
+    let key = src.to_string_lossy().into_owned();
+    Manifest::open(&sc.fx.db)
+      .unwrap()
+      .upsert(&Record {
+        src_path: key.clone(),
+        size: md.len() as i64,
+        mtime_ns: md
+          .modified()
+          .unwrap()
+          .duration_since(UNIX_EPOCH)
+          .unwrap()
+          .as_nanos() as i64,
+        sha256: Some("a".repeat(64)),
+        phash: Some("ffff0000ffff0000".into()),
+        format: Some(Format::Raw.to_string()),
+        taken_at: Some("20240714-143022".into()),
+        status: Status::Placed,
+        decision: Some(Decision::Keep.as_str().into()),
+        answers: Some(r#"{"portrait":0.9}"#.into()),
+        out_path: Some(keeper.to_string_lossy().into_owned()),
+        out_bytes: 1234,
+        ..Default::default()
+      })
+      .unwrap();
+
+    sc.run(&cfg, RE_ASKING).unwrap();
+
+    assert!(
+      keeper.exists(),
+      "the keeper's JPEG outlives a binary that \
+                              cannot read its source"
+    );
+    let row = Manifest::open(&sc.fx.db)
+      .unwrap()
+      .get(&key)
+      .unwrap()
+      .expect("the row");
+    assert_eq!(
+      (row.decision.as_deref(), row.phash.as_deref()),
+      (Some(Decision::Keep.as_str()), Some("ffff0000ffff0000"),),
+      "and so do the judgement and the hashes beside it"
+    );
+    assert_eq!(
+      row.status,
+      if Format::Raw.supported() {
+        // Bytes no decoder can read, refused *by* the decoder: a real
+        // failure, and the one status that is allowed to say so.
+        Status::Error
+      } else {
+        Status::Placed
+      },
+      "the only column a smaller binary may not write is the one a decoder \
+       earns by trying"
     );
   }
 
@@ -2790,12 +2988,15 @@ mod tests {
       self
     }
 
-    /// A source this build cannot decode: a RAW in a build without the feature.
+    /// A source this build has no decoder for: a RAW in a build without the
+    /// feature, which is the default build.
     ///
-    /// It is a *photo* as far as the walk is concerned and an error as far as the
-    /// pipeline is, which is the only way to test that a file nobody can read costs
-    /// a run one row and nothing else — no encode, no model call, no stop.
-    fn undecodable(&mut self, name: &str) -> &mut Self {
+    /// It is a *photo* as far as the walk is concerned — which is what naming so
+    /// many RAW extensions in `decode::format_for_ext` is for — and it costs a run
+    /// one row and nothing else: no read, no hash, no encode, no model call, no
+    /// stop. Compile `raw` in and the same bytes reach the decoder and fail there,
+    /// so the box reads the feature rather than assuming which of the two happens.
+    fn unsupported(&mut self, name: &str) -> &mut Self {
       std::fs::write(
         self.fx.s.join(name),
         b"a RAW file wearing an extension",

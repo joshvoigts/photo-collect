@@ -41,9 +41,11 @@ pub enum Status {
   /// Close enough to another source to be the same moment, per
   /// `[dedup].near_threshold`.
   DupNear,
-  /// Source format we cannot decode in this build (e.g. HEIC without the
-  /// `heic` feature). Worth another attempt once the feature is compiled in,
-  /// which makes it the one status whose meaning is about the *binary*.
+  /// Source format this build cannot decode: HEIC without `heic`, any RAW
+  /// without `raw`. Worth another attempt once the feature is compiled in,
+  /// which makes it the one status whose meaning is about the *binary* — and
+  /// the reason its row writes `format`, since "which decoder was missing" is
+  /// the question a later run has to ask to answer that at all.
   Unsupported,
   /// A failure, with its text in `error`. The default, because it is the status
   /// that claims least: no folder, no placement, no judgement a later run has to
@@ -1160,7 +1162,15 @@ impl Manifest {
   /// an error's is the error text — neither of which survives its JPEG being emptied
   /// out of `exclude/`, or never having been written at all. Duplicates are left out
   /// on purpose: they self-heal through the cluster pass, which names every folded
-  /// source in the keeper that stands for it.
+  /// source in the keeper that stands for it. `unsupported` is left out for the same
+  /// reason with a different mechanism: the row says what this *binary* cannot read,
+  /// which the next `ingest` of a mounted tree writes again off one `stat`. It is the
+  /// one status a rebuild is allowed to lose outright, and the only one nobody would
+  /// think to keep — a record beside the folders holds decisions, and this is not one.
+  /// Which is also why the number that matters is not exported either: how many rows
+  /// are waiting is counted off the rows ([`Manifest::count_status`]) rather than
+  /// carried out beside them, so a rebuild that lost every one of them costs the next
+  /// run a re-`stat` and the operator nothing they could have read in the record.
   ///
   /// Ordered by `src_path` because the export compares bytes before it writes, and a
   /// row order that varied between two renders of one database would rewrite the
@@ -1243,6 +1253,23 @@ impl Manifest {
       }
     }
     Ok(n)
+  }
+
+  /// How many rows hold `status`.
+  ///
+  /// For the places that report a standing fact about the library rather than
+  /// one thing a run did. Those have no number of their own, and remembering one
+  /// per run is how a count goes stale: the row is the record, so the count
+  /// comes out of the row. One indexed scan, and the caller that needs it is the
+  /// run with nothing else to do.
+  pub fn count_status(&self, status: Status) -> Result<usize> {
+    let conn = self.conn();
+    let n: i64 = conn.query_row(
+      "SELECT COUNT(*) FROM photos WHERE status = ?1",
+      params![status.as_str()],
+      |r| r.get(0),
+    )?;
+    Ok(n as usize)
   }
 
   /// Every row whose `status` column holds something this build has no name
@@ -2239,6 +2266,30 @@ mod tests {
         "{message} should list {status}"
       );
     }
+  }
+
+  /// The standing count comes out of the rows, which is the only place it lives.
+  ///
+  /// Worth a test on its own because the alternative — a run remembering how
+  /// many it refused — is a number that goes wrong the moment a rebuild drops a
+  /// row or a second library is added to `sources`, and nobody looking at it has
+  /// any way to tell.
+  #[test]
+  fn counting_a_status_counts_the_rows() {
+    let m = mem();
+    assert_eq!(m.count_status(Status::Unsupported).unwrap(), 0);
+    for name in ["/a.heic", "/b.heic", "/c.cr2"] {
+      m.upsert(&rec(name, Status::Unsupported)).unwrap();
+    }
+    m.upsert(&rec("/d.jpg", Status::Placed)).unwrap();
+    m.upsert(&rec("/e.jpg", Status::Error)).unwrap();
+    assert_eq!(m.count_status(Status::Unsupported).unwrap(), 3);
+    assert_eq!(m.count_status(Status::Placed).unwrap(), 1);
+    // A row that moves out of the status leaves the count on the same run,
+    // because there was never a count to update.
+    m.upsert(&rec("/c.cr2", Status::Placed)).unwrap();
+    assert_eq!(m.count_status(Status::Unsupported).unwrap(), 2);
+    assert_eq!(m.count_status(Status::Placed).unwrap(), 2);
   }
 
   /// A row whose `status` this build cannot read is a finding, and is otherwise

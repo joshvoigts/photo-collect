@@ -37,7 +37,7 @@ Three rules keep a bad run from costing photos:
 - **Never delete output up front.** The JPEG a previous ingest placed for that path is removed only after this attempt succeeds, and only if the new output has a different name. A share that blinks, or a server that is down, leaves the earlier keeper where it is.
 - **Update the row, do not replace it.** A failure writes `status`, `error` and the current `(size, mtime)` and leaves the hashes, probabilities and `out_path` from the last success alone, so the file that survived is still described by the manifest.
 
-An `--no-decide` run is not a failure but is handled the same way as one: it has no decision to record, so its output goes to `review/` rather than posing as a keeper, and any later run that has a model configured sees `decision IS NULL` on a placed row and finishes it. `unsupported` rows (HEIC without the feature) are retried only once this build can actually read them.
+An `--no-decide` run is not a failure but is handled the same way as one: it has no decision to record, so its output goes to `review/` rather than posing as a keeper, and any later run that has a model configured sees `decision IS NULL` on a placed row and finishes it. `unsupported` rows (HEIC without `heic`, any RAW without `raw`) are retried only once this build can actually read them, and a row that already holds a placed photo is never rewritten by a build that cannot read its format — a smaller binary is not a verdict on the photo.
 
 ## Why streaming works
 
