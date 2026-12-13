@@ -1,6 +1,6 @@
 # photo-collect — plan: the files are the record
 
-> **Shipped — all six steps, and retired here.** The current plan is `PLAN.md`.
+> **Shipped — all six steps, and retired here.** The plan that followed is `plan-v4.md`.
 > What this record is for: why the EXIF packet is spliced rather than encoded, why the
 > identity default loosens for free and tightens only by rewriting files, why `read_provenance`
 > answers in three values and not one, and which claims (`rebuild` is the test, the cascade's

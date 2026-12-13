@@ -3991,7 +3991,7 @@ mod tests {
     );
 
     // The packet says where the photo comes from now — in the form the file was
-    // already written in, which is step 2's rule and not this pass's to bend.
+    // already written in, which is v3 step 2's rule and not this pass's to bend.
     assert_eq!(again.restamped, 1);
     let in_file =
       provenance::from_exif(&std::fs::read(&out).unwrap())
@@ -4718,7 +4718,7 @@ mod tests {
     assert_eq!(reused, first);
   }
 
-  /// The point of step 1, end to end: the JPEG a run leaves in a folder says the
+  /// The point of v3 step 1, end to end: the JPEG a run leaves in a folder says the
   /// same thing about its source as the row does, so the manifest is a copy of what
   /// the files say rather than the only place the facts live.
   #[test]
@@ -4948,7 +4948,7 @@ mod tests {
   /// A keeper whose JPEG was deleted by hand comes back as the keeper, not as a
   /// duplicate of its own copy.
   ///
-  /// This is the second outcome step 6 removes, and the easier of the two to hit by
+  /// This is the second outcome v3 step 6 removes, and the easier of the two to hit by
   /// accident. `load_hashes` used to key a sha by *whichever row it read last*, and
   /// duplicate rows carry a sha too — so the re-created photo could come back filed
   /// `dup_exact` of one of its own copies, a row with no file, with the two rows
@@ -4996,7 +4996,7 @@ mod tests {
       "and the surviving link still names the row that owns the file"
     );
     // The list the run wrote, read back out of the file: a keeper that came back
-    // from nothing still names the source it stands for, which is the half of step 4
+    // from nothing still names the source it stands for — the half of v3 step 4
     // that has to survive a keeper being lost. Named in the `name` form the keeper is
     // written in — sha first, then its own digest and basename.
     let names = names_in(&out);
@@ -5167,7 +5167,7 @@ mod tests {
 
   /// `photo-collect export` and the end of a run go through one function, which is
   /// all "a rendering, so it cannot disagree" has to mean in order to be true — and
-  /// it is what lets step 6's `rebuild` read this file instead of the database.
+  /// it is what lets v3 step 6's `rebuild` read this file instead of the database.
   ///
   /// `docs/plan-v3.md` phrases this as deleting the *manifest*; `export` renders the manifest,
   /// so what is deleted here is the record, and what is asserted is that the run's

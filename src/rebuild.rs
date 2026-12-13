@@ -321,9 +321,9 @@ pub fn run(
     )?;
   }
 
-  // The residue: decisions with no JPEG left to read them back from. These are the
-  // rows step 5 exists for — without the file they are unrecoverable, and with it they
-  // cost two lines of code here.
+  // The residue: decisions with no JPEG left to read them back from. These are
+  // the rows v3 step 5 exists for — without the file they are unrecoverable, and
+  // with it they cost two lines of code here.
   for line in &decisions {
     if line.sha256.as_deref().is_some_and(|sha| shas.contains(sha)) {
       // A file already said all of this, and said it from the horse's mouth.
@@ -665,10 +665,10 @@ fn row(
   Record {
     src_path: src.to_string(),
     // From the packet, not from the JPEG: the row's cache key is about the *source*,
-    // and these are the two numbers step 1 wrote into the file so a rebuild with no
-    // source tree mounted would still produce rows the next run agrees with. Zero
-    // would make every file in the library look changed, and re-pay a hashing pass
-    // for the privilege.
+    // and these are the two numbers v3 step 1 wrote into the file so a rebuild
+    // with no source tree mounted would still produce rows the next run agrees
+    // with. Zero would make every file in the library look changed, and re-pay a
+    // hashing pass for the privilege.
     size: prov.size.unwrap_or(0),
     mtime_ns: prov.mtime_ns.unwrap_or(0),
     sha256: in_the_file_only(prov.sha256.clone()),
@@ -1099,7 +1099,7 @@ mod tests {
   /// comes out of its own packet — hashes, capture time, the source's size and mtime.
   /// A duplicate comes out of the `dup=` line on the keeper that stands for it, which
   /// is the only record it has. An exclusion whose JPEG has been emptied out of
-  /// `exclude/` comes out of `decisions.tsv`, and that row is the reason step 5 exists:
+  /// `exclude/` comes out of `decisions.tsv`, and that row is why v3 step 5 exists:
   /// without the file it is gone, and re-deriving it means re-paying the model and
   /// re-creating a JPEG somebody deleted on purpose.
   #[test]
@@ -1469,7 +1469,7 @@ mod tests {
   /// A rebuild with nothing mounted keys the rows it cannot name by what the files do
   /// know, and the next run with the share back turns those keys into paths.
   ///
-  /// This is the half of step 6 that has to work on a restore from a backup on a
+  /// This is the half of v3 step 6 that has to work on a restore from a backup on a
   /// machine that is not the NAS: the digest resolves when there is a tree to resolve
   /// it against, and until then a placeholder says so in its own key rather than
   /// inventing a path. The second half is the cascade's exemption for a placeholder —

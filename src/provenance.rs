@@ -1324,8 +1324,8 @@ impl Identity {
   /// `plain` needs nothing — the path *is* the claim — and `none` can never answer,
   /// which is that mode's named cost rather than a bug to work around.
   ///
-  /// This is step 6's other direction: a directory digest resolving to a real path
-  /// "without reading a single file", because the digest was computed over the
+  /// This is v3 step 6's other direction: a directory digest resolving to a real
+  /// path "without reading a single file", because the digest was computed over the
   /// spelled-out directory and the caller is standing in it.
   ///
   /// Private, with [`Identity::row_key`] the one public way to key a photo: resolving
@@ -1923,7 +1923,7 @@ mod tests {
     assert_eq!(back.alt, None);
     assert_eq!(back.answers, None);
     // Dropping stops the moment the payload fits, so the earliest `dup` entries
-    // survive and the tail goes — which is the same shape as the cap step 4 puts
+    // survive and the tail goes — which is the same shape as the cap v3 step 4 puts
     // on the list, and degrades the same way: an unlisted source is caught by the
     // perceptual hash rather than lost.
     assert!(
@@ -1988,7 +1988,7 @@ mod tests {
   }
 
   /// "No packet in these bytes" and "a packet I could not parse" are an `Option`
-  /// and a `Result`, not one collapsed answer: step 3's three-way decision is
+  /// and a `Result`, not one collapsed answer: v3 step 3's three-way decision is
   /// drawn from this line, and it has to be drawn here rather than at a call site
   /// that has not been written yet.
   #[test]
@@ -2046,7 +2046,7 @@ mod tests {
     let twice = splice_app1(&once, &block.tiff).unwrap();
     assert_eq!(
       once, twice,
-      "step 4's compare-before-write rests on this"
+      "v3 step 4's compare-before-write rests on this"
     );
 
     let other = Provenance {
@@ -2252,7 +2252,7 @@ mod tests {
     assert_eq!(&*strip_app1(&out).unwrap(), &unstamped[..]);
   }
 
-  /// The packet has to be where step 3 says it is: inside the first sixty-odd
+  /// The packet has to be where v3 step 3 says it is: inside the first sixty-odd
   /// bytes, after SOI and the JFIF APP0, before anything else.
   #[test]
   fn the_packet_sits_after_the_jfif_app0() {

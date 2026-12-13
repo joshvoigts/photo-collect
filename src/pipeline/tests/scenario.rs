@@ -1,4 +1,7 @@
-//! Step 3: the library in a box.
+//! v4 step 3: the library in a box.
+//!
+//! The plan these five steps come from is `docs/plan-v4.md`, now retired; a bare
+//! "step N" anywhere in this file is one of that plan's five, not a v3 one.
 //!
 //! Every other test in this crate changes one thing and asks what moved. These drive
 //! a whole library the way an operator does — ingest a mixed tree, correct the tool

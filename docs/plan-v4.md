@@ -1,6 +1,17 @@
 # photo-collect — plan: the seams
 
-Five steps on top of shipped v1 (`docs/plan-v1.md`), shipped v2 (`docs/plan-v2.md`, where faces still lives) and shipped v3 (`docs/plan-v3.md`). What v3 left us is a library that can be read back out of its own files: every output carries its provenance, the exclusions and the occasion names live beside the folders as two TSVs, `rebuild` proves the claim, and a cascade decides when a source can be skipped without being read.
+> **Shipped — all five steps, and retired here.** No plan is in progress; a new one
+> starts at `PLAN.md` in the repository root when there is something to plan.
+> What this record is for: why the two models are reached through `Judge` and `Writer`
+> rather than a live `ureq::Agent`, why the stripping that keeps provenance off the
+> wire lives in `Prompt`'s constructor instead of in two request builders that had to
+> remember it, why `Status` is a type over a TEXT column nobody migrated, which
+> findings the box in `src/pipeline/tests/scenario.rs` holds down, and why `dirs.rs`
+> rather than `pipeline.rs` owns where the four folders are. It also carries what is
+> left, and says why each thing waits. Where this record and the code disagree, the
+> code is right.
+
+Five steps on top of shipped v1 (`plan-v1.md`), shipped v2 (`plan-v2.md`, where faces still lives) and shipped v3 (`plan-v3.md`). What v3 left us is a library that can be read back out of its own files: every output carries its provenance, the exclusions and the occasion names live beside the folders as two TSVs, `rebuild` proves the claim, and a cascade decides when a source can be skipped without being read.
 
 **This plan does not change that shape.** It closes two gaps the last three phases left behind, and both are of the same kind: the behaviour that decides where a photo belongs has no seam and therefore no test, and several rules the README states once are written in the code twice.
 
@@ -76,8 +87,9 @@ Five steps on top of shipped v1 (`docs/plan-v1.md`), shipped v2 (`docs/plan-v2.m
 ## Carried, and named rather than scheduled
 
 - **The dedup index's one lock.** `manifest.rs:374` claimed the brute-force perceptual scan is "fine to ~500k entries", and the scan at `pipeline.rs:1806` runs while holding the single index mutex, with two more O(library) `retain` passes on the failure path (`pipeline.rs:1653`). The fix is not a BKD tree or a vantage-point index: it is splitting the index loaded at startup — immutable for the run, so it needs no lock and can be scanned freely — from the handful of hashes this run adds, and releasing a claim by key instead of by scan. **Trigger**: a library past ~100k where the `[n/total]` cadence is slower than the server's own throughput, i.e. the queue drains at the lock's speed and not the model's. Until that is measured, the honest change is the sentence in the comment, not the code: a number nobody has measured should not read like a budget. **Shipped, the sentence part**: `HashIndex::near` now states the shape (O(library) per photo, under the lock) and the trigger, and no number.
-- **Faces** (`docs/plan-v2.md` step 1), unchanged, and nothing waits for it.
-- **Embeddings over `alt`** (`docs/plan-v2.md` step 3), unchanged: `grep` stays called `grep`, the open question is the embedding source, and this plan does not answer it.
+- **A stored answer is still not a resume marker** — the claim step 3 caught this plan making and the code not keeping, unchanged since. `answers` is read back in exactly one place, `pipeline.rs`'s `overruled_by_a_hand`, and never reused as an answer, so a photo requeued for any reason — its JPEG went missing — pays the model again from nothing. Making the sentence true is deciding when a stored answer has gone stale: a source whose `(size, mtime)` moved, thresholds that moved, a question set renamed. That is `--re-ask`'s whole reason to exist, which is why it is a step of its own and not a line in this one. **Trigger**: a library where enough photos are requeued that paying twice is the cost you notice, and not before — step 1's fake judge counts calls, so the test is cheap whenever it is wanted.
+- **Faces** (`plan-v2.md` step 1), unchanged, and nothing waits for it.
+- **Embeddings over `alt`** (`plan-v2.md` step 3), unchanged: `grep` stays called `grep`, the open question is the embedding source, and this plan does not answer it.
 
 ## Rejected, so nobody re-litigates them
 

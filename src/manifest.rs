@@ -503,7 +503,7 @@ CREATE INDEX IF NOT EXISTS photos_decision ON photos(decision);
 /// says the value may not be minted a second time, because something already
 /// written depends on it. The salt is that row — a library re-salted stops
 /// resolving every `dir=` digest in it, which turns one run into the pass that
-/// re-reads 120 GB of sources. The rule that honours the column is step 6's:
+/// re-reads 120 GB of sources. The rule that honours the column is v3 step 6's:
 /// anything writing a fresh database over an old one copies these rows across
 /// rather than letting `open` mint new ones. `stats` reports them under names
 /// that say as much, because a value nobody may regenerate needs exactly one
@@ -602,7 +602,7 @@ impl HashIndex {
   /// Called by the cascade after a rename, because the index is the reason a second
   /// copy of one photo is filed against the first: left naming the path the row no
   /// longer has, the next copy of those bytes in the same run would be filed
-  /// `dup_exact` of a row that stopped existing mid-run — the same defect step 6
+  /// `dup_exact` of a row that stopped existing mid-run — the same defect v3 step 6
   /// exists to remove, reproduced inside the run that fixes it.
   ///
   /// Both halves are handed in rather than looked up. `phash` is dropped from the
@@ -1155,7 +1155,7 @@ impl Manifest {
   /// Every row whose decision has no keeper to carry it: excluded and errored, and
   /// nothing else.
   ///
-  /// These are the two states step 6 cannot re-derive from a JPEG. A keeper's whole
+  /// These are the two states v3 step 6 cannot re-derive from a JPEG. A keeper's whole
   /// record is inside its file; an exclusion's is the decision plus the reason, and
   /// an error's is the error text — neither of which survives its JPEG being emptied
   /// out of `exclude/`, or never having been written at all. Duplicates are left out
@@ -1286,7 +1286,7 @@ impl Manifest {
   ///
   /// Reading them is cheap and everyone can do it; *minting* them is what only
   /// an empty database may do. Anything that writes a fresh manifest over an old
-  /// one inherits these rows — which is how step 6's `rebuild` avoids minting a
+  /// one inherits these rows — which is how v3 step 6's `rebuild` avoids minting a
   /// second salt and orphaning every digest in the library.
   ///
   /// It is a `Result` rather than a default because the one caller that *writes*
@@ -3117,7 +3117,7 @@ mod tests {
   /// answers decides what happens to a source that turns up with those bytes again.
   /// The duplicate is deliberately filed second and sorts first by name here, so an
   /// unordered read and a plain alphabetical one would both answer with the row that
-  /// has nothing to show — which is the defect whose two outcomes step 6 removes.
+  /// has nothing to show — which is the defect whose two outcomes v3 step 6 removes.
   #[test]
   fn a_sha_answers_with_the_row_that_has_a_live_file() {
     let out = Scratch::new("keeper-sha");
@@ -3295,7 +3295,7 @@ mod tests {
   ///
   /// The index is why a second copy of one photo is filed against the first, so an
   /// entry left on the path the row no longer has files the next copy of those bytes
-  /// against a row that stopped existing mid-run: the same defect step 6 removes,
+  /// against a row that stopped existing mid-run: the same defect v3 step 6 removes,
   /// reproduced inside the run that removes it.
   #[test]
   fn repointing_the_index_follows_the_row() {

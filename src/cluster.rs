@@ -51,9 +51,9 @@ pub const MAX_NAMES: usize = 16;
 ///
 /// [`MAX_NAMES`] is the limit an ordinary library ever reaches and this is the one
 /// only long paths reach — and it has to exist, because names are the last thing
-/// step 1 gives up when a payload will not fit, and a keeper whose list was quietly
-/// shortened that way disagrees with the manifest on every later run and rewrites
-/// itself forever.
+/// v3 step 1 gives up when a payload will not fit, and a keeper whose list was
+/// quietly shortened that way disagrees with the manifest on every later run and
+/// rewrites itself forever.
 ///
 /// The quarter is not roundness, it is the charset: `charset_wrap` doubles *the
 /// whole payload* to UTF-16 the moment one non-ASCII byte appears anywhere in it,
@@ -272,7 +272,7 @@ pub fn refresh(
 ///
 /// This is not config reaching into an old file. A file with no packet has no
 /// opinion about which form it is in, and `[output] identity` is what decides a
-/// file's form when the file has none — the rule step 2 already runs on.
+/// file's form when the file has none — the rule v3 step 2 already runs on.
 struct Seed {
   sha: Option<String>,
   identity: Identity,
@@ -492,7 +492,7 @@ pub struct Named {
 /// [`name`]'s inverse, for the one reader that has to have it: `rebuild`, which
 /// turns the names on a keeper back into rows for the photos that have no file of
 /// their own. Without it, "read the files" would lose ten to thirty percent of a
-/// library on the way back in, which is the exact hole step 4 exists to close.
+/// library on the way back in, which is the exact hole v3 step 4 exists to close.
 ///
 /// `None` for the `+N more` marker and for anything that does not lead with a
 /// content hash. That is the rule the writer states rather than a heuristic invented

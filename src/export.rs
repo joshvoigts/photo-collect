@@ -601,11 +601,12 @@ fn cell_opt(cell: String) -> Option<String> {
 
 /// Replace `path` with `text`, atomically, unless it already says exactly that.
 ///
-/// The compare is step 4's rule borrowed for the same reason: this runs at the end of
-/// *every* run, and a record that is rewritten whether or not it changed moves the
-/// mtime of a file beside the photos on a night where nothing happened, which is
-/// enough to make a backup job copy a library's worth of unchanged JPEGs. The bytes
-/// compared are the bytes that would be written, by the function that writes them.
+/// The compare is v3 step 4's rule borrowed for the same reason: this runs at the
+/// end of *every* run, and a record that is rewritten whether or not it changed
+/// moves the mtime of a file beside the photos on a night where nothing happened,
+/// which is enough to make a backup job copy a library's worth of unchanged JPEGs.
+/// The bytes compared are the bytes that would be written, by the function that
+/// writes them.
 ///
 /// By way of a `.part` file, so a run killed mid-write leaves the previous record
 /// standing rather than a truncated one a `rebuild` would half-read: `write_output`'
