@@ -20,9 +20,23 @@
 //! line went with it. The `landmark` of a described photo, which is a small model's
 //! guess about a place and lives nowhere but the database — recovering it would mean
 //! paying for the caption again, which is not worth a field in a JPEG for something
-//! that should never be trusted as a fact. Everything else — hashes, capture time, the
-//! source's size and mtime, the caption, the cluster, the exclusions, the names of the
-//! occasions — is here, because steps 1 through 5 put it where a reader could find it.
+//! that should never be trusted as a fact. And, for the photos with no JPEG of their
+//! own — the duplicates a keeper answers for, the failures that left no file — the
+//! numbers of the *source file*: its size, its mtime, and the format it was read as.
+//! Those are why every stamped packet carries them; a photo that produced no file has
+//! no packet, and neither its keeper nor its line in `decisions.tsv` ever read one. A
+//! content hash is the exception, and survives both ways — the keeper's list carries
+//! one for every copy it stands for, and the record has a column for it — while a
+//! failure's perceptual hash comes back out of that column and a duplicate's does not.
+//! The loss is one read per photo on the next ingest, which re-meets the source, puts
+//! the row back the way it was, and asks nobody anything: a hash answers for a copy and
+//! the decoder answers for a RAW.
+//!
+//! Everything else — hashes, capture time, the source's size and mtime, the caption,
+//! the cluster, the exclusions, the names of the occasions — is here, because steps 1
+//! through 5 put it where a reader could find it. The one exception inside that
+//! "everything" is `errors/`, which is a folder whose file knows far more than its row
+//! should; see [`Origin::Errors`].
 //!
 //! **The salt is inherited, never minted.** [`Manifest::inherit`] says why: a rebuild
 //! that minted a second salt would orphan every `dir=` digest in the library, turning
@@ -32,7 +46,7 @@
 
 use crate::cluster;
 use crate::config::Config;
-use crate::decide::{self, Answers};
+use crate::decide::{self, Answers, Decision};
 use crate::export;
 use crate::manifest::{HashIndex, Library, Manifest, Record, Status};
 use crate::naming;
@@ -56,10 +70,19 @@ struct Found {
 /// Which folder a JPEG was read out of, and so what its row's status is.
 ///
 /// The same meaning `audit` gives the folders when a hand moves a file between them,
-/// spelled out again here because this list has a fourth member: `errors/` is neither a
-/// gesture nor a decision, but the JPEG in it is stamped, so its identity and hashes
-/// come back out of it and only the error text is lost — which is still enough to make
-/// the row worth writing.
+/// spelled out again here because this list has a fourth member.
+///
+/// **`errors/` is the one folder whose file says more than its row does, and the row
+/// stays as it is.** The copy in there is stamped, so a human can open the photo the
+/// server choked on and know where it came from, and so `check` can still ask it about
+/// itself. None of that goes onto the row: a failure records the failure. It is not
+/// caution about a half-read file — a row with a content hash enters the dedup index at
+/// the next `load_hashes`, and a photo that was never kept must not start answering for
+/// other people's bytes: `process_file` gives back its index claim for exactly that
+/// reason, and a rebuild that quietly wrote the hash in would hand it back one database
+/// swap later, under a library that now files a burst's remaining frames `dup_exact` of
+/// a failure. Reproducing the row the failed run would have written is the whole job
+/// here; improving on it in a way that changes what the library does next is not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
   Final,
@@ -77,6 +100,54 @@ impl Origin {
       Origin::Final | Origin::Review => Status::Placed,
       Origin::Exclude => Status::Excluded,
       Origin::Errors => Status::Error,
+    }
+  }
+
+  /// What the folder a photo is standing in says its decision is, given what the
+  /// answers in its packet classified as.
+  ///
+  /// **The same reading of the same evidence as [`crate::pipeline`]'s audit, from the
+  /// only evidence a rebuild has**: the folder is the record, and the probabilities are
+  /// what the model thought, which is not always where the photo is. An audit also has
+  /// the row — it can see whether the file moved at all, and what the row said before —
+  /// so the two are one rule with two vantage points rather than one function, and they
+  /// still part company on one gesture: a keeper dragged out of `exclude/` back into
+  /// `review/` is undecided to an audit (a hand withdrew a call) and `review` to a
+  /// rebuild (a packet that classified `keep`, standing in the queue). Step 4's `audit`
+  /// module is where both readings belong.
+  ///
+  /// The alternative — deriving the decision from the answers, which is what this
+  /// function did first — is not a cosmetic difference. It rewrites every hand
+  /// overrule in a library back into the model's own opinion: a receipt somebody
+  /// rescued into `final/` comes back as a keeper the model wanted excluded, which is
+  /// (i) the one signal `--re-ask` counts and warns about before overwriting a
+  /// person's work, (ii) the difference between `exclude(blur)` and `keep by hand` in
+  /// the record beside the folder, and (iii) a keeper that drops out of the caption
+  /// queue, whose `alt` is then sitting on a row nothing describes any more. A
+  /// recovery is not allowed to edit the decisions it was sent to preserve.
+  fn decision(self, said: Option<Decision>) -> Option<String> {
+    let word =
+      |decision: Decision| Some(decision.as_str().to_string());
+    match self {
+      // In `final/` is somebody's yes, whatever the model said about it.
+      Origin::Final => word(Decision::Keep),
+      // The queue. A keeper dragged back here is a decision doubted; an exclusion
+      // dragged back is one withdrawn, which leaves the photo undecided and asks
+      // the next run about it. A photo the model itself put here still means what
+      // the model said.
+      Origin::Review => match said {
+        None | Some(Decision::Exclude) => None,
+        Some(_) => word(Decision::Review),
+      },
+      // Out of the library — and here the packet earns its keep, because a model's
+      // exclusion and a person's veto are one folder and two facts, and `decision`
+      // is the only thing that tells them apart.
+      Origin::Exclude => {
+        said.map(|decision| decision.as_str().to_string())
+      }
+      // A failure supersedes whatever was decided before it, and nothing in a JPEG
+      // says which decision the run was part-way through. `error` holds the reason.
+      Origin::Errors => None,
     }
   }
 }
@@ -196,7 +267,7 @@ pub fn run(
     export::read_decisions(&records.join(export::DECISIONS))?;
   let labels =
     export::read_occasions(&records.join(export::OCCASIONS))?;
-  let reasons = reasons(&decisions);
+  let reasons = reasons(&decisions, &digests);
 
   let fresh = state_path.with_extension("sqlite3.rebuilding");
   // A killed rebuild leaves `.rebuilding` behind; the next one starts over rather than
@@ -232,12 +303,7 @@ pub fn run(
     if let Some(sha) = found.prov.sha256.as_deref() {
       shas.insert(sha.to_string());
     }
-    let error = (found.origin == Origin::Errors)
-      .then(|| {
-        found.prov.sha256.as_deref().and_then(|s| reasons.get(s))
-      })
-      .flatten()
-      .cloned();
+    let error = reasons.get(&src).map(String::as_str);
     let record = row(found, &src, error, cfg);
     // Counted off the folder rather than the status it was turned into: the two
     // are the same fact, and the four folders are the whole list, so there is no
@@ -266,15 +332,8 @@ pub fn run(
       continue;
     }
     let identity = provenance::parse_identity(&line.identity);
-    let (src, unnamed) = match identity.source(&digests) {
-      Some(path) => (path, false),
-      None => (
-        identity
-          .pending(line.sha256.as_deref())
-          .unwrap_or_else(|| format!("{}tsv", provenance::PENDING)),
-        true,
-      ),
-    };
+    let (src, unnamed) =
+      pending_key(&identity, line.sha256.as_deref(), &digests);
     report.unnamed += usize::from(unnamed);
     if !written.insert(src.clone()) {
       continue;
@@ -585,24 +644,49 @@ fn jpegs(dir: &Path) -> Vec<PathBuf> {
 /// The folder is the record: `final/` and `review/` both hold photos still in the
 /// library, `exclude/` holds photos out of it, and `errors/` holds failures. That
 /// mapping is the one `audit` applies to a hand moving a file, so a rebuild and a
-/// folder sweep cannot disagree about what a folder means.
+/// folder sweep cannot disagree about what a folder means — and neither can the
+/// folder and the packet, because [`Origin::decision`] settles the two the same way
+/// the audit does rather than letting the answers in the file overrule the folder a
+/// person has just rearranged.
+///
+/// `reason` is what the record beside the folders says about this photo, when it says
+/// anything: see [`reasons`] for why that is the only place some of these rows have a
+/// reason left, and for the one case where a row has a better one of its own.
 fn row(
   found: &Found,
   src: &str,
-  error: Option<String>,
+  reason: Option<&str>,
   cfg: &Config,
 ) -> Record {
   let prov = &found.prov;
-  // The answers are in the packet, so the model's opinion comes back with the file
-  // rather than being reset to nothing. It is a record of what was said, not a routing
-  // decision: the folder is what says where the photo is, and if the two disagree the
-  // next `check` says so in the same words it uses for a photo a hand moved.
-  let decision = prov
+  let said = prov
     .answers
     .as_deref()
     .and_then(Answers::from_json)
-    .map(|a| decide::classify(&a, &cfg.model.criteria()).as_str())
-    .map(str::to_string);
+    .map(|a| decide::classify(&a, &cfg.model.criteria()));
+  let decision = found.origin.decision(said);
+  // The record's reason belongs in `error` exactly when nothing else on the row
+  // explains it, which is the same dispatch `export::reason` reads when it renders
+  // these rows back out: a failure's text, or a rule's, and never a decision the
+  // `decision` column is already going to spell. Writing `exclude(blur)` into a row
+  // that says `decision = exclude` would be the same sentence twice, and the second
+  // copy is the one a later reader would start distrusting.
+  let error = match found.origin {
+    Origin::Errors => reason.map(str::to_string),
+    Origin::Exclude => decision
+      .is_none()
+      .then(|| reason.map(str::to_string))
+      .flatten(),
+    Origin::Final | Origin::Review => None,
+  };
+  // What a failure's JPEG knows about itself and its row does not: see
+  // [`Origin::Errors`]. The four columns below are that list — read off the packet
+  // for every other folder, left off the row for `errors/`, so a rebuilt library
+  // contains the row the failed run would have written rather than a row that can
+  // answer for bytes nothing ever kept.
+  let in_the_file_only = |value: Option<String>| {
+    (found.origin != Origin::Errors).then_some(value).flatten()
+  };
   Record {
     src_path: src.to_string(),
     // From the packet, not from the JPEG: the row's cache key is about the *source*,
@@ -612,10 +696,10 @@ fn row(
     // for the privilege.
     size: prov.size.unwrap_or(0),
     mtime_ns: prov.mtime_ns.unwrap_or(0),
-    sha256: prov.sha256.clone(),
-    phash: prov.phash.clone(),
-    format: prov.fmt.clone(),
-    taken_at: prov.taken.clone(),
+    sha256: in_the_file_only(prov.sha256.clone()),
+    phash: in_the_file_only(prov.phash.clone()),
+    format: in_the_file_only(prov.fmt.clone()),
+    taken_at: in_the_file_only(prov.taken.clone()),
     status: found.origin.status(),
     decision,
     answers: prov.answers.clone(),
@@ -631,22 +715,65 @@ fn row(
   }
 }
 
-/// The sentence saying what went wrong, for a photo whose JPEG is in `errors/`.
+/// Why each photo in the record left the library, keyed by the row it belongs to.
 ///
-/// An errored photo under a configured `[paths].errors` *does* have a stamped JPEG, so
-/// its identity, hashes and size come back out of the file and only the failure's text
-/// is lost — and that text is one of the two things `decisions.tsv` exists to hold.
-/// Matched by content hash rather than by path, because the path is the thing a library
-/// is most likely to have changed since the record was written.
-fn reasons(decisions: &[export::Line]) -> HashMap<String, String> {
+/// A photo whose JPEG is still in a folder gets its identity out of that file and its
+/// *reason* out of here, because a JPEG holds what the model answered and never why the
+/// run gave up. Matched by the row key — the source path, or the placeholder standing in
+/// for one with no tree mounted — rather than by content hash.
+///
+/// **Two ways the hash keying lost a library its history, both of them quiet.**
+/// [`Manifest::mark_error`] keeps whatever an earlier good pass learned, so a photo that
+/// failed *after* one carries a sha; a photo that failed on its first attempt carries no
+/// hashes at all, which is every photo a model server was down for an afternoon. A
+/// lookup keyed by a hash the row does not have returns nothing, and the failure's text
+/// — the only thing `decisions.tsv` exists to hold for it — is gone, to come back as
+/// `no reason recorded`.
+///
+/// And the lookup was only ever made for `errors/`. An excluded photo's row keeps its
+/// reason in `error` when a *rule* spoke rather than the model — the size floor writes
+/// `too small: 600x800` there, and `export::reason` prints it — so reading nothing back
+/// left those rows with no reason at all, which `export` renders as `excluded by hand`:
+/// a person credited with a decision the configuration made. The row key is the one
+/// handle both sides always have, because the record's identity cell and a packet's
+/// identity are the same text read by the same function against the same digests.
+fn reasons(
+  decisions: &[export::Line],
+  digests: &HashMap<String, PathBuf>,
+) -> HashMap<String, String> {
   decisions
     .iter()
     .filter_map(|line| {
-      let sha = line.sha256.as_ref()?;
-      let reason = line.reason.as_ref()?;
-      Some((sha.clone(), reason.clone()))
+      let reason = line.reason.clone()?;
+      let identity = provenance::parse_identity(&line.identity);
+      let (key, _) =
+        pending_key(&identity, line.sha256.as_deref(), digests);
+      Some((key, reason))
     })
     .collect()
+}
+
+/// The key a record line names: its source if a mounted tree resolves it, and the
+/// placeholder it falls back to otherwise.
+///
+/// [`source_of`]'s twin on the record side of the same decision. The two have to fall
+/// back the same way or the JPEG and the line written about one photo never meet, which
+/// is how a rebuild ends up reporting the same photo twice — once from its file and once
+/// from the record — under two keys.
+fn pending_key(
+  identity: &provenance::Identity,
+  sha: Option<&str>,
+  digests: &HashMap<String, PathBuf>,
+) -> (String, bool) {
+  if let Some(path) = identity.source(digests) {
+    return (path, false);
+  }
+  (
+    identity
+      .pending(sha)
+      .unwrap_or_else(|| format!("{}tsv", provenance::PENDING)),
+    true,
+  )
 }
 
 /// The rows for the sources this keeper says it stands in for.
@@ -1404,7 +1531,7 @@ mod tests {
 /// trusting, and the two-index equivalence that keeps the two honest — the same run
 /// against both has to pick the same work.
 ///
-/// Two things about what goes in, both of them deliberate.
+/// Three things about what goes in, all of them deliberate.
 ///
 /// **A file whose source cannot be named is still indexed**, under the placeholder its
 /// own packet resolves to, and the returned count says how many — it is a description
@@ -1413,6 +1540,11 @@ mod tests {
 /// empty index and every keeper in it would be re-encoded, which is a bigger damage
 /// than a `#dir=` path in a `near_of` column. Every entry is still something a JPEG
 /// said about itself, which is the property the flag exists to have.
+///
+/// **A file in `errors/` is not indexed at all.** Its row declines the same hashes, for
+/// the reason [`Origin::Errors`] gives: a photo nothing ever kept must not start filing
+/// byte-identical sources as its duplicates. The equivalence this flag is promised is
+/// against the rows `load_hashes` reads, so the two have to decline the same photos.
 ///
 /// **The `dup=` lines are deliberately not read.** They cannot improve a hash index:
 /// the copies folded into a keeper share its content hash, so `sha=` already answers
@@ -1436,6 +1568,13 @@ pub fn index(
   let mut index = HashIndex::default();
   let mut unnamed = 0;
   for found in &read.found {
+    // A failure's file is not evidence for the index, which is what its row says
+    // as well ([`Origin::Errors`]): the equivalence this index is built to keep is
+    // against the rows `load_hashes` reads, and a photo nothing ever kept must not
+    // answer for other people's bytes from either source.
+    if found.origin == Origin::Errors {
+      continue;
+    }
     let (src, pending) = source_of(&found.prov, &digests, &found.out);
     unnamed += usize::from(pending);
     if let Some(sha) = &found.prov.sha256 {

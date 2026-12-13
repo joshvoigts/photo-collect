@@ -541,8 +541,23 @@ pub fn run(
   let drained = drain(targets, workers, |target| {
     match describe_one(writer, &target.out_path) {
       Ok(out) => {
-        let rewrote = out.rewrote;
+        let rewrote = out.bytes.is_some();
         note_packet(&target.out_path, &out.rest);
+        // The row's `out_bytes` is a claim about this file, and the caption
+        // just changed it. It goes in ahead of the caption for the same reason
+        // the file does: a keeper whose sentence landed and whose size did not
+        // is a half-written update, and the size is the half nothing else
+        // corrects.
+        if let Some(bytes) = out.bytes {
+          if let Err(error) =
+            manifest.set_out_bytes(&target.src_path, bytes)
+          {
+            eprintln!(
+              "could not record the new size of {}: {error:#}",
+              target.out_path
+            );
+          }
+        }
         match manifest.set_caption(
           &target.src_path,
           &out.shot.alt,
@@ -645,23 +660,23 @@ fn describe_one(
   let (stamped, rest) =
     provenance::restamp(&jpeg, |prov| prov.alt = Some(alt))
       .context("merging the caption into the packet already there")?;
-  let rewrote = stamped != jpeg;
-  if rewrote {
+  let bytes = if stamped != jpeg {
     provenance::write_stamped(path, &stamped)?;
-  }
-  Ok(Described {
-    shot,
-    rewrote,
-    rest,
-  })
+    Some(stamped.len() as i64)
+  } else {
+    None
+  };
+  Ok(Described { shot, bytes, rest })
 }
 
 /// One keeper the caption pass finished with.
 struct Described {
   shot: Caption,
-  /// Whether the JPEG changed at all. `false` is the caption the file already
-  /// carried, which is a generation spent and no write owed.
-  rewrote: bool,
+  /// The keeper's size, when the caption changed it at all. `None` is the caption
+  /// the file already carried, which is a generation spent and no write owed — so
+  /// the one field answers both "does the row's `out_bytes` need moving" and "was
+  /// this keeper already described", and the two cannot disagree.
+  bytes: Option<i64>,
   rest: provenance::Restamped,
 }
 

@@ -3,7 +3,7 @@ use crate::naming;
 use crate::provenance::{hex, PAYLOAD_VERSION};
 use anyhow::{Context, Result};
 use rusqlite::types::Type;
-use rusqlite::{params, Connection, Error};
+use rusqlite::{params, Connection, Error, OptionalExtension as _};
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt::{self, Display, Formatter};
@@ -919,10 +919,15 @@ impl Manifest {
   /// there would have been nothing to keep.
   pub fn mark_error(&self, r: &Record) -> Result<()> {
     let conn = self.conn();
+    // The size travels with the output path and nowhere else: a failure that kept a
+    // new copy moves both numbers, and a failure that left the previous output alone
+    // keeps the pair the last good pass wrote. `None` here is not "zero bytes" — it
+    // is the `COALESCE` below saying *this row's file has not changed*.
+    let bytes = r.out_path.is_some().then_some(r.out_bytes);
     let updated = conn.execute(
             "UPDATE photos SET status = ?1, size = ?2, mtime_ns = ?3, error = ?4, ingested_at = ?5, \
-             out_path = COALESCE(?6, out_path) \
-             WHERE src_path = ?7",
+             out_path = COALESCE(?6, out_path), out_bytes = COALESCE(?7, out_bytes) \
+             WHERE src_path = ?8",
             params![
                 Status::Error.as_str(),
                 &r.size,
@@ -930,6 +935,7 @@ impl Manifest {
                 &r.error,
                 naming::now_secs(),
                 &r.out_path,
+                &bytes,
                 &r.src_path,
             ],
         )?;
@@ -938,6 +944,29 @@ impl Manifest {
       // Never seen before: insert the failure as a fresh row.
       self.upsert(r)?;
     }
+    Ok(())
+  }
+
+  /// Record the size of a JPEG a later pass rewrote.
+  ///
+  /// `out_bytes` is written when the photo is encoded, and three passes go on to
+  /// rewrite a finished file after that: the cluster names, the caption, and the
+  /// retitle that follows a renamed source. A row that keeps quoting the encoder's
+  /// number while the file on disk is bigger is not merely untidy — `rebuild` reads
+  /// the file, so a library recovered from its files comes back with a different
+  /// `out_bytes` than the library it replaced. One statement, so the rule "the row's
+  /// `out_bytes` is the size of the JPEG it points at" survives every pass that
+  /// changes one.
+  pub fn set_out_bytes(
+    &self,
+    src_path: &str,
+    bytes: i64,
+  ) -> Result<()> {
+    let conn = self.conn();
+    conn.execute(
+      "UPDATE photos SET out_bytes = ?1 WHERE src_path = ?2",
+      params![bytes, src_path],
+    )?;
     Ok(())
   }
 
@@ -1883,6 +1912,31 @@ impl Manifest {
       params![alt, landmark, src_path],
     )?;
     Ok(updated > 0)
+  }
+
+  /// The one place a caption is *kept* across a rewrite rather than written.
+  ///
+  /// Its own statement rather than a column of [`SELECT_COLS`], for the reason
+  /// spelled out there: a row fetch should not look like it knows the caption,
+  /// because the passes that fetch rows must not touch it. This is the one pass
+  /// that must: a photo being encoded again is coming off a source that holds no
+  /// sentence, and the packet it is written with has to carry the one somebody
+  /// paid for, or the file — where a rebuild looks — goes quiet while the column
+  /// goes on claiming a caption and retires the photo from every later
+  /// `--describe`.
+  ///
+  /// `Manifest::captions` reads the column too, and that one is a keyword scan for
+  /// `grep`; this is the read that means "what does this row say".
+  pub fn caption_of(&self, src_path: &str) -> Result<Option<String>> {
+    let conn = self.conn();
+    let alt = conn
+      .query_row(
+        "SELECT alt FROM photos WHERE src_path = ?1",
+        params![src_path],
+        |row| row.get::<_, Option<String>>(0),
+      )
+      .optional()?;
+    Ok(alt.flatten())
   }
 
   /// How far the description pass has reached: the denominator every caption

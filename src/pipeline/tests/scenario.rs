@@ -1,0 +1,1110 @@
+//! Step 3: the library in a box.
+//!
+//! Every other test in this crate changes one thing and asks what moved. These drive
+//! a whole library the way an operator does — ingest a mixed tree, correct the tool
+//! three times in a file manager, ingest again, `check`, `export`, lose the manifest,
+//! `rebuild` — and ask whether the library that comes back is the library that was
+//! lost.
+//!
+//! It is the net step 4 falls into. That step moves 2.1k lines out of `pipeline.rs`
+//! on the promise that nothing a run does changes, and the only proof of a promise
+//! like that is a test which does not care how the work is organised: this one
+//! touches the source tree, the four output folders, the two records beside them and
+//! the manifest file, and judges a run by what ends up where.
+//!
+//! Two seams carry it, both from step 1: a fake judge whose verdicts come from a
+//! table keyed by filename, and a fake writer whose caption names the photo it was
+//! shown. So a scenario here reads as a list of photos and what happened to them, and
+//! the claim that matters most — *nothing was asked that did not need asking* — is a
+//! count rather than an absence of evidence.
+
+use super::*;
+use crate::model::FakeWriter;
+
+/// `[output].min_long_side` for the box: above the thumbnail below, below the
+/// fixture's 96px squares, so the size rule has something to throw out and nothing
+/// else to catch.
+const FLOOR: u32 = 64;
+
+/// A web-sized copy: the thing the floor exists to throw out.
+const THUMB: u32 = 40;
+
+/// Every photo in the box.
+///
+/// One list rather than ten assertions scattered through the scenario, because the
+/// same roster answers three different questions: where each photo landed, which of
+/// them a rebuild brought back, and how many of them any run ever asked about.
+///
+/// The names of the two copies are load-bearing. A worker takes its next file with
+/// `Vec::pop`, so a run works through the walk *backwards* and the first photo of a
+/// cluster to be processed is the one that becomes its keeper — so `portrait.jpg` has
+/// to sort after both of them (`-` is below `.`) to be the one standing in `final/`.
+/// Asserted by `shelves` below rather than trusted, because the ordering rule is an
+/// accident of the queue's type rather than anything a reader would predict.
+const PHOTOS: [&str; 10] = [
+  "blur.jpg",
+  "dodgy.jpg",
+  "portrait.jpg",
+  "portrait-copy.jpg",
+  "portrait-reexport.jpg",
+  "receipt.jpg",
+  "scan.cr2",
+  "sunset.jpg",
+  "thumb.jpg",
+  "wobbly.jpg",
+];
+
+/// The library: one photo of every kind a source tree actually holds.
+///
+/// Each member is here for a rule the box has to survive:
+///
+/// - `sunset.jpg`, `portrait.jpg` — keepers, and the two the caption pass describes.
+/// - `wobbly.jpg` — inside the band, so `review/`. The accept a hand makes.
+/// - `blur.jpg`, `receipt.jpg` — the model's exclusions, one of which a hand
+///   rescues: the pair an ordinary run must not undo and `--re-ask` must.
+/// - `thumb.jpg` — under the size floor, so excluded by rule before a request for it
+///   is ever built.
+/// - `portrait-copy.jpg` — byte-identical to a keeper: what the content hash answers
+///   for, and the cheap half of dedup.
+/// - `portrait-reexport.jpg` — the same picture in a different file, so only the
+///   perceptual hash can answer for it. `dup_near`, and the reason a keeper carries a
+///   list of names inside its own JPEG: a photo with no file of its own is remembered
+///   entirely by the keeper standing in for it.
+/// - `scan.cr2` — a RAW in a build without the feature. Only HEIC is recorded as
+///   `unsupported`, because only HEIC is a format this build might grow into; a RAW
+///   fails at the decode and leaves a row and no JPEG, so it is recoverable from one
+///   place only — the record beside `exclude/`.
+/// - `dodgy.jpg` — converted, then refused by the model. It owns the copy in
+///   `errors/`, which is the only reason a rebuild can find it at all.
+struct Library {
+  sc: Scenario,
+  cfg: Config,
+}
+
+impl Library {
+  fn new() -> Self {
+    let mut sc = Scenario::tagged("box");
+    sc.photo("blur.jpg", Verdict::Say(BLUR));
+    sc.photo("dodgy.jpg", Verdict::Dead);
+    sc.photo("portrait.jpg", Verdict::Say(KEEP));
+    sc.copy("portrait-copy.jpg", "portrait.jpg");
+    sc.same_photo("portrait-reexport.jpg", "portrait.jpg");
+    sc.photo("receipt.jpg", Verdict::Say(RECEIPT));
+    sc.undecodable("scan.cr2");
+    sc.photo("sunset.jpg", Verdict::Say(KEEP));
+    sc.sized("thumb.jpg", THUMB, Verdict::Say(KEEP));
+    sc.photo("wobbly.jpg", Verdict::Say(UNSURE));
+
+    let mut cfg = sc.config();
+    cfg.output.min_long_side = FLOOR;
+    // A session name is the only value in this database nothing can recompute, which
+    // makes it the sharpest test of a rebuild available — and a session needs two
+    // placed photos to exist at all, which the default threshold of five forbids in
+    // a fixture this size.
+    cfg.occasions.min_photos = 2;
+    // One source that is not mounted, because that is the ordinary state of a
+    // library on a machine that also has a NAS: it costs a run a warning and a
+    // count, and it must cost it nothing else — including the rebuild below, whose
+    // `dir=` digests are resolved against whatever *is* mounted.
+    cfg.paths.sources.push(sc.fx.s.with_file_name("asleep"));
+    Self { sc, cfg }
+  }
+
+  /// A caption naming the photo it was shown, off that photo's own pixels.
+  ///
+  /// Naming it is the point: a caption pass that mixed two files up would still leave
+  /// a plausible sentence somewhere, and only a caption that says which photo it
+  /// describes proves the merge went into the right packet. Two files holding the same
+  /// photo get the same sentence, because that is the only answer a writer with no
+  /// provenance to read can honestly give.
+  ///
+  /// One keeper claims a recognisable place, so the one column a rebuild cannot
+  /// recover has a value to lose; the rest answer with the prompt's `none`, which is a
+  /// decline and so never reaches that column.
+  fn caption(
+    &self,
+  ) -> FakeWriter<
+    impl Fn(usize, &Prompt) -> Result<String> + Send + Sync,
+  > {
+    let place = self.sc.mode("sunset.jpg");
+    FakeWriter::new(move |_, prompt| {
+      let jpeg = prompt.jpeg().expect(
+        "a caption is written about a photo, not a paragraph",
+      );
+      let photo = mode_of(jpeg);
+      let claim = if photo == place {
+        "Example location"
+      } else {
+        "none"
+      };
+      Ok(format!(
+        "ALT: photo {photo} at golden hour\nLANDMARK: {claim}"
+      ))
+    })
+  }
+
+  /// A run over this library, through the same seam every run in the box uses.
+  fn run(
+    &self,
+    opts: Options,
+    writer: Option<&dyn Writer>,
+  ) -> Result<Summary> {
+    self.sc.judged(&self.cfg, opts, writer)
+  }
+
+  /// What `photo-collect check` prints: the folders, the rows and the packets,
+  /// compared.
+  fn check(&self) -> Report {
+    check(&self.cfg, &self.sc.fx.db).unwrap()
+  }
+
+  /// `photo-collect export`, answered with whether it had anything to say.
+  fn export_is_quiet(&self) -> bool {
+    let m = Manifest::open(&self.sc.fx.db).unwrap();
+    export::write(&self.cfg, &m).unwrap().is_quiet()
+  }
+
+  /// Where every photo in the box is, as the folders spell it.
+  fn shelves(&self) -> Vec<(&'static str, &'static str)> {
+    PHOTOS.iter().map(|n| (*n, self.sc.landed_in(n))).collect()
+  }
+
+  /// What a human does with a file manager: drag a photo's JPEG somewhere else.
+  ///
+  /// The move starts from the *row's* path, which is the whole point — the tool has
+  /// to notice a file that is no longer where the row says it is, and a JPEG dragged
+  /// out of `exclude/` is an answer the model was never given.
+  fn move_file(&self, name: &str, into: Folder) {
+    let from =
+      self.sc.row(name).out_path.expect("a photo with a file");
+    let dirs = Dirs::resolve(&self.cfg).unwrap();
+    let dir = match into {
+      Folder::Final => dirs.final_dir,
+      Folder::Review => dirs.review_dir,
+      Folder::Exclude => dirs.exclude_dir,
+    };
+    move_to(&from, &dir);
+  }
+
+  /// Every JPEG in the four folders, bytes and all: the thing a run must not touch
+  /// when it has nothing to say, and the only proof of "the folders are as they were"
+  /// that a re-encoded file cannot sneak past.
+  fn contents(&self) -> Vec<(String, Vec<u8>)> {
+    let dirs = Dirs::resolve(&self.cfg).unwrap();
+    let mut out = Vec::new();
+    for dir in dirs.present() {
+      for path in jpeg_files(dir) {
+        out.push((
+          path.file_name().unwrap().to_string_lossy().into_owned(),
+          std::fs::read(&path).unwrap(),
+        ));
+      }
+    }
+    out.sort();
+    out
+  }
+
+  /// Every row that claims a JPEG whose `out_bytes` is not the size of that file.
+  fn stale_sizes(&self) -> Vec<String> {
+    stale_sizes(&self.sc.fx.db)
+  }
+
+  /// A third frame of a burst arriving after the fact: a byte-identical copy of a
+  /// photo already in the library. The run has one more duplicate, and the keeper
+  /// standing for it has one more name to carry — which is a keeper rewritten by the
+  /// cluster pass alone, with no caption pass behind it to resize the row.
+  fn admit_copy(&mut self, name: &str, of: &str) {
+    self.sc.copy(name, of);
+  }
+
+  /// Every row in the manifest, as one list per photo of the columns a rebuild has
+  /// to reproduce to the name it prints them under.
+  ///
+  /// Spelled as strings rather than compared as a `Record` so a difference names
+  /// itself: the failing line is the column that drifted, not a `Debug` dump a reader
+  /// has to decode. `out_path` and `near_of` keep only their basenames, because which
+  /// *folder* a photo is in is a separate claim made at full length against the four
+  /// folders; the source path is the list's own label, so a rebuild that re-keyed a
+  /// row shows up as a row lost and a row gained rather than as a diff inside a row
+  /// nobody can line up.
+  fn columns(&self) -> Vec<(String, Vec<(&'static str, String)>)> {
+    let m = Manifest::open(&self.sc.fx.db).unwrap();
+    let mut out = Vec::new();
+    for name in PHOTOS {
+      let key =
+        self.sc.fx.s.join(name).to_string_lossy().into_owned();
+      let Some(r) = m.get(&key).unwrap() else {
+        out.push((name.into(), vec![("row", "absent".into())]));
+        continue;
+      };
+      // Read by name rather than through the caption listing: this column is
+      // one row's `alt`, and asking for it by keyword would tie the assertion
+      // to a word in the fixture's caption. The day that sentence changes, a
+      // keyword read finds nothing on both sides of the rebuild and the column
+      // quietly stops being compared.
+      let alt = m.caption_of(&key).unwrap().unwrap_or_default();
+      out.push((
+        name.into(),
+        vec![
+          ("status", r.status.as_str().to_string()),
+          ("size", measured(r.size)),
+          ("mtime", measured(r.mtime_ns)),
+          ("sha", or(r.sha256)),
+          ("phash", or(r.phash)),
+          ("format", or(r.format)),
+          ("taken_at", or(r.taken_at)),
+          ("decision", or(r.decision)),
+          ("answers", or(r.answers)),
+          ("near_of", or(r.near_of.as_deref().map(base))),
+          (
+            "near_dist",
+            r.near_dist.map(|d| d.to_string()).unwrap_or_default(),
+          ),
+          ("out", or(r.out_path.as_deref().map(base))),
+          ("out_bytes", r.out_bytes.to_string()),
+          ("error", or(r.error)),
+          ("alt", alt),
+        ],
+      ));
+    }
+    out
+  }
+
+  /// The record beside the folders that `decisions.tsv` is the whole point of.
+  fn record_path(&self) -> PathBuf {
+    self.sc.fx.x.parent().unwrap().join(export::DECISIONS)
+  }
+
+  /// Name the one session this library makes, the way `occasions --name` does, and
+  /// hand back the id so a caller can ask for the same name after a rebuild.
+  fn name_the_session(&self, name: &str) -> String {
+    let m = Manifest::open(&self.sc.fx.db).unwrap();
+    let id = m
+      .sessions(
+        &Listing {
+          limit: 30,
+          ..Default::default()
+        },
+        0.5,
+      )
+      .unwrap()
+      .sessions
+      .first()
+      .expect("the box makes one session")
+      .id
+      .clone();
+    m.set_name(&id, name).unwrap();
+    id
+  }
+
+  /// The session's name, as the listing reads it back.
+  fn session_name(&self, id: &str) -> Option<String> {
+    let m = Manifest::open(&self.sc.fx.db).unwrap();
+    m.sessions(
+      &Listing {
+        limit: 30,
+        ..Default::default()
+      },
+      0.5,
+    )
+    .unwrap()
+    .sessions
+    .into_iter()
+    .find(|s| s.id == id)
+    .and_then(|s| s.name)
+  }
+
+  /// Delete the manifest the way losing one does: database and sidecars both.
+  fn lose_manifest(&self) {
+    for suffix in ["", "-wal", "-shm"] {
+      let mut name = self.sc.fx.db.as_os_str().to_os_string();
+      name.push(suffix);
+      let _ = std::fs::remove_file(PathBuf::from(name));
+    }
+    assert!(!self.sc.fx.db.exists(), "the database is really gone");
+  }
+
+  /// The salt a rebuild has to be handed: the value an operator gets from
+  /// `stats --show-salt` after they have already discovered they need it.
+  fn salt(&self) -> String {
+    Manifest::open(&self.sc.fx.db)
+      .unwrap()
+      .library()
+      .unwrap()
+      .salt
+  }
+
+  /// `photo-collect rebuild`, over the configured folders.
+  fn rebuild(&self, salt: &str) -> rebuild::Report {
+    rebuild::run(&self.cfg, &self.sc.fx.db, None, Some(salt)).unwrap()
+  }
+
+  /// How the description pass stands: keepers, how many have alt text, how many
+  /// claim a place.
+  fn captions(&self) -> (i64, i64, i64) {
+    let c = Manifest::open(&self.sc.fx.db)
+      .unwrap()
+      .caption_counts()
+      .unwrap();
+    (c.keepers, c.described, c.landmarks)
+  }
+}
+
+/// The columns that are facts about a *source file* rather than about a photo.
+///
+/// A union over the two ways a row with no JPEG of its own gets recovered, because each
+/// carries a different amount: a keeper's `d=` line names a content hash and a distance
+/// and nothing else, while a line beside `exclude/` carries a perceptual hash too. What
+/// neither can say is what the source *was* — its size, its mtime, the format it was
+/// read as — so this is the list `drift` forgives, and `a_library_survives_losing_its_
+/// manifest` pays the whole of it back on the run after the rebuild rather than leaving
+/// the leniency resting on a sentence in the README.
+const FILE_FACTS: [&str; 4] = ["size", "mtime", "phash", "format"];
+
+/// Every column that came back different, one line each as
+/// `photo · column · was → is`.
+///
+/// Written out as text rather than compared row-by-row so the expectation reads as
+/// the list of things a rebuild does not recover — which is the claim this test is
+/// really making, and the one README states in prose. A drift the format does not
+/// predict fails by printing itself.
+///
+/// **A row with a JPEG of its own has to come back exactly**, and that is most of the
+/// library: the packet in the file carries its hashes, its capture time, the size and
+/// mtime of the source it came out of, and the sentence somebody paid for. A row like
+/// that coming back different is a bug — in the pass that rewrote the file without
+/// saying so, or in the reader that recovered it.
+///
+/// **A row with no JPEG of its own comes back with only what spoke for it**: the
+/// keeper standing in for a duplicate, or the line beside `exclude/`. Neither has ever
+/// read the source, so the four facts about a source in [`FILE_FACTS`] are gone with it.
+/// The loss is a read rather than a judgement — the next ingest re-meets the source,
+/// re-derives all four for the cost of one decode, and files the photo against the row
+/// already waiting for it — and it is only ever forgiven in that direction: a missing
+/// value where a file had one. A rebuild that *changed* one of them, or lost one its own
+/// JPEG claimed, prints here like any other bug.
+fn drift(
+  before: &[(String, Vec<(&'static str, String)>)],
+  after: &[(String, Vec<(&'static str, String)>)],
+) -> Vec<String> {
+  let mut out = Vec::new();
+  for (name, was) in before {
+    let now = after
+      .iter()
+      .find(|(n, _)| n == name)
+      .map(|(_, columns)| columns)
+      .unwrap_or_else(|| {
+        panic!("no row for {name} after the rebuild")
+      });
+    let owns_a_file = !cell(now, "out", name).is_empty();
+    for (column, was) in was {
+      let is = cell(now, column, name);
+      if was == is
+        || (!owns_a_file
+          && is.is_empty()
+          && FILE_FACTS.contains(&column))
+      {
+        continue;
+      }
+      out.push(format!("{name} · {column} · {was} → {is}"));
+    }
+  }
+  out
+}
+
+/// One column of one row, naming both when it is not there.
+fn cell<'a>(
+  row: &'a [(&'static str, String)],
+  name: &str,
+  photo: &str,
+) -> &'a String {
+  &row
+    .iter()
+    .find(|(c, _)| *c == name)
+    .unwrap_or_else(|| panic!("no column {name} for {photo}"))
+    .1
+}
+
+/// The JPEGs a folder holds — the same set `audit` and `rebuild` read.
+fn jpeg_files(dir: &Path) -> Vec<PathBuf> {
+  let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+    .unwrap()
+    .flatten()
+    .map(|e| e.path())
+    .filter(|p| {
+      p.is_file() && p.extension().is_some_and(|e| e == "jpg")
+    })
+    .collect();
+  out.sort();
+  out
+}
+
+fn base(path: &str) -> String {
+  Path::new(path)
+    .file_name()
+    .map(|n| n.to_string_lossy().into_owned())
+    .unwrap_or_else(|| path.to_string())
+}
+
+fn or(value: Option<String>) -> String {
+  value.unwrap_or_default()
+}
+
+/// One half of a row's cache key, spelled blank where the column spells it zero.
+///
+/// `size` and `mtime_ns` are the only columns whose zero means "nothing was measured"
+/// rather than "measured, and this" — which is what a row for a photo with no file of
+/// its own holds, and every other row's source is never zero bytes. `drift` forgives a
+/// rebuild exactly what a rebuild cannot know, and reading a missing fact as missing is
+/// what lets it tell that from a changed one.
+fn measured(value: i64) -> String {
+  (value != 0).then(|| value.to_string()).unwrap_or_default()
+}
+
+/// The claim the whole design rests on, run against a library that has every shape a
+/// library has: delete the manifest, read the library back out of its own files, and
+/// get the same library.
+///
+/// The sequence is an operator's, which is the only way it catches anything: ingest,
+/// correct the tool three times in a file manager, ingest again, `check`, `export`,
+/// then delete the database and rebuild.
+#[test]
+fn a_library_survives_losing_its_manifest() {
+  let lib = Library::new();
+
+  // ── The first run: ten photos, each one a different rule. ────────────────
+  let captions = lib.caption();
+  let first = lib
+    .run(
+      Options {
+        captions: Captions::Missing,
+        ..DECIDING
+      },
+      Some(&captions),
+    )
+    .unwrap();
+  assert_eq!(first.scanned, 10);
+  assert_eq!(
+    first.skipped_roots, 1,
+    "the share that was not mounted is a count, not a smaller library"
+  );
+  assert_eq!(
+    (first.placed, first.keep, first.review, first.exclude),
+    (6, 2, 1, 2),
+    "five photos the folders sorted, and the thumbnail the floor sorted"
+  );
+  assert_eq!(
+    (first.dup_exact, first.dup_near, first.too_small),
+    (1, 1, 1),
+    "the two copies and the thumbnail: none of them a decision, and none of \
+     them asked"
+  );
+  assert_eq!(
+    (first.errors, first.error_jpegs),
+    (2, 1),
+    "the RAW fails before it is decoded and leaves a row; the refused photo \
+     fails after it and leaves a row *and* the JPEG a human can open"
+  );
+  assert_eq!(
+    lib.sc.asked(),
+    6,
+    "the five the folders sorted, plus the one the model refused"
+  );
+  assert_eq!(
+    captions.asked(),
+    2,
+    "and only the keepers were described"
+  );
+  assert_eq!(
+    lib.shelves(),
+    vec![
+      ("blur.jpg", "exclude"),
+      ("dodgy.jpg", "errors"),
+      ("portrait.jpg", "final"),
+      ("portrait-copy.jpg", "none"),
+      ("portrait-reexport.jpg", "none"),
+      ("receipt.jpg", "exclude"),
+      ("scan.cr2", "none"),
+      ("sunset.jpg", "final"),
+      ("thumb.jpg", "exclude"),
+      ("wobbly.jpg", "review"),
+    ]
+  );
+
+  // The row's `out_bytes` is a claim about the file it points at, and two passes
+  // have already rewritten that file since the encoder wrote it.
+  assert_eq!(
+    lib.stale_sizes(),
+    Vec::<String>::new(),
+    "no row quotes a size its JPEG disagrees with"
+  );
+
+  // A keeper's packet has to name the two photos it stands for, or the rebuild at
+  // the end of this test loses both of them.
+  let keeper = std::fs::read(
+    lib.sc.row("portrait.jpg").out_path.expect("placed"),
+  )
+  .unwrap();
+  let packet = provenance::from_exif(&keeper)
+    .unwrap()
+    .expect("a keeper is stamped");
+  assert_eq!(packet.dup.len(), 2, "{:?}", packet.dup);
+  let captioned =
+    format!("photo {} at golden hour", lib.sc.mode("portrait.jpg"));
+  assert_eq!(
+    packet.alt.as_deref(),
+    Some(captioned.as_str()),
+    "the caption in the keeper's file is the sentence written about that \
+     keeper, and not one written about some other photo"
+  );
+  assert_eq!(lib.captions(), (2, 2, 1), "one of them claims a place");
+
+  // ── The three corrections a person makes in a file manager. ──────────────
+  lib.move_file("wobbly.jpg", Folder::Final);
+  lib.move_file("receipt.jpg", Folder::Final);
+  lib.move_file("portrait.jpg", Folder::Exclude);
+
+  // ── The second run: it settles the folders and asks nobody anything. ─────
+  let before_moves = lib.contents();
+  let second = lib.run(DECIDING, None).unwrap();
+  assert_eq!(
+    second.todo, 0,
+    "a folder move is not a decision to redo"
+  );
+  assert_eq!(
+    lib.sc.asked(),
+    6,
+    "and nothing reached the model to find out what three drags already said"
+  );
+  assert_eq!(
+    lib.contents(),
+    before_moves,
+    "and settling the folders re-encoded nothing: the file a hand moved is the \
+     file the row goes on pointing at, which is the whole reason accepting a \
+     pile of review photos is free"
+  );
+  assert_eq!(
+    lib.shelves(),
+    vec![
+      ("blur.jpg", "exclude"),
+      ("dodgy.jpg", "errors"),
+      // A veto of a photo the model had already kept: out, terminal, and the
+      // one row in the box whose `decision` says `keep` under an `excluded`
+      // status.
+      ("portrait.jpg", "exclude"),
+      ("portrait-copy.jpg", "none"),
+      ("portrait-reexport.jpg", "none"),
+      // Rescued: the model said receipt, a person said keep, and the folder
+      // won — with the probabilities left behind to say so.
+      ("receipt.jpg", "final"),
+      ("scan.cr2", "none"),
+      ("sunset.jpg", "final"),
+      ("thumb.jpg", "exclude"),
+      ("wobbly.jpg", "final"),
+    ]
+  );
+  // The two copies were folded into `portrait.jpg`, and it just left the
+  // library. Nothing re-files them: a duplicate is a fact about bytes, not a
+  // decision about a folder, and the keeper that stands for them is still the
+  // row that answers for them wherever it is.
+  assert_eq!(
+    lib.sc.row("portrait-copy.jpg").status,
+    Status::DupExact
+  );
+  assert_eq!(
+    lib.sc.row("portrait-reexport.jpg").status,
+    Status::DupNear
+  );
+  let criteria = lib.cfg.model.criteria();
+  assert!(
+    overruled_by_a_hand(&lib.sc.row("receipt.jpg"), &criteria),
+    "a receipt a person kept is the disagreement --re-ask counts and warns about"
+  );
+  assert!(
+    !overruled_by_a_hand(&lib.sc.row("blur.jpg"), &criteria),
+    "and the exclusion nobody argued with is not"
+  );
+
+  // A session name: the one value in the database no later run can recompute, and so
+  // the only one a rebuild has to be *handed* rather than derived.
+  let session = lib.name_the_session("zoo, june");
+  // `occasions --name` ends by refreshing the records, and this is why: the label is
+  // the one thing beside the folders that nothing can re-derive, so the command that
+  // writes it owns getting it there rather than waiting for some later ingest.
+  assert!(
+    !lib.export_is_quiet(),
+    "the name has to reach occasions.tsv, and the command that wrote it is \
+     the one that takes it there"
+  );
+  assert!(
+    lib.export_is_quiet(),
+    "and once it has landed, rendering again has nothing to say"
+  );
+
+  // ── `check`: folders, rows and packets in agreement. ─────────────────────
+  let report = lib.check();
+  assert!(
+    report.is_empty(),
+    "moves {:?} · swaps {:?} · unstamped {:?} · unreadable {:?}",
+    report.audit.moves,
+    report.origins.swaps,
+    report.origins.unstamped,
+    report.origins.unreadable
+  );
+  assert_eq!(
+    report.origins.agreed, 7,
+    "every file a row claims was asked"
+  );
+
+  // ── `export`: the run already wrote both records. ────────────────────────
+  assert!(
+    lib.export_is_quiet(),
+    "the command and the run render the same two files, so the command \
+     launched afterwards has nothing to add"
+  );
+
+  // ── The manifest goes, and the library is read back out of itself. ───────
+  let records_before =
+    export::read_decisions(&lib.record_path()).unwrap();
+  let salt = lib.salt();
+  let before = lib.columns();
+  lib.lose_manifest();
+  let rebuilt = lib.rebuild(&salt);
+  assert_eq!(
+    (
+      rebuilt.keepers,
+      rebuilt.excluded,
+      rebuilt.errored,
+      rebuilt.duplicates,
+      rebuilt.absent,
+      rebuilt.unreadable,
+      rebuilt.unnamed
+    ),
+    // Three keepers because the veto moved `portrait.jpg` out of `final/`; two
+    // errors because one of them is a failure with no JPEG at all, which only the
+    // record beside the folder can still speak for.
+    (3, 3, 2, 2, 0, 0, 0),
+    "{}",
+    rebuilt.line()
+  );
+  assert_eq!(rebuilt.labels, 1, "the session name came back too");
+  assert_eq!(
+    lib.session_name(&session).as_deref(),
+    Some("zoo, june"),
+    "and on the session it was written against, which the rebuild re-derived \
+     from the capture times in the packets"
+  );
+
+  // The whole claim, column by column. The one rule that decides what may differ
+  // lives in `drift` — a row with a JPEG of its own comes back exactly — so what is
+  // left to assert here is nothing at all, and any difference the format cannot
+  // account for has to print itself.
+  let after = lib.columns();
+  assert_eq!(
+    drift(&before, &after),
+    Vec::<String>::new(),
+    "the rebuilt library is the library that was lost"
+  );
+
+  // …and the one thing `drift` forgave was really forgivable, or the claim above is
+  // vacuous. These three rows have no JPEG of their own — the two copies speak for
+  // their keeper's list, the RAW for a line beside `exclude/` — and neither of those
+  // ever read a source file.
+  for name in
+    ["portrait-copy.jpg", "portrait-reexport.jpg", "scan.cr2"]
+  {
+    let r = lib.sc.row(name);
+    assert_eq!(
+      (r.size, r.mtime_ns),
+      (0, 0),
+      "{name} came back not knowing what its source was, which is the loss \
+       the run below exists to pay for"
+    );
+  }
+
+  // ── And the rebuilt library agrees with its own files. ───────────────────
+  //
+  // `check` is the next command an operator runs after a rebuild, and the rebuilt
+  // rows are new claims about files this tool did not just write: a keeper whose
+  // packet contradicts the row recovered from it means the reader and the writer of
+  // the packet disagree. One exception is deliberate and load-bearing — the failed
+  // photo's row declines the hashes its stamped copy carries, which is not a swap
+  // because a claim needs two sides to contradict.
+  let report = lib.check();
+  assert!(
+    report.is_empty(),
+    "the recovered library reports against itself: moves {:?} · swaps {:?}",
+    report.audit.moves,
+    report.origins.swaps
+  );
+  assert_eq!(
+    report.origins.agreed, 7,
+    "every file a row claims was asked"
+  );
+
+  // ── The next ingest pays the loss back. ──────────────────────────────────
+  //
+  // The four facts `drift` forgives are forgiven because they cost a read, not
+  // because they are gone: every photo whose source came back under a mount is
+  // re-met, re-measured and filed against the row that was waiting for it — and
+  // nothing in that costs a model call, because a hash answers for a duplicate and a
+  // rule answers for a RAW this build cannot read. Without this, the leniency above is
+  // a claim about the format that nothing checks.
+  let third = lib.run(DECIDING, None).unwrap();
+  assert_eq!(
+    third.todo, 3,
+    "the two copies and the RAW: every row whose cache key the rebuild could not \
+     know, and no other"
+  );
+  assert_eq!(
+    lib.sc.asked(),
+    6,
+    "and the pile is answered by hashes and by the decoder, not by the model"
+  );
+  assert_eq!(
+    drift(&before, &lib.columns()),
+    Vec::<String>::new(),
+    "so the recovered library *becomes* the library that was lost, column for \
+     column, on the run after the one that recovered it"
+  );
+
+  // The landmark is the loss README names and `Record` cannot show: it is not a
+  // column a row fetch returns, so it is asserted where the count lives.
+  //
+  // One described keeper rather than three, which is the fixture and not a loss: of
+  // the three photos `final/` holds now only `sunset.jpg` was ever captioned, and
+  // `wobbly.jpg` and `receipt.jpg` — rescued by hand two minutes ago — are the next
+  // `--describe`'s work.
+  assert_eq!(
+    lib.captions(),
+    (3, 1, 0),
+    "the keeper that had a caption kept it out of its own file, and the one \
+     place a claim went down with the database it only ever lived in"
+  );
+
+  // And the record beside the folders: re-rendered from the rebuilt database, it
+  // still says who acted about each photo. Not byte-identical to the run's own —
+  // the rebuilt rows are re-dated, being new rows — but the `reason` column is the
+  // part a human reads, and a rebuild that lost `exclude(blur)` or turned a
+  // failure's text into `excluded by hand` would be rewriting history under a
+  // count that printed fine.
+  let rebuilt_records =
+    export::read_decisions(&lib.record_path()).unwrap();
+  let who = |lines: &[export::Line]| -> Vec<(String, String)> {
+    lines
+      .iter()
+      .map(|l| {
+        (l.status.to_string(), l.reason.clone().unwrap_or_default())
+      })
+      .collect()
+  };
+  assert_eq!(who(&rebuilt_records), who(&records_before));
+}
+
+/// The pair step 1 proved over one photo, inside a library that holds the rest of a
+/// library.
+///
+/// "A run never undoes a hand move, and `--re-ask` always does" is cheap to believe
+/// about one rescued photo. It is a different claim about a shelf with duplicates on
+/// it, because each of the other things a library holds is a second answer to "what
+/// happens to it on a re-ask": the two copies folded into a keeper that is about to be
+/// re-encoded, the sentence a caption pass paid for and put in that keeper's file, the
+/// photo the model refused, and the exclusion nobody argued with. This is where "it
+/// re-asked one photo" becomes "it re-asked the four hundred I rescued", and where each
+/// of those four shows what it does.
+///
+/// Note what is *not* reopened. `--re-ask` revisits placed photos, and the audit has
+/// already turned a rescued photo into a placed one — but a photo a hand dragged into
+/// `exclude/` is terminal, and re-creating a file somebody may have deleted on purpose
+/// is a different flag's business. So one of the three gestures below survives a
+/// re-ask and two do not, and that is the whole asymmetry the warning printed before
+/// the run exists to say out loud.
+#[test]
+fn re_asking_a_library_hands_the_last_word_back_to_the_model() {
+  let lib = Library::new();
+  let captions = lib.caption();
+  lib
+    .run(
+      Options {
+        captions: Captions::Missing,
+        ..DECIDING
+      },
+      Some(&captions),
+    )
+    .unwrap();
+
+  // Two rescues and one veto, settled by an ordinary run.
+  lib.move_file("receipt.jpg", Folder::Final);
+  lib.move_file("wobbly.jpg", Folder::Final);
+  lib.move_file("portrait.jpg", Folder::Exclude);
+  lib.run(DECIDING, None).unwrap();
+  let criteria = lib.cfg.model.criteria();
+  let overruled =
+    |name: &str| overruled_by_a_hand(&lib.sc.row(name), &criteria);
+  assert!(
+    overruled("receipt.jpg") && overruled("wobbly.jpg"),
+    "both rescues are the disagreement `--re-ask` counts and warns about"
+  );
+  let asked = lib.sc.asked();
+  let caption = packet(&lib, "sunset.jpg")
+    .alt
+    .clone()
+    .expect("sunset.jpg was described");
+
+  let again = lib.run(RE_ASKING, None).unwrap();
+  assert_eq!(
+    lib.sc.asked() - asked,
+    3,
+    "the three placed photos and nothing else: an exclusion, a duplicate, a \
+     thumbnail and a failure are not reconsidered, and `--re-ask` is not \
+     `--retry-errors` either"
+  );
+  assert_eq!(
+    again.todo, 3,
+    "and the queue said the same thing before it spent anything"
+  );
+  assert_eq!(
+    lib.shelves(),
+    vec![
+      ("blur.jpg", "exclude"),
+      ("dodgy.jpg", "errors"),
+      // The veto: terminal, never queued, exactly where the hand left it.
+      ("portrait.jpg", "exclude"),
+      ("portrait-copy.jpg", "none"),
+      ("portrait-reexport.jpg", "none"),
+      // Both rescues, undone: the model gets the last word, which is what the
+      // warning above is the operator's chance to refuse.
+      ("receipt.jpg", "exclude"),
+      ("scan.cr2", "none"),
+      ("sunset.jpg", "final"),
+      ("thumb.jpg", "exclude"),
+      ("wobbly.jpg", "review"),
+    ]
+  );
+  assert!(
+    !overruled("receipt.jpg") && !overruled("wobbly.jpg"),
+    "and the evidence of the overrule goes with it: decision and answers agree \
+     again, so no later reader can tell the two apart"
+  );
+  // The two copies were folded into a keeper that is in `exclude/` and was not
+  // re-encoded, so nothing about them moves either: a duplicate is a fact about
+  // bytes, and no flag makes the bytes different.
+  assert_eq!(
+    lib.sc.row("portrait-copy.jpg").status,
+    Status::DupExact
+  );
+  assert_eq!(
+    lib.sc.row("portrait-reexport.jpg").status,
+    Status::DupNear
+  );
+  // `sunset.jpg` *was* re-encoded, from a source that holds no caption: the row
+  // keeps the sentence (`upsert` has no `alt` in it), and the file has to keep it
+  // too, or the library loses the one fact in it that cannot be recomputed while a
+  // column goes on claiming it — which also retires the photo from every later
+  // `--describe`, since `alt` is that pass's resume marker.
+  assert_eq!(
+    packet(&lib, "sunset.jpg").alt.as_deref(),
+    Some(caption.as_str()),
+    "a re-ask re-writes a keeper's packet, not its caption"
+  );
+  assert_eq!(
+    lib.captions(),
+    (1, 1, 1),
+    "and the row still says so: one keeper left, still described, still claiming \
+     its landmark — neither caption column is in `upsert`, which is the half of \
+     this the file had to learn"
+  );
+}
+
+/// The review pile is the pile that *waits*, so it is the pile an ordinary run must
+/// never charge for — and the one thing every other test here does is move a photo out
+/// of it, which is exactly how the question goes unasked.
+///
+/// Nothing is moved below. A row already sitting in `review/` with a `review` decision
+/// is the model's own placement, and if the audit re-derives that word from the folder
+/// the photo never left it comes out undecided — and an undecided placed row is
+/// unfinished work, so the run re-encodes it, re-asks the model, and prints the whole
+/// pile to `check` as a gesture nobody made. Every day the pile waits, and forever.
+#[test]
+fn an_ordinary_run_leaves_the_review_pile_alone() {
+  let lib = Library::new();
+  lib.run(DECIDING, None).unwrap();
+  assert_eq!(lib.sc.landed_in("wobbly.jpg"), "review");
+
+  // `check` is the command that tells an operator what to look at. A queue that
+  // reports itself as a pile of moves is the finding that teaches them to stop
+  // reading it — and `ingest` applies the very same audit, so a move reported here
+  // is a model call spent there.
+  let report = lib.check();
+  assert!(
+    report.is_empty(),
+    "an untouched library has nothing to report: moves {:?} · swaps {:?}",
+    report.audit.moves,
+    report.origins.swaps
+  );
+
+  let asked = lib.sc.asked();
+  let jpeg = std::fs::read(
+    lib.sc.row("wobbly.jpg").out_path.expect("in the queue"),
+  )
+  .unwrap();
+  let second = lib.run(DECIDING, None).unwrap();
+  assert_eq!(second.todo, 0, "the queue found nothing to do");
+  assert_eq!(
+    lib.sc.asked(),
+    asked,
+    "and asked nothing to find it out: the review pile is somebody else's job"
+  );
+  let row = lib.sc.row("wobbly.jpg");
+  assert_eq!(
+    row.decision.as_deref(),
+    Some("review"),
+    "still banded, not undecided"
+  );
+  assert_eq!(
+    std::fs::read(row.out_path.expect("still there")).unwrap(),
+    jpeg,
+    "and its JPEG was not re-encoded to say the same thing"
+  );
+}
+
+/// A keeper rewritten by exactly one pass, with nothing behind it to tidy up after.
+///
+/// The cluster names and the caption both grow a finished JPEG, and they run in that
+/// order on the same file — so checking the row's `out_bytes` at the end of a run sees
+/// the *caption's* number and never notices the cluster leaving a stale one behind: the
+/// caption sizes whatever it just rewrote, cluster names included. A third frame of the
+/// burst arriving makes the cluster pass the last hand on the file, which is the only
+/// way to ask the question at all.
+#[test]
+fn a_third_frame_moves_the_size_the_keeper_quotes() {
+  let mut lib = Library::new();
+  let captions = lib.caption();
+  lib
+    .run(
+      Options {
+        captions: Captions::Missing,
+        ..DECIDING
+      },
+      Some(&captions),
+    )
+    .unwrap();
+  assert_eq!(
+    lib.stale_sizes(),
+    Vec::<String>::new(),
+    "every row that claims a JPEG quotes its real size"
+  );
+
+  lib.admit_copy("portrait-third.jpg", "portrait.jpg");
+  let third = lib.run(DECIDING, None).unwrap();
+  assert_eq!(
+    (third.scanned, third.dup_exact, third.todo),
+    (11, 1, 1),
+    "one new source, answered by a content hash, and nothing else queued"
+  );
+  assert_eq!(
+    lib.sc.asked(),
+    6,
+    "which costs no inference: the keeper already speaks for those bytes"
+  );
+  assert_eq!(
+    packet(&lib, "portrait.jpg").dup.len(),
+    3,
+    "the keeper now answers for three sources, and says all three names in its \
+     own packet"
+  );
+  assert_eq!(
+    lib.stale_sizes(),
+    Vec::<String>::new(),
+    "and the pass that grew the file moved the number the row quotes: a rebuild \
+     reads the file, so a stale row here is a recovered library that disagrees \
+     with the one it replaced"
+  );
+}
+
+/// Every row that claims a JPEG whose `out_bytes` is not the size of that file.
+///
+/// The rule in one line, and the reason four statements exist to keep it: the encoder
+/// writes `out_bytes`, and the cluster names, the caption and the retitle after a source
+/// moved each go on rewriting the finished file. It is asserted against the disk rather
+/// than across a rebuild because those passes share a file — the caption sizes whatever
+/// it just rewrote, so it repairs a number the cluster left behind, and a before/after
+/// comparison alone never notices the pass that ran first.
+fn stale_sizes(db: &Path) -> Vec<String> {
+  let m = Manifest::open(db).unwrap();
+  m.outputs()
+    .unwrap()
+    .into_iter()
+    .filter_map(|r| {
+      // A row whose file has gone is `audit`'s finding, not this one.
+      let out = r.out_path.as_deref()?;
+      let on_disk = std::fs::metadata(out).ok()?.len();
+      (r.out_bytes != on_disk as i64).then(|| {
+        format!(
+          "{} · row {} · file {on_disk}",
+          base(out),
+          r.out_bytes
+        )
+      })
+    })
+    .collect()
+}
+
+/// What a photo's own file says about itself.
+fn packet(lib: &Library, name: &str) -> provenance::Provenance {
+  let out = lib.sc.row(name).out_path.expect("a photo with a file");
+  provenance::from_exif(&std::fs::read(out).unwrap())
+    .unwrap()
+    .unwrap_or_else(|| panic!("{name} is not stamped"))
+}
+
+/// A source renamed as a file, which is the one rewrite of a finished packet that
+/// never re-encodes the photo — so it is the one whose size the encoder's number says
+/// nothing about, and the one the box cannot reach: nothing in a ten-photo script
+/// renames a source, and renaming the source *root* is an unmounted drive, not a move.
+#[test]
+fn a_renamed_source_retitles_its_keeper_and_its_size() {
+  let mut sc = Scenario::tagged("rename");
+  sc.photo("sunset.jpg", Verdict::Say(KEEP));
+  let cfg = sc.config();
+  sc.run(&cfg, DECIDING).unwrap();
+  let out = sc.row("sunset.jpg").out_path.expect("placed");
+  let stamped = std::fs::metadata(&out).unwrap().len() as i64;
+
+  // One file, renamed. Nothing else in the library moved, and the bytes did not.
+  std::fs::rename(
+    sc.fx.s.join("sunset.jpg"),
+    sc.fx.s.join("example-location-zoo.jpg"),
+  )
+  .unwrap();
+  let again = sc.run(&cfg, DECIDING).unwrap();
+  assert_eq!(
+    (again.scanned, again.todo, again.renamed, again.restamped, again.placed),
+    (1, 1, 1, 1, 0),
+    "the cascade followed the row by content hash, rewrote the packet that names \
+     the source, and encoded nothing"
+  );
+  assert_eq!(
+    sc.asked(),
+    1,
+    "and a rename asks the model nothing about a photo it already decided"
+  );
+
+  let row = sc.row("example-location-zoo.jpg");
+  assert_eq!(
+    row.out_path.as_deref(),
+    Some(out.as_str()),
+    "the same JPEG, with no second copy written where the new name would put it"
+  );
+  let now = std::fs::metadata(&out).unwrap().len() as i64;
+  assert!(
+    now > stamped,
+    "a longer basename makes a longer packet, which is the whole reason this \
+     pass owes the row a number"
+  );
+  assert_eq!(
+    stale_sizes(&sc.fx.db),
+    Vec::<String>::new(),
+    "and it recorded the size of the file it just rewrote"
+  );
+}

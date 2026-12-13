@@ -166,6 +166,10 @@ struct Counters {
 /// A failed attempt. `kept` is set when the photo was already converted: its
 /// JPEG goes to the errors folder so a human can look at what the server choked
 /// on, and the manifest row points at it so the next good attempt clears it.
+///
+/// The row that follows says only the failure. The stamped copy in `errors/` knows
+/// far more about the photo — see [`crate::rebuild`]'s `Origin::Errors`, which reads
+/// that file and still declines to promote any of it into the row.
 struct AttemptFailed {
   error: anyhow::Error,
   kept: Option<PathBuf>,
@@ -682,10 +686,17 @@ fn audit(dirs: &Dirs, manifest: &Manifest) -> Result<Audit> {
         },
       ),
     };
-    let already = status == r.status
-      && decision == r.decision
-      && r.out_path.as_deref() == Some(out_path.as_str());
-    if !already {
+    // A folder says something the manifest does not already know only when the
+    // file is not where the row says it is. Comparing the *derived* decision as
+    // well — the rule this used to settle on — re-opens a photo that never
+    // moved: a photo the model banded holds `review`, which this arm re-derives
+    // as nothing, so every ordinary run records a `reopen`, the move blanks the
+    // decision, an undecided placed row is unfinished work (`cause`), and the
+    // whole review pile is re-asked forever — and reported to `check` as a
+    // gesture nobody made. What a folder can say is where the file is.
+    let moved = status != r.status
+      || r.out_path.as_deref() != Some(out_path.as_str());
+    if moved {
       audit.moves.push(Move {
         src_path: r.src_path,
         out_path,
@@ -1222,6 +1233,14 @@ fn ingest(
   // Workers pull the next file from a shared queue. A std mpsc receiver
   // cannot be shared, and dynamic pulling beats static chunking when one
   // worker draws a handful of large RAWs.
+  //
+  // `pop` takes from the back, so a run works through `walk_roots`' sorted list
+  // *backwards*. Nothing in a run's result depends on that — except which member of a
+  // cluster becomes its keeper, which is whichever one is seen first and is therefore
+  // the last one the walk named. That is an arbitrary choice either way, and the
+  // index's own first-write-wins rule makes it stable across runs; a scenario that
+  // cares about it, like the one in `tests::scenario`, has to name its copies
+  // accordingly and say so.
   let queue = Arc::new(Mutex::new(todo));
   let scanned = Arc::new(scanned);
 
@@ -1764,6 +1783,20 @@ fn relocate(
       Ok(renamed) => {
         if renamed.wrote {
           ctx.counters.restamped.fetch_add(1, Ordering::Relaxed);
+          // A longer path makes a longer packet, and the row's `out_bytes` is a
+          // claim about the size of this exact file — handed over by the writer
+          // rather than statted back, as in every other pass that rewrites one.
+          if let Some(bytes) = renamed.bytes {
+            if let Err(error) =
+              ctx.manifest.set_out_bytes(key, bytes)
+            {
+              eprintln!(
+                "restamped {} for {key} but could not record its \
+                 size: {error:#}",
+                out.display()
+              );
+            }
+          }
         }
         // A longer path can push fields out of the packet, and a keeper that lost
         // its `alt=` to a rename is a caption paid for and thrown away.
@@ -1814,6 +1847,7 @@ fn process_file(f: &Found, ctx: &Ctx<'_>, cause: Cause) {
   let key = f.path.to_string_lossy().into_owned();
   if let Err(fail) = try_process(f, ctx, &key, cause) {
     ctx.counters.errors.fetch_add(1, Ordering::Relaxed);
+    let AttemptFailed { error, kept } = fail;
     // Give back the place this photo reserved in the dedup index. Leaving
     // it there means every later copy is recorded as a duplicate of a file
     // that was never placed — and "duplicate" is terminal, so one inference
@@ -1824,19 +1858,26 @@ fn process_file(f: &Found, ctx: &Ctx<'_>, cause: Cause) {
       idx.sha.retain(|_, path| *path != key);
       idx.near.retain(|(_, path)| *path != key);
     }
-    if fail.kept.is_some() {
+    if kept.is_some() {
       ctx.counters.error_jpegs.fetch_add(1, Ordering::Relaxed);
     }
+    // The size of the copy this row is taking ownership of, read off the file
+    // rather than remembered from the encoder. Nothing else on the row changes:
+    // a failure records the failure, and an existing output — and its size —
+    // stay as the pass that made them left them.
+    let out_bytes = kept
+      .as_deref()
+      .and_then(|p| std::fs::metadata(p).ok())
+      .map(|md| md.len() as i64)
+      .unwrap_or_default();
     let rec = Record {
       src_path: key.clone(),
       size: f.size,
       mtime_ns: f.mtime_ns,
       status: Status::Error,
-      error: Some(format!("{:#}", fail.error)),
-      // Set only for the copy in the errors folder; `mark_error` leaves
-      // an existing output path alone otherwise, because that file is
-      // still on disk.
-      out_path: fail.kept.map(|p| p.to_string_lossy().into_owned()),
+      error: Some(format!("{:#}", error)),
+      out_path: kept.map(|p| p.to_string_lossy().into_owned()),
+      out_bytes,
       ..Default::default()
     };
     // This updates status and error: the hashes and output path from an
@@ -1847,11 +1888,7 @@ fn process_file(f: &Found, ctx: &Ctx<'_>, cause: Cause) {
         f.path.display()
       );
     }
-    eprintln!(
-      "error processing {}: {:#}",
-      f.path.display(),
-      fail.error
-    );
+    eprintln!("error processing {}: {:#}", f.path.display(), error);
   }
 }
 
@@ -2053,6 +2090,15 @@ fn process_one(
     // string the row is keyed by, which is what lets a `plain` `src=` and a
     // `name` `dir=` be two renderings of one path rather than two paths.
     identity: ctx.cfg.output.identity.identity(ctx.salt, &f.path),
+    // A caption travels from the row into the fresh packet, because a re-encode
+    // cannot throw one away — that is why `upsert` has no `alt` in its column list
+    // — and putting it on the row but not in the file strands the fact twice over:
+    // the file, where a rebuild looks, would say nothing, and the column would go
+    // on claiming a sentence, which retires the photo from every later
+    // `--describe`, since that column is the pass's resume marker. It is a second
+    // read of the row, and a deliberate one: `row_to_record` leaves `alt` out of
+    // every fetch on purpose, so this column is asked for by name or not at all.
+    alt: ctx.manifest.caption_of(key)?,
     ..Default::default()
   };
 
@@ -2073,7 +2119,9 @@ fn process_one(
         // instead of looking at an error string. A photo that already
         // has an output has something to look at, so no second copy.
         // It is stamped like any other file: an errored photo's identity and
-        // hashes come back out of it, and only the error text is lost.
+        // hashes come back out of it, and only the error text is lost — out of
+        // *it*, though, not onto the row. See [`crate::rebuild`]'s
+        // `Origin::Errors`.
         let kept = match (ctx.errors_dir, previous) {
           (Some(dir), None) => write_output(
             dir,
@@ -2295,6 +2343,11 @@ fn heic_supported() -> bool {
 
 #[cfg(test)]
 mod tests {
+  /// Step 3: one library, driven end to end. In its own file because it spans the
+  /// whole crate — the walk, the folders, both models, the two records beside the
+  /// photos and the rebuild that is the point of all of it — rather than one module.
+  mod scenario;
+
   use super::*;
   use crate::config::{Paths, Workers};
   use crate::manifest::Listing;
@@ -3124,8 +3177,15 @@ mod tests {
 
   impl Scenario {
     fn new() -> Self {
+      Self::tagged("decide")
+    }
+
+    /// The same library under the tag its scenario is named for. The tag is only
+    /// ever the temp folder's name, but a suite this size fails in a directory a
+    /// reader has to recognise.
+    fn tagged(tag: &str) -> Self {
       Self {
-        fx: Fixture::new("decide"),
+        fx: Fixture::new(tag),
         photos: Mutex::new(HashMap::new()),
         asked: AtomicUsize::new(0),
         next: 0,
@@ -3168,6 +3228,73 @@ mod tests {
         .lock()
         .unwrap()
         .insert(name.into(), (mode, verdict));
+      self
+    }
+
+    /// The same photo, written out a second time: a different file, the same
+    /// pixels, so the content hash tells the two apart and the perceptual one
+    /// cannot. That is `dup_near`, and this fixture is a `dup=0` — the edge of it.
+    ///
+    /// Deliberately *not* entered in the verdict table: a duplicate is never asked
+    /// about, so if dedup ever failed to catch this the judge would answer for the
+    /// photo it was copied from and `dup_near` would fall to zero saying so.
+    ///
+    /// `d=0` is worth having precisely because it is zero. A near-duplicate's whole
+    /// record is one `d=` field on the keeper, and a reader that tested it as
+    /// `dist != 0` instead of `dist.is_some()` would file this photo as an exact
+    /// duplicate on the way back out of a JPEG that had to be re-read anyway.
+    ///
+    /// Same pixels, not a nudged picture, for a reason measured rather than guessed:
+    /// a 96px gradient puts all its energy in one or two DCT coefficients and leaves
+    /// the other sixty-two to be settled by the encoder's rounding, so *any* change to
+    /// the frame — re-quantising it at another quality, shifting it, brightening it —
+    /// moves the hash 10 to 18 bits, further than two unrelated fixture photos are
+    /// required to be. Adding a subject to fix that makes two of the ten modes hash
+    /// alike. On this generator the only stable near-duplicate is one that differs at
+    /// the file level, which is a real thing that happens to real photos: the same
+    /// frame exported twice, or padded by a transfer that was not told to be quiet.
+    fn same_photo(&mut self, name: &str, of: &str) -> &mut Self {
+      let bytes = std::fs::read(self.fx.s.join(of)).unwrap();
+      let mut again = bytes.clone();
+      // A well-formed JPEG comment, past the end-of-image marker where every decoder
+      // stops reading: the file has to differ for the content hash's sake, and the
+      // pixels must not, and this is the only place either is guaranteed. The length
+      // counts itself, so `00 06` carries the four bytes after it.
+      again.extend_from_slice(b"\xff\xfe\x00\x06edit");
+      let (one, two) = (
+        image::load_from_memory(&bytes)
+          .expect("a fixture photo")
+          .to_rgb8(),
+        image::load_from_memory(&again)
+          .expect("a second file holding a fixture photo")
+          .to_rgb8(),
+      );
+      assert_ne!(
+        again, bytes,
+        "{name} is byte-identical to {of}, so rule 1 would file it as an \
+         exact duplicate and this scenario would silently not be testing dedup"
+      );
+      assert_eq!(
+        phash::phash(&one),
+        phash::phash(&two),
+        "{name} no longer decodes to {of}, so it is a near-duplicate of \
+         nothing and the fixture above is what changed"
+      );
+      std::fs::write(self.fx.s.join(name), again).unwrap();
+      self
+    }
+
+    /// A source this build cannot decode: a RAW in a build without the feature.
+    ///
+    /// It is a *photo* as far as the walk is concerned and an error as far as the
+    /// pipeline is, which is the only way to test that a file nobody can read costs
+    /// a run one row and nothing else — no encode, no model call, no stop.
+    fn undecodable(&mut self, name: &str) -> &mut Self {
+      std::fs::write(
+        self.fx.s.join(name),
+        b"a RAW file wearing an extension",
+      )
+      .unwrap();
       self
     }
 
@@ -3239,6 +3366,26 @@ mod tests {
     /// How many photos reached the model, across every run of this scenario.
     fn asked(&self) -> usize {
       self.asked.load(Ordering::Relaxed)
+    }
+
+    /// The `mode` one of this scenario's photos carries — the only identity a fake
+    /// model can see.
+    ///
+    /// Provenance comes off before a photo reaches a model, so the pixels are the
+    /// sole way a fixture can say which photo this is, and a caption that cannot name
+    /// its own photo proves nothing about which file it landed in.
+    ///
+    /// A number rather than a name, because a name is not available: a copy and the
+    /// photo it was copied from *are* the same photo, and a writer handed either file
+    /// could no more tell them apart than a real model could.
+    fn mode(&self, name: &str) -> u8 {
+      self
+        .photos
+        .lock()
+        .unwrap()
+        .get(name)
+        .unwrap_or_else(|| panic!("no photo {name} in this scenario"))
+        .0
     }
 
     /// The manifest's row for one photo, as written.

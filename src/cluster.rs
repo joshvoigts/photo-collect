@@ -242,9 +242,18 @@ pub fn refresh(
       pass.unchanged += 1;
       continue;
     }
-    if !write(path, names.lines, seed) {
+    let Some(bytes) = write(path, names.lines, seed) else {
       pass.left_alone += 1;
       continue;
+    };
+    // The file just changed size, and the row's `out_bytes` is a claim about
+    // it: leave it stale and a `rebuild` reads the keeper off disk and hands
+    // back a row that disagrees with the library it replaced.
+    if let Err(error) = manifest.set_out_bytes(keeper, bytes) {
+      eprintln!(
+        "wrote the cluster into {out} but could not record its size \
+         against {keeper}: {error:#}"
+      );
     }
     pass.stamped += 1;
   }
@@ -532,21 +541,22 @@ fn field(line: &mut String, key: &str, value: &str) {
 /// Put the list into the keeper, through the same splice that wrote the file in the
 /// first place and the same `.part` rename that replaces a caption.
 ///
-/// `false` when the file could not be read whole or written at all, after saying so
-/// once: one keeper a share dropped is not a reason to abandon the four hundred
-/// clusters this run still has to write, and it is not a reason to write over a file
-/// whose contents nobody has seen, either.
+/// `Some` is the size the keeper is now, which the caller owes the row; `None` when
+/// the file could not be read whole or written at all, after saying so once: one
+/// keeper a share dropped is not a reason to abandon the four hundred clusters this
+/// run still has to write, and it is not a reason to write over a file whose
+/// contents nobody has seen, either.
 fn write(
   path: &Path,
   lines: Vec<String>,
   seed: Option<Seed>,
-) -> bool {
+) -> Option<i64> {
   let out = path.display();
   let jpeg = match std::fs::read(path) {
     Ok(jpeg) => jpeg,
     Err(error) => {
       eprintln!("could not read {out} to restamp it: {error}");
-      return false;
+      return None;
     }
   };
   let stamp = |prov: &mut provenance::Provenance| {
@@ -560,7 +570,7 @@ fn write(
     Ok(stamped) => stamped,
     Err(error) => {
       eprintln!("could not build the cluster for {out}: {error:#}");
-      return false;
+      return None;
     }
   };
   if !rest.merged {
@@ -577,11 +587,12 @@ fn write(
       provenance::omitted(&rest.dropped)
     );
   }
+  let bytes = stamped.len() as i64;
   if let Err(error) = provenance::write_stamped(path, &stamped) {
     eprintln!("could not write the cluster into {out}: {error:#}");
-    return false;
+    return None;
   }
-  true
+  Some(bytes)
 }
 
 #[cfg(test)]

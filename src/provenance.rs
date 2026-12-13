@@ -1276,6 +1276,7 @@ pub fn retitle(
   write_stamped(path, &stamped)?;
   Ok(Retitled {
     wrote: true,
+    bytes: Some(stamped.len() as i64),
     dropped: rest.dropped,
   })
 }
@@ -1285,6 +1286,13 @@ pub fn retitle(
 pub struct Retitled {
   /// Whether the file was rewritten at all.
   pub wrote: bool,
+  /// The keeper's size, when it changed: the row's `out_bytes` is a claim about this
+  /// exact file, and a longer path makes a longer packet. The writer knows the number,
+  /// so this goes out with the bytes rather than being read back off the disk — the
+  /// same shape `cluster::write` and `describe_one` hand back, which is what keeps
+  /// "how big is the file I just wrote" one expression across the four passes that
+  /// rewrite a finished JPEG.
+  pub bytes: Option<i64>,
   /// Fields that no longer fit once the new identity went in. Written rather than
   /// hidden: the photo still exists and still routes the same, but the packet is
   /// shorter than the manifest, and `check` is the only other thing that could say so.
