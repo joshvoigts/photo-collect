@@ -103,8 +103,9 @@ enum Cmd {
     /// The flag for a manifest you have stopped trusting: every entry is a source
     /// path a JPEG named about itself, so the run cannot be steered by a database
     /// that has gone wrong. Files whose packets cannot name a source — a `none`
-    /// library, or a `dir=` digest with nothing mounted to resolve it — are counted
-    /// and left out, which is what the printed number is for.
+    /// library, or a `dir=` digest with nothing mounted to resolve it — are still
+    /// indexed, under the placeholder key they resolve to, and the printed number
+    /// says how many stand in for themselves.
     #[arg(long)]
     from_files: bool,
     /// Report what would be processed without touching anything
