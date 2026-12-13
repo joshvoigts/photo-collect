@@ -450,6 +450,11 @@ fn names_for(
 /// takes the rest of the line. That is what lets `dup=<sha>;name=one;two=three.jpg`
 /// come back out whole, which is what the byte-compare that keeps this pass quiet
 /// rests on.
+///
+/// The identity may also be absent entirely, which is the `none` form — and that is
+/// why the sha leads: with no path and no basename the content hash is the whole
+/// handle, and matching a source back to this file is exactly what a duplicate's name
+/// is for.
 fn name(
   form: IdentityForm,
   salt: &str,
@@ -459,16 +464,14 @@ fn name(
   if let Some(dist) = member.near_dist {
     field(&mut line, "d", &dist.to_string());
   }
-  match form.identity(salt, Path::new(&member.src_path)) {
-    Identity::Plain(path) => field(&mut line, "src", &path),
-    Identity::Name { dir, name } => {
-      field(&mut line, "dir", &dir);
-      field(&mut line, "name", &name);
-    }
-    // The `none` form, which is why the sha leads: with no path and no basename the
-    // content hash is the whole handle, and matching a source back to this file is
-    // exactly what a duplicate's name is for.
-    Identity::Content => {}
+  // The same spelling `decisions.tsv` uses, so one source is spelled one way
+  // everywhere this tool writes text about it — and so that [`parse_name`], which
+  // reads it back, has one writer to be the inverse of rather than two.
+  let identity =
+    form.identity(salt, Path::new(&member.src_path)).record();
+  if !identity.is_empty() {
+    line.push(';');
+    line.push_str(&identity);
   }
   (!line.contains('\n')).then_some(line)
 }

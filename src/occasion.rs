@@ -29,15 +29,7 @@ use crate::manifest::{Manifest, Session, SessionText};
 use crate::model::{Prompt, Writer};
 use crate::naming;
 use anyhow::{anyhow, bail, Result};
-use std::cmp::Reverse;
 use std::collections::HashMap;
-
-/// Offsets from UTC are whole hours or fractions of a quarter-hour (India is
-/// +5:30, Nepal +5:45), so the difference between an EXIF stamp and the same
-/// moment's mtime is bucketed in quarter-hours: fine enough for every zone
-/// actually in use, coarse enough that the few seconds of drift between a
-/// shutter and a file write cannot move a photo into another bucket.
-const QUARTER_HOURS: i64 = 15 * 60;
 
 /// One placed photo as the grouper sees it. Everything is read off the row —
 /// including which clock the timestamp came from, so no column has to record it.
@@ -51,8 +43,9 @@ struct Point<'a> {
   taken_at: &'a str,
   /// `taken_at` read as if it were UTC. `None` when it will not parse.
   raw: Option<i64>,
-  /// The source file's mtime in seconds, which is UTC by construction.
-  mtime: i64,
+  /// The source file's mtime, UTC by construction: the other half of what
+  /// [`naming::offset`] measures and the whole position of a photo with no EXIF.
+  mtime_ns: i64,
   /// True when `taken_at` is exactly what the mtime fallback would have written.
   /// That equality is how a row admits it has no EXIF — and so how the library's
   /// offset can be measured against rows that do.
@@ -65,12 +58,11 @@ impl<'a> Point<'a> {
     taken_at: &'a str,
     mtime_ns: i64,
   ) -> Self {
-    let mtime = mtime_ns.div_euclid(1_000_000_000);
     Self {
       src_path,
       taken_at,
       raw: naming::epoch_from_taken_at(taken_at),
-      mtime,
+      mtime_ns,
       from_mtime: naming::from_fallback(taken_at, mtime_ns),
     }
   }
@@ -79,62 +71,11 @@ impl<'a> Point<'a> {
   /// pulled back to UTC by the library's offset, everything else already there.
   fn at(&self, offset: i64) -> Option<i64> {
     if self.from_mtime {
-      Some(self.mtime)
+      Some(self.mtime_ns.div_euclid(naming::NANOS))
     } else {
       self.raw.map(|raw| raw - offset)
     }
   }
-}
-
-/// The library's offset between EXIF stamps and file mtimes: the most common
-/// difference between the two, in quarter-hours.
-///
-/// EXIF stamps are local and the mtime fallback is UTC, so one afternoon
-/// photographed both ways reads as two days — which is the rough edge this
-/// exists to remove. The base is already in the rows: a photo whose `taken_at`
-/// is *not* the mtime fallback came from EXIF, and `taken_at - mtime` is that
-/// camera's offset from UTC plus a few seconds of drift the bucketing absorbs.
-/// The mode over a library is the library's own answer, so no timezone database
-/// ships and no field records what can be measured.
-///
-/// Returns the offset and how many photos agreed. Zero agreement means nothing
-/// here has EXIF, and there is nothing to correct.
-///
-/// A library spanning a daylight-savings boundary has two peaks an hour apart and
-/// the vote can only pick one. Survivable rather than solved: a whole season
-/// moves together, so the sessions inside it stay whole, and the lost hour only
-/// bites where a photo positioned by its mtime sits within an hour of a gap limit.
-fn exif_offset(points: &[Point<'_>]) -> (i64, usize) {
-  let mut buckets: HashMap<i64, usize> = HashMap::new();
-  for p in points {
-    // `mtime > 0`: a source that could not be stat'd carries no information
-    // about a clock. A photo whose mtime was rewritten by a copy does carry a
-    // difference, but it is a story about the copy, not about the timezone —
-    // and it cannot win a vote against the thousands that were never moved.
-    if p.from_mtime || p.mtime <= 0 {
-      continue;
-    }
-    let Some(raw) = p.raw else { continue };
-    // Rounded, not floored: EXIF is truncated to the second and a copy's mtime
-    // is written later than the shutter, so the differences cluster just
-    // *under* the true offset and flooring them would shift the library by 15
-    // minutes.
-    let bucket =
-      (raw - p.mtime + QUARTER_HOURS / 2).div_euclid(QUARTER_HOURS);
-    *buckets.entry(bucket).or_default() += 1;
-  }
-  // A total order, so the same library settles the same way every run: the more
-  // common bucket, then the smaller skew, then the lower offset. Without that
-  // last step a library split exactly evenly between, say, +5h and -5h would be
-  // decided by `HashMap` iteration order, which changes between runs and would
-  // quietly regroup the whole library each time.
-  let (bucket, agreed) = buckets
-    .into_iter()
-    .max_by_key(|(bucket, n)| {
-      (*n, Reverse(bucket.abs()), Reverse(*bucket))
-    })
-    .unwrap_or((0, 0));
-  (bucket * QUARTER_HOURS, agreed)
 }
 
 /// Split into sessions: photos no further apart than `gap_hours`, in runs of at
@@ -233,7 +174,8 @@ pub fn refresh(
     .filter(|r| r.placed)
     .map(|r| Point::new(&r.src_path, &r.taken_at, r.mtime_ns))
     .collect();
-  let (offset, agreed) = exif_offset(&points);
+  let (offset, agreed) =
+    naming::offset(points.iter().map(|p| (p.taken_at, p.mtime_ns)));
   let sessions = group(&points, offset, cfg);
 
   let mut owner: HashMap<&str, &str> = HashMap::new();
@@ -941,7 +883,7 @@ mod tests {
     (
       src.into(),
       naming::taken_at(&naming::stamp_from_epoch(utc)),
-      utc * 1_000_000_000,
+      utc * naming::NANOS,
     )
   }
 
@@ -956,12 +898,20 @@ mod tests {
     (
       src.into(),
       naming::taken_at(&naming::stamp_from_epoch(utc + tz)),
-      (utc + drift) * 1_000_000_000,
+      (utc + drift) * naming::NANOS,
     )
   }
 
   fn to_points(rows: &[(String, String, i64)]) -> Vec<Point<'_>> {
     rows.iter().map(|(s, t, m)| Point::new(s, t, *m)).collect()
+  }
+
+  /// The clock vote over the rows a test built — the same call `refresh` makes,
+  /// on the two stamps a row carries rather than on anything this module adds.
+  fn offset_of(rows: &[(String, String, i64)]) -> (i64, usize) {
+    naming::offset(
+      rows.iter().map(|(_, taken, ns)| (taken.as_str(), *ns)),
+    )
   }
 
   fn place(
@@ -1265,8 +1215,8 @@ mod tests {
     rows.push(shot("/p/print1.jpg", b + 2700));
     rows.push(shot("/p/print2.jpg", b + 3120));
 
+    let (offset, agreed) = offset_of(&rows);
     let pts = to_points(&rows);
-    let (offset, agreed) = exif_offset(&pts);
     assert_eq!(
       (offset, agreed),
       (tz, 5),
@@ -1322,8 +1272,8 @@ mod tests {
     rows.push(exif_shot("/p/copied-exif.jpg", b, tz, copied));
     rows.push(shot("/p/copied-plain.jpg", b + copied));
 
+    let (offset, agreed) = offset_of(&rows);
     let pts = to_points(&rows);
-    let (offset, agreed) = exif_offset(&pts);
     assert_eq!(
       (offset, agreed),
       (tz, 5),
@@ -1341,24 +1291,6 @@ mod tests {
       .1
       .iter()
       .any(|s| *s == "/p/copied-plain.jpg"));
-  }
-
-  /// A library split exactly evenly between two offsets has no majority to find,
-  /// and still has to settle the same way twice: `HashMap` iteration order is not
-  /// an answer, and a flip-flopping offset regroups the whole library each run.
-  #[test]
-  fn an_evenly_split_library_still_picks_one_offset() {
-    let b = base();
-    let rows = vec![
-      exif_shot("/p/plus.jpg", b, 5 * HOUR, 1),
-      exif_shot("/p/minus.jpg", b, -5 * HOUR, 1),
-    ];
-    let pts = to_points(&rows);
-    assert_eq!(
-      exif_offset(&pts),
-      (-5 * HOUR, 1),
-      "same skew either way, so the tie goes to the lower offset"
-    );
   }
 
   /// `upsert` clears `occasion_id` — it just rewrote the `taken_at` the session is

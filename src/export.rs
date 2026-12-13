@@ -35,7 +35,7 @@ use crate::decide::{self, Answers, Criteria, Decision};
 use crate::dirs::Dirs;
 use crate::manifest::{DecisionRow, Manifest, SessionLabel, Status};
 use crate::naming;
-use crate::provenance::{self, Identity, IdentityForm};
+use crate::provenance::{self, IdentityForm};
 use anyhow::{Context, Error, Result};
 use std::fs::File;
 use std::io::ErrorKind;
@@ -309,32 +309,27 @@ fn header(columns: &str) -> String {
   )
 }
 
-/// Where a source came from, in whichever form `[output] identity` says *this
-/// render* uses, spelled exactly as it would be spelled inside a JPEG.
+/// Where a source came from, in whichever form `[output] identity` says *this*
+/// render uses.
 ///
 /// The export follows config where a file follows its own packet, and the asymmetry
 /// is the point: a JPEG has a packet to be asked, and an exclusion has no JPEG at
-/// all. So this is the one place config decides a rendering rather than a write, and
-/// it is why the prefixes stay in — `src=` and `dir=` say which form a given line is
-/// in without anyone having to know what config said when it was written.
+/// all. So this is the one place config decides a rendering rather than a write.
 ///
-/// Which also means `none` really does leave a sha and a phash and nothing else:
-/// perfect for matching a source again, useless for remembering it. That is the
-/// mode's named cost and it applies here for the same reason it applies in the
-/// packet — this file sits beside `exclude/`, and a list of what you excluded is the
-/// most sensitive artifact in the tree rather than the least.
+/// The spelling is not this function's to own:
+/// [`provenance::Identity::record`] holds it, so `rebuild` reads back exactly what
+/// `decisions.tsv` says and one `grep` for `src=` or `dir=` serves both this file and
+/// a JPEG. Which is also why `none` really does leave a sha and a phash and nothing
+/// else — perfect for matching a source again, useless for remembering it. That is the
+/// mode's named cost and it applies here for the same reason it applies in the packet:
+/// this file sits beside `exclude/`, and a list of what you excluded is the most
+/// sensitive artifact in the tree rather than the least.
 fn identity_of(
   form: IdentityForm,
   salt: &str,
   row: &DecisionRow,
 ) -> String {
-  match form.identity(salt, Path::new(&row.src_path)) {
-    Identity::Plain(path) => format!("src={path}"),
-    Identity::Name { dir, name } => {
-      format!("dir={dir};name={name}")
-    }
-    Identity::Content => String::new(),
-  }
+  form.identity(salt, Path::new(&row.src_path)).record()
 }
 
 /// Why this photo is out of the library, in the one column that has to hold the

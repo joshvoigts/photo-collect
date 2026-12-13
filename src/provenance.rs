@@ -1327,7 +1327,12 @@ impl Identity {
   /// This is step 6's other direction: a directory digest resolving to a real path
   /// "without reading a single file", because the digest was computed over the
   /// spelled-out directory and the caller is standing in it.
-  pub fn source(
+  ///
+  /// Private, with [`Identity::row_key`] the one public way to key a photo: resolving
+  /// an identity and falling back when it will not resolve is one decision, and a
+  /// caller that reaches the first half on its own has to answer the second one
+  /// itself, two readers apart.
+  fn source(
     &self,
     dirs: &HashMap<String, PathBuf>,
   ) -> Option<String> {
@@ -1353,9 +1358,10 @@ impl Identity {
   ///
   /// `sha` is the fallback for the `none` form, which says nothing about where a
   /// photo came from: identity is content only, so content is what the key holds.
-  /// `None` only for a `plain` identity, which always resolves and so never needs
-  /// one.
-  pub fn pending(&self, sha: Option<&str>) -> Option<String> {
+  /// `None` for a `plain` identity, which always resolves and so never needs one, and
+  /// for a content identity with no hash — the case [`Identity::row_key`] hands to
+  /// the caller.
+  fn pending(&self, sha: Option<&str>) -> Option<String> {
     match self {
       Identity::Plain(_) => None,
       Identity::Name { dir, name } if name.is_empty() => {
@@ -1369,22 +1375,92 @@ impl Identity {
       }
     }
   }
+
+  /// The key a manifest row is written under for a photo this identity describes: the
+  /// source path when something resolves one, and the placeholder `pending` spells
+  /// when nothing does.
+  ///
+  /// Every reader of a library keys through here rather than calling `source` and
+  /// `pending` itself, because those two are one decision — the JPEG and the
+  /// `decisions.tsv` line written about the same photo have to fall back the same way
+  /// or the two never meet, and a rebuild reports one photo twice under two keys.
+  ///
+  /// `None` is the one photo neither half can name: no path, no digest, no content
+  /// hash. What that costs is spelled by the caller's last handle on it —
+  /// [`pending_out`] for a JPEG, [`pending_record`] for a record line — which is the
+  /// only difference between the two readers left.
+  pub fn row_key(
+    &self,
+    sha: Option<&str>,
+    dirs: &HashMap<String, PathBuf>,
+  ) -> Option<String> {
+    self.source(dirs).or_else(|| self.pending(sha))
+  }
+
+  /// Where the source came from, spelled for a *record* rather than for a packet:
+  /// one `;`-joined cell that says which form it is in — `src=<path>`, or `dir=` and
+  /// `name=` — and nothing at all for the `none` form.
+  ///
+  /// [`parse_identity`], immediately below, is its inverse, and the two are the whole
+  /// codec of the `identity` column of `decisions.tsv` and of the tail of a `dup=`
+  /// line. Three passes meet on that text: [`crate::export`] writes it for a record,
+  /// [`crate::cluster`] writes it for a keeper's duplicates, and [`crate::rebuild`]
+  /// reads both — the second through [`crate::cluster::parse_name`]. A drift between
+  /// the writer and the reader is the worst kind of bug this tool has: it is invisible
+  /// until the manifest is gone, it costs the exclusions in the record rather than
+  /// erroring, and it reports success the whole way. So the spelling lives beside the
+  /// keys, where the three forms are one `match` rather than three.
+  pub fn record(&self) -> String {
+    match self {
+      Identity::Plain(path) => format!("src={path}"),
+      Identity::Name { dir, name } => {
+        format!("dir={dir};name={name}")
+      }
+      // `none` claims nothing about where a photo came from, and an empty cell says
+      // that rather than a zero or an "unknown" that reads like a value.
+      Identity::Content => String::new(),
+    }
+  }
+}
+
+/// The placeholder for a JPEG that names nothing at all: `#out=<its own file name>`.
+///
+/// A packet with no path, no digest and no content hash is a file that cannot say
+/// where it came from *or* what it is, so the last thing that can make its row unique
+/// is the file it was read out of — which at least keeps two such photos apart.
+/// [`crate::rebuild`] is the only reader that meets one, and only for a file stamped
+/// by a `none` build that had no sha to write.
+pub fn pending_out(jpeg: &str) -> String {
+  format!("{PENDING}out={jpeg}")
+}
+
+/// The placeholder for a `decisions.tsv` line that names nothing at all: `#tsv`.
+///
+/// The record-side twin of [`pending_out`], with no file name to borrow: a photo that
+/// failed before decoding carries no hashes, and in a `none` library its identity cell
+/// is empty too. Every such line therefore shares one key, so a rebuild writes the
+/// first and drops the rest — and says so as it goes, the way it says so when two
+/// files claim one photo, because a failure with neither a hash nor an identity is a
+/// row nothing can tell apart from another, least of all itself.
+pub fn pending_record() -> String {
+  format!("{PENDING}tsv")
 }
 
 /// An identity read back out of its `;`-joined spelling: `src=<path>`, or
 /// `dir=<digest>` and `name=<basename>`.
 ///
-/// The same two spellings the packet writes, which is what makes this worth one
-/// function rather than two: a `dup=` line's tail and a `decisions.tsv` identity cell
-/// are the same text, and a reader that drifts from the writer would quietly stop
-/// matching its own files. The `d=<hamming>` field a cluster line carries is ignored
-/// here — it is the distance, not the identity — and so is any key this build does
-/// not know.
+/// [`Identity::record`] is the writer, and the two spellings this reads — a `dup=`
+/// line's tail and a `decisions.tsv` identity cell — are the same text, which is what
+/// makes this worth one function rather than two: a reader that drifts from the writer
+/// would quietly stop matching its own files. The `d=<hamming>` field a cluster line
+/// carries is ignored here — it is the distance, not the identity — and so is any key
+/// this build does not know.
 ///
-/// `None` when the text names nothing at all, which is the `none` form and not a
-/// parse failure. A basename containing `;` is the one input that does not survive
-/// the round trip; the writer has the same limit, so a file and a record built from
-/// it are wrong the same way rather than differently.
+/// Text that names nothing at all comes back as [`Identity::Content`], which is the
+/// `none` form and not a parse failure: nothing here may turn a value it does not
+/// recognise into a claim. A basename containing `;` is the one input that does not
+/// survive the round trip; the writer has the same limit, so a file and a record built
+/// from it are wrong the same way rather than differently.
 pub fn parse_identity(text: &str) -> Identity {
   if let Some(path) = text.strip_prefix("src=") {
     return Identity::Plain(path.to_string());
@@ -2525,7 +2601,8 @@ mod tests {
     let salt = "0123456789abcdef0123456789abcdef";
     let file = Path::new("/photos/source-b/Pictures/IMG_1234.HEIC");
     let name = IdentityForm::Name.identity(salt, file);
-    let key = name.pending(Some("ab12")).unwrap();
+    // Nothing mounted, so the digest is the whole key.
+    let key = name.row_key(Some("ab12"), &HashMap::new()).unwrap();
     assert!(is_pending(&key), "{key}");
     assert!(key.starts_with("#dir="), "{key}");
     // A path-shaped key would let `mark_gone` retire a row under a root it was never
@@ -2539,18 +2616,24 @@ mod tests {
 
     // The `none` form falls back to content, which is all it has.
     assert_eq!(
-      Identity::Content.pending(Some("ab12")).as_deref(),
+      Identity::Content
+        .row_key(Some("ab12"), &HashMap::new())
+        .as_deref(),
       Some("#sha=ab12")
     );
     assert_eq!(
-      Identity::Content.pending(None),
+      Identity::Content.row_key(None, &HashMap::new()),
       None,
-      "no path and no hash is nothing to key by, and inventing one is worse"
+      "no path and no hash is nothing to key by, which is what the two \
+       last-resort spellings exist to name"
     );
-    // `plain` always resolves, so it never needs one.
+    // `plain` always resolves, so it never needs a placeholder and never needs a
+    // map to resolve against.
     assert_eq!(
-      Identity::Plain("/mnt/share/a.jpg".into()).pending(None),
-      None
+      Identity::Plain("/mnt/share/a.jpg".into())
+        .row_key(None, &HashMap::new())
+        .as_deref(),
+      Some("/mnt/share/a.jpg")
     );
   }
 
@@ -2567,19 +2650,15 @@ mod tests {
       let file = Path::new(path);
       for form in [IdentityForm::Plain, IdentityForm::Name] {
         let want = form.identity(salt, file);
-        let cell = match &want {
-          Identity::Plain(p) => format!("src={p}"),
-          Identity::Name { dir, name } => {
-            format!("dir={dir};name={name}")
-          }
-          Identity::Content => unreachable!(),
-        };
-        assert_eq!(parse_identity(&cell), want, "{cell}");
+        assert_eq!(parse_identity(&want.record()), want);
       }
     }
     // The `none` form's empty cell, and the `d=<hamming>` field a cluster line
     // carries, which is a distance and not part of the identity.
-    assert_eq!(parse_identity(""), Identity::Content);
+    assert_eq!(
+      parse_identity(&Identity::Content.record()),
+      Identity::Content
+    );
     assert_eq!(
       parse_identity("d=3;dir=aaaa;name=b.jpg"),
       Identity::Name {

@@ -156,9 +156,11 @@ pub struct Report {
   /// that wrote an empty manifest over a real library is the outcome this plan is not
   /// allowed to produce.
   pub unreadable: usize,
-  /// Rows whose source the files could not name — a `dir=` digest with no mounted tree
-  /// to resolve it, or the `none` form — keyed by a [`provenance`] placeholder and
-  /// waiting for the run that has the share mounted.
+  /// Rows *written* under a [`provenance`] placeholder because the files could not
+  /// name their source — a `dir=` digest with no mounted tree to resolve it, or the
+  /// `none` form — waiting for the run that has the share mounted. Rows written, not
+  /// lines read: the remedy printed beside this count only applies to a row that
+  /// exists.
   pub unnamed: usize,
   /// Session labels restored out of `occasions.tsv`.
   pub labels: usize,
@@ -278,7 +280,6 @@ pub fn run(
 
   for found in &read.found {
     let (src, unnamed) = source_of(&found.prov, &digests, &found.out);
-    report.unnamed += usize::from(unnamed);
     if !written.insert(src.clone()) {
       eprintln!(
         "two files claim {src}, so {} is left out of the rebuilt manifest: \
@@ -288,6 +289,13 @@ pub fn run(
       );
       continue;
     }
+    // Counted *after* the insert, here and in the residue loop: the report prints
+    // what the rebuilt library carries, not what the files and the record were
+    // handed. A photo refused a row is reported where it was refused, and the
+    // keepers, excluded and errored counts already follow this rule by being taken
+    // off the folder a written row came from. `labels` at the end of `run` is the
+    // same decision.
+    report.unnamed += usize::from(unnamed);
     if let Some(sha) = found.prov.sha256.as_deref() {
       shas.insert(sha.to_string());
     }
@@ -322,12 +330,27 @@ pub fn run(
       continue;
     }
     let identity = provenance::parse_identity(&line.identity);
-    let (src, unnamed) =
-      pending_key(&identity, line.sha256.as_deref(), &digests);
-    report.unnamed += usize::from(unnamed);
+    let (src, unnamed) = key_of(
+      &identity,
+      line.sha256.as_deref(),
+      &digests,
+      provenance::pending_record,
+    );
     if !written.insert(src.clone()) {
+      // The only key two record lines can share is `#tsv` — a failure with no
+      // content hash in a `none` library — and nothing distinguishes the lines
+      // that spell it, so one of them is unrecoverable. Said out loud, the way a
+      // keeper that cannot get its row is, rather than left to a count that
+      // prints fine.
+      eprintln!(
+        "two decisions name the same photo and one row is rebuilt for {src}: \
+         a failure with no hash and no identity in a `none` library cannot be \
+         told apart from another"
+      );
       continue;
     }
+    // After the insert, as in the keepers' loop above.
+    report.unnamed += usize::from(unnamed);
     write_row(
       &manifest,
       &Record {
@@ -698,34 +721,41 @@ fn reasons(
     .filter_map(|line| {
       let reason = line.reason.clone()?;
       let identity = provenance::parse_identity(&line.identity);
-      let (key, _) =
-        pending_key(&identity, line.sha256.as_deref(), digests);
+      let (key, _) = key_of(
+        &identity,
+        line.sha256.as_deref(),
+        digests,
+        provenance::pending_record,
+      );
       Some((key, reason))
     })
     .collect()
 }
 
-/// The key a record line names: its source if a mounted tree resolves it, and the
-/// placeholder it falls back to otherwise.
+/// The key a row is written under, and whether that had to be a placeholder.
 ///
-/// [`source_of`]'s twin on the record side of the same decision. The two have to fall
-/// back the same way or the JPEG and the line written about one photo never meet, which
-/// is how a rebuild ends up reporting the same photo twice — once from its file and once
-/// from the record — under two keys.
-fn pending_key(
+/// One function for both readers of a library: [`source_of`], which keys a photo off
+/// its own JPEG, and [`reasons`], which keys a `decisions.tsv` line. They have to fall
+/// back the same way or the JPEG and the line written about one photo never meet,
+/// which is how a rebuild ends up reporting the same photo twice — once from its file
+/// and once from the record — under two keys.
+///
+/// So the only thing a caller may choose is its *last* resort, and even that is
+/// spelled by `provenance`: `#out=<file>` for a photo whose JPEG is the only handle on
+/// it, `#tsv` for a record line with nothing in it at all. `row_key` itself is the
+/// resolution — path, then placeholder — and lives with the identities it reads.
+fn key_of(
   identity: &provenance::Identity,
   sha: Option<&str>,
   digests: &HashMap<String, PathBuf>,
+  last: impl FnOnce() -> String,
 ) -> (String, bool) {
-  if let Some(path) = identity.source(digests) {
-    return (path, false);
-  }
-  (
-    identity
-      .pending(sha)
-      .unwrap_or_else(|| format!("{}tsv", provenance::PENDING)),
-    true,
-  )
+  let key = identity.row_key(sha, digests).unwrap_or_else(last);
+  // "was not where the row said" and "is a placeholder" are the same fact here: a
+  // key that did not resolve is spelled as one, so the flag is read off the result
+  // rather than tracked alongside it.
+  let unnamed = provenance::is_pending(&key);
+  (key, unnamed)
 }
 
 /// The rows for the sources this keeper says it stands in for.
@@ -760,14 +790,11 @@ fn stamp_duplicates(
       // there is nothing to write and nothing to guess at.
       continue;
     };
-    let src = match named.identity.source(digests) {
-      Some(path) => path,
-      None => match named.identity.pending(Some(&named.sha)) {
-        Some(pending) => pending,
-        // A name with no identity and no sha is not a name. The writer cannot make
-        // one; a hand-edited packet might.
-        None => continue,
-      },
+    let Some(src) = named.identity.row_key(Some(&named.sha), digests)
+    else {
+      // A name with no identity and no sha is not a name. The writer cannot make
+      // one; a hand-edited packet might.
+      continue;
     };
     if !written.insert(src.clone()) {
       // Already a row — including the case of a duplicate whose own keeper JPEG
@@ -800,22 +827,15 @@ fn source_of(
   digests: &HashMap<String, PathBuf>,
   out: &Path,
 ) -> (String, bool) {
-  if let Some(path) = prov.identity.source(digests) {
-    return (path, false);
-  }
-  let key = prov
-    .identity
-    .pending(prov.sha256.as_deref())
-    .unwrap_or_else(|| {
-      // A file that names no path, no digest, and no content hash. The last thing
-      // that can make a row unique is the JPEG it came from.
-      let name = out
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-      format!("{}out={name}", provenance::PENDING)
-    });
-  (key, true)
+  key_of(&prov.identity, prov.sha256.as_deref(), digests, || {
+    // A file that names no path, no digest, and no content hash: the last thing
+    // that can make a row unique is the JPEG it came from.
+    let name = out
+      .file_name()
+      .map(|n| n.to_string_lossy().into_owned())
+      .unwrap_or_default();
+    provenance::pending_out(&name)
+  })
 }
 
 /// Move the database this rebuild replaces aside, and put the new one in its place.
@@ -876,6 +896,7 @@ mod tests {
   use crate::config::{Paths, Workers};
   use crate::manifest::Listing;
   use crate::pipeline::{self, Captions, Options};
+  use crate::provenance::IdentityForm;
   use image::codecs::jpeg::JpegEncoder;
   use image::RgbImage;
   use std::sync::atomic::AtomicUsize;
@@ -957,7 +978,12 @@ mod tests {
 
   /// A JPEG whose content depends on `mode`, so distinct modes are distinct photos.
   fn make_jpeg(path: &Path, mode: u8) {
-    let side = 96;
+    make_jpeg_at(path, mode, 96);
+  }
+
+  /// The same at `side` pixels: two sizes is all a test needs to put one photo under
+  /// `[output].min_long_side` and leave its neighbour over it.
+  fn make_jpeg_at(path: &Path, mode: u8, side: u32) {
     let img = RgbImage::from_fn(side, side, |x, y| match mode {
       0 => image::Rgb([((x * 255) / side) as u8, 40, 200]),
       _ => image::Rgb([((y * 255) / side) as u8, 40, 200]),
@@ -980,6 +1006,61 @@ mod tests {
 
   fn statuses(m: &Manifest) -> Vec<(String, i64)> {
     m.stats(0.5).unwrap().by_status
+  }
+
+  /// The row key of every decision the record holds, in the order the record is
+  /// written in. These are the rows a rebuild cannot fake from a JPEG: an exclusion
+  /// or a failure, keyed on its source or on the placeholder standing in for one.
+  fn keys_of(m: &Manifest) -> Vec<String> {
+    m.decisions()
+      .unwrap()
+      .into_iter()
+      .map(|r| r.src_path)
+      .collect()
+  }
+
+  /// How many of those keys admit they do not name a source.
+  fn pending(keys: &[String]) -> usize {
+    keys.iter().filter(|k| provenance::is_pending(k)).count()
+  }
+
+  /// Why each decision in the record says the photo left. A row with nothing to say
+  /// is left out, so the length of this is the count of rows that still name who
+  /// acted — which is the fact a key has to be right for the record to be able to.
+  fn reasons_of(m: &Manifest) -> Vec<String> {
+    m.decisions()
+      .unwrap()
+      .into_iter()
+      .filter_map(|r| r.error.filter(|w| !w.is_empty()))
+      .collect()
+  }
+
+  /// `decisions.tsv` with its last column cut off, as a sorted set of rows.
+  ///
+  /// `recorded` is when the manifest last wrote the row, and a recovery legitimately
+  /// stamps it now for every row it read out of a JPEG. Every other column is a claim
+  /// about the photo and has to survive a manifest's death and resurrection unchanged
+  /// — which, for the `identity` column, is the same claim as "the writer and the
+  /// reader still spell a source the same way".
+  ///
+  /// Sorted because the file's order is the *row key's* order, and a `none` rebuild
+  /// re-keys a library onto content hashes: the same library, in another order. Order
+  /// of its own is `export`'s to test, and does.
+  fn record_columns(path: &Path) -> Vec<String> {
+    let mut lines: Vec<String> = std::fs::read_to_string(path)
+      .unwrap()
+      .lines()
+      // The `#` line naming the build, and the column names.
+      .skip(2)
+      .map(|line| {
+        line
+          .rsplit_once('\t')
+          .map(|(rest, _)| rest.to_string())
+          .unwrap_or_default()
+      })
+      .collect();
+    lines.sort();
+    lines
   }
 
   /// Delete a manifest the way losing one does — database and sidecars.
@@ -1110,6 +1191,251 @@ mod tests {
       std::fs::read(&records).unwrap(),
       tsv,
       "decisions.tsv is byte-identical out of the rebuilt database"
+    );
+  }
+
+  /// Every identity form, written by `export` and read back by `rebuild`, lands on
+  /// the same row key — with the source tree mounted, and with nothing mounted.
+  ///
+  /// A source is written down twice: in the packet inside the JPEG, and in the
+  /// `identity` cell of `decisions.tsv` — in one of three spellings that differ per
+  /// `[output] identity`, and differ again depending on whether a `dir=` digest has a
+  /// tree to resolve against. The two are written by different passes and read by a
+  /// third, which is the drift this plan calls the quietest data loss here: it is
+  /// invisible until the manifest is gone, it loses the exclusions in the record
+  /// rather than erroring, and the rebuild reports success the whole way. So every
+  /// form goes through the same two libraries.
+  ///
+  /// Two photos leave the library, for different reasons, because the *reason* is what
+  /// proves the key matched:
+  ///
+  /// - `small.jpg` is under `[output].min_long_side`, so a rule excluded it and left
+  ///   its JPEG in `exclude/`. `too small: 96x96` lives only in the record, and a
+  ///   rebuild attaches it by looking this row's key up in that file — the one
+  ///   assertion a drifting spelling cannot pass and a rebuild cannot fake.
+  /// - `hand.jpg` was dragged into `exclude/` and then deleted from there, so nothing
+  ///   but its record line says it exists at all. This is what a placeholder key is
+  ///   tested against.
+  ///
+  /// The two rebuilds then agree on every count except the one that says whether the
+  /// sources were mounted, and the next ingest over the mounted share turns every
+  /// placeholder back into a path with nothing re-encoded: the leniency a placeholder
+  /// buys is a loan, and this is the run that pays it.
+  ///
+  /// The one form that does not move between the two runs is its own claim — `plain`'s
+  /// identity *is* a path, so nothing mounted costs it nothing, and `none` says nothing
+  /// about where a photo came from, so a mount buys it nothing. Only `name` changes.
+  #[test]
+  fn every_identity_form_keys_one_photo_the_same_two_ways() {
+    for form in
+      [IdentityForm::Plain, IdentityForm::Name, IdentityForm::None]
+    {
+      let fx = Fixture::new("identity-keys");
+      make_jpeg(&fx.s.join("small.jpg"), 0);
+      make_jpeg_at(&fx.s.join("hand.jpg"), 1, 120);
+      let mut cfg = fx.config();
+      // Between the two photos, so one leaves on a rule and one on a hand.
+      cfg.output.min_long_side = 97;
+      cfg.output.identity = form;
+      pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+
+      // The hand move, applied by the run that notices it; then the file is emptied
+      // out of `exclude/`, which leaves the decision and not the JPEG.
+      let jpeg_of = |name: &str| -> PathBuf {
+        Manifest::open(&fx.db)
+          .unwrap()
+          .outputs()
+          .unwrap()
+          .into_iter()
+          .find(|r| r.src_path.ends_with(name))
+          .and_then(|r| r.out_path)
+          .map(PathBuf::from)
+          .expect("the JPEG the run wrote")
+      };
+      let hand = jpeg_of("hand.jpg");
+      let dragged = fx.exclude.join(hand.file_name().unwrap());
+      std::fs::rename(&hand, &dragged).unwrap();
+      pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+      std::fs::remove_file(&dragged).unwrap();
+      pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+
+      let before = Manifest::open(&fx.db).unwrap();
+      let salt = before.library().unwrap().salt.clone();
+      let rows = statuses(&before);
+      drop(before);
+      let tsv = fx.exclude.parent().unwrap().join(export::DECISIONS);
+      let said = record_columns(&tsv);
+      let sources: Vec<String> = ["hand.jpg", "small.jpg"]
+        .iter()
+        .map(|n| fx.s.join(n).to_string_lossy().into_owned())
+        .collect();
+
+      // `plain` names a source wherever it is read, `none` never does, and `name`
+      // needs a mounted tree to turn its digest into a path: it is the only form
+      // whose keys change between the two runs below.
+      let named = |share: bool| match form {
+        IdentityForm::Plain => true,
+        IdentityForm::Name => share,
+        IdentityForm::None => false,
+      };
+      let checked = |keys: &[String], share: bool, when: &str| {
+        assert_eq!(
+          pending(keys),
+          if named(share) { 0 } else { keys.len() },
+          "{form:?} {when}: {keys:?}"
+        );
+        if named(share) {
+          assert_eq!(keys, sources, "{form:?} {when}");
+        }
+      };
+
+      // Mounted: both rows come back, keyed on their own sources where the form
+      // can name one at all.
+      lose(&fx.db);
+      let mounted = run(&cfg, &fx.db, None, Some(&salt)).unwrap();
+      let after = Manifest::open(&fx.db).unwrap();
+      assert_eq!(statuses(&after), rows, "{form:?}");
+      let keys = keys_of(&after);
+      assert_eq!(
+        mounted.unnamed,
+        pending(&keys),
+        "{form:?}: the report counts the rows actually written, and says \
+         which of them needed a placeholder"
+      );
+      checked(&keys, true, "mounted");
+      let why = reasons_of(&after);
+      assert_eq!(
+        why.len(),
+        2,
+        "{form:?}: every recovered decision still says who acted — a row \
+         whose key missed the record lost its reason: {why:?}"
+      );
+      assert!(
+        why.iter().any(|w| w.starts_with("too small: 96x96")),
+        "{form:?}: the size floor's reason is in no JPEG, so it can only \
+         have arrived by matching this row's key to the record's: {why:?}"
+      );
+
+      // And re-rendering the record out of the rebuilt database says the same
+      // thing as the one the recovery read.
+      export::write(&cfg, &after).unwrap();
+      assert_eq!(
+        record_columns(&tsv),
+        said,
+        "{form:?}: every column survives a manifest's death but the \
+         timestamp of the write that revived it"
+      );
+      drop(after);
+
+      // Nothing mounted: the same library, and the keys of the rows that needed
+      // a tree are placeholders.
+      lose(&fx.db);
+      let blind = Config {
+        paths: Paths {
+          sources: vec![],
+          ..cfg.paths.clone()
+        },
+        ..cfg.clone()
+      };
+      let blind_run = run(&blind, &fx.db, None, Some(&salt)).unwrap();
+      assert_eq!(
+        blind_run.line(),
+        mounted.line(),
+        "the same library either way, and only `unnamed` says which of \
+         these two rebuilds had the sources mounted"
+      );
+      assert_eq!(blind_run.labels, mounted.labels, "{form:?}");
+      let after = Manifest::open(&fx.db).unwrap();
+      assert_eq!(statuses(&after), rows, "{form:?}");
+      let blind_keys = keys_of(&after);
+      assert_eq!(
+        blind_run.unnamed,
+        pending(&blind_keys),
+        "{form:?}: the report counts the rows actually written, and says \
+         which of them needed a placeholder"
+      );
+      checked(&blind_keys, false, "unmounted");
+      // The reason still attaches, even with both sides keyed on a placeholder:
+      // it is the *same* placeholder, which is the whole claim of this test.
+      assert_eq!(reasons_of(&after).len(), 2, "{form:?}");
+      drop(after);
+
+      // The share comes back. Every placeholder becomes a path again — a rename,
+      // paid for by one read and no model call — and no photo is re-encoded or
+      // retired on the way.
+      let again = pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+      assert_eq!(again.errors, 0, "{form:?}");
+      assert_eq!(
+        again.gone, 0,
+        "a placeholder is not a deleted photo"
+      );
+      assert_eq!(again.placed, 0, "{form:?}: nothing was re-encoded");
+      assert_eq!(
+        again.renamed,
+        pending(&blind_keys),
+        "{form:?}: every row left keyed by a placeholder is named again — \
+         a `dir=` digest by the mounted tree, a `#sha=` key by its content \
+         hash, and neither needed a model to do it"
+      );
+      let after = Manifest::open(&fx.db).unwrap();
+      assert_eq!(
+        pending(&keys_of(&after)),
+        0,
+        "{form:?}: every row names its source again"
+      );
+      assert_eq!(statuses(&after), rows, "{form:?}");
+    }
+  }
+
+  /// Two record lines that name nothing at all spell one key, so a rebuild recovers
+  /// one row out of them — and the counts say one, not two.
+  ///
+  /// This is the case [`provenance::pending_record`] exists to name: a model server
+  /// down for an afternoon leaves photos that never got hashed, and `none` records
+  /// nothing about where a photo came from, so to a recovery two such failures are
+  /// one photo. Dropping the second is the quiet kind of loss this whole module is
+  /// written against, and the printed counts are the only place it could show —
+  /// `unnamed` is a to-do, and a to-do that counts a row nobody wrote is a promise to
+  /// fix something that does not exist. The refusal itself is printed as it happens.
+  #[test]
+  fn two_lines_that_name_nothing_recover_as_one_row() {
+    let fx = Fixture::new("tsv-collision");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let mut cfg = fx.config();
+    cfg.output.identity = IdentityForm::None;
+    pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+
+    let m = Manifest::open(&fx.db).unwrap();
+    let salt = m.library().unwrap().salt.clone();
+    // Two failures, spelled exactly as a first attempt that never got as far as
+    // hashing its source leaves them: no hashes at all, and in this identity form
+    // no claim about where the photo came from either.
+    for name in ["down-1.jpg", "down-2.jpg"] {
+      m.upsert(&Record {
+        src_path: fx.s.join(name).to_string_lossy().into_owned(),
+        status: Status::Error,
+        error: Some("the model server was down".into()),
+        ..Default::default()
+      })
+      .unwrap();
+    }
+    export::write(&cfg, &m).unwrap();
+    drop(m);
+
+    lose(&fx.db);
+    let report = run(&cfg, &fx.db, None, Some(&salt)).unwrap();
+    assert_eq!(report.keepers, 1, "{report:?}");
+    assert_eq!(report.errored, 1, "one row out of two record lines");
+    assert_eq!(
+      report.unnamed, 2,
+      "the keeper's `#sha=` key and the failures' shared `#tsv` one: the two \
+       rows this library carries, not the three lines that described them"
+    );
+    let after = Manifest::open(&fx.db).unwrap();
+    assert_eq!(
+      statuses(&after),
+      vec![("error".to_string(), 1), ("placed".to_string(), 1)],
+      "one failure came back, not the two the record described"
     );
   }
 

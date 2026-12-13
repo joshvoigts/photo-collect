@@ -579,7 +579,18 @@ const SELECT_COLS: &str = "src_path, size, mtime_ns, sha256, phash, format, take
 /// already been ingested.
 #[derive(Default)]
 pub struct HashIndex {
-  /// (phash, src_path) — brute-force compared; fine to ~500k entries.
+  /// `(phash, src_path)`, scanned brute force — one Hamming distance per entry per
+  /// photo — while holding the index's one mutex.
+  ///
+  /// No size is quoted for this because nobody has measured one: the honest statement
+  /// is the shape, which is O(library) per photo read, plus two more O(library) `retain`
+  /// passes when a photo fails and gives its claim back. What would make it the run's
+  /// bottleneck is a library where the `[n/total]` cadence falls slower than the server
+  /// answers — the queue draining at the lock's speed rather than the model's — and
+  /// that has not been observed. The fix when it is is not a fancier index but two
+  /// indexes: the one loaded at startup, immutable for the run and so needing no lock at
+  /// all, and the handful of hashes this run adds, with a claim released by key instead
+  /// of by scan. Until someone measures it, that is carried work, not this comment's.
   pub near: Vec<(u64, String)>,
   /// sha256 -> src_path.
   pub sha: HashMap<String, String>,

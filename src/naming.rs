@@ -1,4 +1,17 @@
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Offsets from UTC are whole hours or fractions of a quarter-hour (India is
+/// +5:30, Nepal +5:45), so the difference between an EXIF stamp and the same
+/// moment's mtime is bucketed in quarter-hours: fine enough for every zone
+/// actually in use, coarse enough that the few seconds of drift between a
+/// shutter and a file write cannot move a photo into another bucket.
+const QUARTER_HOURS: i64 = 15 * 60;
+
+/// Nanoseconds in a second: the conversion between a stored `mtime_ns` and the
+/// seconds every timestamp in this tool is finally compared in.
+pub(crate) const NANOS: i64 = 1_000_000_000;
 
 /// Days since the Unix epoch -> (year, month, day). Howard Hinnant's
 /// `civil_from_days` algorithm; exact for the whole proleptic Gregorian
@@ -77,9 +90,7 @@ pub fn stamp(
   exif: Option<(String, String)>,
   mtime_ns: i64,
 ) -> (String, String) {
-  exif.unwrap_or_else(|| {
-    stamp_from_epoch(mtime_ns.div_euclid(1_000_000_000))
-  })
+  exif.unwrap_or_else(|| stamp_from_epoch(mtime_ns.div_euclid(NANOS)))
 }
 
 /// Whether a stored `taken_at` is exactly what the mtime fallback would have
@@ -93,6 +104,69 @@ pub fn stamp(
 /// identically either way; it only loses its vote on the offset.
 pub fn from_fallback(stored: &str, mtime_ns: i64) -> bool {
   stored == taken_at(&stamp(None, mtime_ns))
+}
+
+/// How off this library's clock is: the most common difference between an
+/// EXIF stamp and the same photo's file mtime, and how many photos agreed.
+///
+/// **The only correct answer to that question, and the only one here.** EXIF
+/// stamps are local and the mtime fallback is UTC, so one afternoon photographed
+/// both ways reads as two days. Nothing is configured and nothing is stored: the
+/// base is already in the rows, because [`from_fallback`] says which of them came
+/// from EXIF, and `taken_at - mtime` on one of those *is* that camera's offset
+/// from UTC plus a few seconds of drift the bucketing absorbs. The mode over a
+/// library is the library's own answer, so no timezone database ships and no
+/// column records what can be measured — and a derived value that turns out wrong
+/// is re-derivable, where a stored one would be a lie with a timestamp on it.
+///
+/// Takes `(taken_at, mtime_ns)` pairs: the two stamps every row carries, spelled
+/// as the manifest and a `sqlite3` query spell them, so a caller that buckets by
+/// capture time has nothing to prepare before asking. Returns
+/// `(offset_seconds, agreed)`, and `(0, 0)` when nothing here has EXIF to
+/// compare against.
+///
+/// A library spanning a daylight-savings boundary has two peaks an hour apart and
+/// the vote can only pick one. Survivable rather than solved: a whole season
+/// moves together, so the sessions inside it stay whole, and the lost hour only
+/// bites where a photo positioned by its mtime sits within an hour of a gap limit.
+pub fn offset<'a>(
+  rows: impl IntoIterator<Item = (&'a str, i64)>,
+) -> (i64, usize) {
+  let mut buckets: HashMap<i64, usize> = HashMap::new();
+  for (taken_at, mtime_ns) in rows {
+    let mtime = mtime_ns.div_euclid(NANOS);
+    // `mtime > 0`: a source that could not be stat'd carries no information
+    // about a clock. A photo whose mtime was rewritten by a copy does carry a
+    // difference, but it is a story about the copy, not about the timezone —
+    // and it cannot win a vote against the thousands that were never moved.
+    // Asked first because [`from_fallback`] formats two strings to answer, and
+    // this is a pass over every row in the library.
+    if mtime <= 0 || from_fallback(taken_at, mtime_ns) {
+      continue;
+    }
+    let Some(raw) = epoch_from_taken_at(taken_at) else {
+      continue;
+    };
+    // Rounded, not floored: EXIF is truncated to the second and a copy's mtime
+    // is written later than the shutter, so the differences cluster just
+    // *under* the true offset and flooring them would shift the library by 15
+    // minutes.
+    let bucket =
+      (raw - mtime + QUARTER_HOURS / 2).div_euclid(QUARTER_HOURS);
+    *buckets.entry(bucket).or_default() += 1;
+  }
+  // A total order, so the same library settles the same way every run: the more
+  // common bucket, then the smaller skew, then the lower offset. Without that
+  // last step a library split exactly evenly between, say, +5h and -5h would be
+  // decided by `HashMap` iteration order, which changes between runs and would
+  // quietly regroup the whole library each time.
+  let (bucket, agreed) = buckets
+    .into_iter()
+    .max_by_key(|(bucket, n)| {
+      (*n, Reverse(bucket.abs()), Reverse(*bucket))
+    })
+    .unwrap_or((0, 0));
+  (bucket * QUARTER_HOURS, agreed)
 }
 
 /// The one-string spelling the manifest keeps in `photos.taken_at`, and the one
@@ -310,6 +384,66 @@ mod tests {
     // which is why the offset vote buckets rather than compares exactly.
     assert!(!from_fallback("20240714-143022", ns + 2_000_000_000));
     assert!(!from_fallback("sometime in june", ns));
+  }
+
+  /// The clock vote on its own, away from the grouping that spends it: which
+  /// rows are allowed to cast one, and what a few seconds of drift costs.
+  #[test]
+  fn the_clock_vote_reads_only_the_rows_with_two_stamps() {
+    // 2024-07-14 14:30:22Z.
+    let utc = 1_720_967_422_i64;
+    // A row off a camera that stamps local time, `drift` seconds between the
+    // shutter and the file write.
+    let camera = |skew: i64, drift: i64| {
+      (
+        taken_at(&stamp_from_epoch(utc + skew)),
+        (utc + drift) * NANOS,
+      )
+    };
+    let rows: Vec<(String, i64)> = (0..3)
+      .map(|i| camera(5 * 3600, i))
+      .chain([
+        // A scanned print: no EXIF, so its stamp *is* its mtime. That is the
+        // fallback, and there is no second clock here to compare it with.
+        camera(0, 0),
+        // A source that could not be stat'd carries no information about one.
+        ("20240714-193022".to_string(), 0),
+        // A stamp that will not parse has no difference to offer either.
+        ("sometime in june".to_string(), utc * NANOS),
+      ])
+      .collect();
+
+    assert_eq!(
+      offset(rows.iter().map(|(t, ns)| (t.as_str(), *ns))),
+      (5 * 3600, 3),
+      "the three rows with a difference to compare agree on +5h, and the \
+       seconds of drift did not move them"
+    );
+    assert_eq!(
+      offset([]),
+      (0, 0),
+      "a library with nothing to compare says so rather than guessing"
+    );
+  }
+
+  /// A library split exactly evenly between two offsets has no majority to find,
+  /// and still has to settle the same way twice: `HashMap` iteration order is not
+  /// an answer, and a flip-flopping offset regroups the whole library each run.
+  #[test]
+  fn an_evenly_split_library_still_picks_one_offset() {
+    let utc = 1_720_967_422_i64;
+    let camera = |skew: i64| {
+      (taken_at(&stamp_from_epoch(utc + skew)), utc * NANOS)
+    };
+    let rows = [camera(5 * 3600), camera(-5 * 3600)];
+    let vote =
+      || offset(rows.iter().map(|(t, ns)| (t.as_str(), *ns)));
+    assert_eq!(
+      vote(),
+      (-5 * 3600, 1),
+      "same skew either way, so the tie goes to the lower offset"
+    );
+    assert_eq!(vote(), vote(), "and it is the same answer twice");
   }
 
   /// A stored stamp is data, not a promise: junk has to come back as `None`
