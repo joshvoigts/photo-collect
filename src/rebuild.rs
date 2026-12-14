@@ -1,8 +1,8 @@
 //! Rebuild: the claim that the files are the record, made testable.
 //!
-//! Reads a library back out of the JPEGs and the two generated records beside them
-//! and writes a fresh manifest. It decides nothing and it is not a run: no photo is
-//! placed, no JPEG is written, no model is asked anything.
+//! Reads a library back out of the JPEGs in the two output folders and writes a
+//! fresh manifest. It decides nothing and it is not a run: no photo is placed, no
+//! JPEG is written, no model is asked anything.
 //!
 //! What it cannot recover and says so about, and why the path salt is inherited
 //! rather than minted: [docs/internals.md](../docs/internals.md#rebuild).
@@ -12,7 +12,6 @@ use crate::cluster;
 use crate::config::Config;
 use crate::decide::{self, Answers, Decision};
 use crate::dirs::{canonical, Dirs, Folder};
-use crate::export;
 use crate::manifest::{HashIndex, Library, Manifest, Record, Status};
 use crate::naming;
 use crate::occasion;
@@ -45,7 +44,7 @@ struct Found {
 /// receipt somebody rescued into `final/` comes back as a keeper the model wanted
 /// excluded, which is (i) the one signal `--re-ask` counts and warns about before
 /// overwriting a person's work, (ii) the difference between `exclude(blur)` and
-/// `keep by hand` in the record beside the folder, and (iii) a keeper that drops out
+/// `keep` in the row's `decision` column, and (iii) a keeper that drops out
 /// of the caption queue, whose `alt` is then sitting on a row nothing describes any
 /// more. A recovery is not allowed to edit the decisions it was sent to preserve.
 fn decision_said(
@@ -61,7 +60,6 @@ pub struct Report {
   /// Rows written from a JPEG in `final/`.
   pub keepers: usize,
   pub excluded: usize,
-  pub errored: usize,
   /// Rows written out of the `dup=` lines of other files: the photos with no JPEG of
   /// their own, remembered by the keeper that stands in for them.
   pub duplicates: usize,
@@ -76,12 +74,8 @@ pub struct Report {
   pub unreadable: usize,
   /// Rows *written* under a [`provenance`] placeholder because the files could not
   /// name their source — a `dir=` digest with no mounted tree to resolve it, or the
-  /// `none` form — waiting for the run that has the share mounted. Rows written, not
-  /// lines read: the remedy printed beside this count only applies to a row that
-  /// exists.
+  /// `none` form — waiting for the run that has the share mounted.
   pub unnamed: usize,
-  /// Session labels restored out of `occasions.tsv`.
-  pub labels: usize,
   /// Where the database this rebuild replaced was moved to.
   pub preserved: Option<PathBuf>,
 }
@@ -89,13 +83,16 @@ pub struct Report {
 impl Report {
   /// The line the command prints: one shape for one library, so two rebuilds can be
   /// diffed by eye and `0 unreadable` reads as a claim rather than a default.
+  ///
+  /// No failure count, because a rebuild cannot have one: the two folders are the
+  /// only thing it reads, and a failure owns no file. What it says is what the
+  /// library holds.
   pub fn line(&self) -> String {
     format!(
-      "rebuild: {} keepers · {} excluded · {} errored · {} duplicate paths · \
+      "rebuild: {} keepers · {} excluded · {} duplicate paths · \
        {} absent · {} unreadable",
       self.keepers,
       self.excluded,
-      self.errored,
       self.duplicates,
       self.absent,
       self.unreadable,
@@ -113,9 +110,6 @@ impl Report {
         self.unnamed
       ));
     }
-    if self.labels > 0 {
-      parts.push(format!("{} occasion labels", self.labels));
-    }
     if let Some(aside) = &self.preserved {
       parts.push(format!(
         "previous manifest kept as {}",
@@ -126,12 +120,16 @@ impl Report {
   }
 }
 
-/// Rebuild the manifest from the files beside and inside the output folders.
+/// Rebuild the manifest from the files inside the two output folders.
 ///
 /// `from` re-roots the library at a folder holding `final/` and `exclude/`
 /// — a restored backup, a drive mounted somewhere else — instead of the configured
-/// paths, and reads the two records out of that same folder. `salt` is the one value no
-/// JPEG carries; see [`salt_of`].
+/// paths. `salt` is the one value no JPEG carries; see [`salt_of`].
+///
+/// The two folders are the whole input. Nothing beside them is read, because nothing
+/// beside them is left to read: every exclusion has a JPEG, every duplicate rides on
+/// its keeper's list, and a failure wrote no file and so is not a decision a recovery
+/// could make — the next ingest re-attempts it, which is the retry rather than a gap.
 ///
 /// The old database is renamed aside rather than deleted, and only after the new one
 /// has been written whole: this is the tool reached for when a manifest has gone wrong,
@@ -167,16 +165,11 @@ pub fn run(
     );
   }
 
-  // Where `export` wrote the two records, by the one function that knows where
-  // they are: reading the library without them would rebuild it with no
-  // exclusions in it and say nothing about it.
-  let records = Dirs::records_dir(&dirs.exclude_dir)?;
-  let decisions =
-    export::read_decisions(&records.join(export::DECISIONS))?;
-  let labels =
-    export::read_occasions(&records.join(export::OCCASIONS))?;
-  let reasons = reasons(&decisions, &digests);
-
+  // Nothing else is read. Step 2 put an answer inside every file that has one, so
+  // the two folders are the whole library: an exclusion is a JPEG in `exclude/`, a
+  // duplicate is a name on its keeper's list, and a failure wrote no file and so is
+  // not a decision anything can recover — the next ingest re-attempts it, which is
+  // the retry rather than a gap.
   let fresh = state_path.with_extension("sqlite3.rebuilding");
   // A killed rebuild leaves `.rebuilding` behind; the next one starts over rather than
   // appending to a half-written database. The write-ahead log goes with it — the
@@ -190,11 +183,10 @@ pub fn run(
   manifest.inherit(&library)?;
 
   let mut report = Report::default();
-  // Every source this rebuild has written a row for. The set is also the answer to
-  // "did a JPEG already speak for this photo", which is what stops an export line
-  // from contradicting the file it was rendered from.
+  // Every source this rebuild has written a row for, which is also the answer to
+  // "did a JPEG already speak for this photo" — the check that keeps a keeper's own
+  // file and a `dup=` line naming the same source from writing two rows.
   let mut written: HashSet<String> = HashSet::new();
-  let mut shas: HashSet<String> = HashSet::new();
 
   for found in &read.found {
     let (src, unnamed) = source_of(&found.prov, &digests, &found.out);
@@ -207,18 +199,12 @@ pub fn run(
       );
       continue;
     }
-    // Counted *after* the insert, here and in the residue loop: the report prints
-    // what the rebuilt library carries, not what the files and the record were
-    // handed. A photo refused a row is reported where it was refused, and the
-    // keepers and excluded counts already follow this rule by being taken off the
-    // folder a written row came from. `labels` at the end of `run` is the same
-    // decision.
+    // Counted *after* the insert, as `duplicates` is below: the report prints what
+    // the rebuilt library carries, not what the files were handed. A photo refused a
+    // row is reported where it was refused, and the keepers and excluded counts
+    // already follow this rule by being taken off the folder a written row came from.
     report.unnamed += usize::from(unnamed);
-    if let Some(sha) = found.prov.sha256.as_deref() {
-      shas.insert(sha.to_string());
-    }
-    let error = reasons.get(&src).map(String::as_str);
-    let record = row(found, &src, error, cfg);
+    let record = row(found, &src, cfg);
     // Counted off the folder rather than the status it was turned into: the two
     // are the same fact, and the two folders are the whole list, so there is no
     // leftover case to guess an answer for.
@@ -236,74 +222,8 @@ pub fn run(
     )?;
   }
 
-  // The residue: decisions with no JPEG left to read them back from. These are
-  // the rows v3 step 5 exists for — without the file they are unrecoverable, and
-  // with it they cost two lines of code here.
-  for line in &decisions {
-    if line.sha256.as_deref().is_some_and(|sha| shas.contains(sha)) {
-      // A file already said all of this, and said it from the horse's mouth.
-      continue;
-    }
-    let identity = provenance::parse_identity(&line.identity);
-    let (src, unnamed) = key_of(
-      &identity,
-      line.sha256.as_deref(),
-      &digests,
-      provenance::pending_record,
-    );
-    if !written.insert(src.clone()) {
-      // The only key two record lines can share is `#tsv` — a failure with no
-      // content hash in a `none` library — and nothing distinguishes the lines
-      // that spell it, so one of them is unrecoverable. Said out loud, the way a
-      // keeper that cannot get its row is, rather than left to a count that
-      // prints fine.
-      eprintln!(
-        "two decisions name the same photo and one row is rebuilt for {src}: \
-         a failure with no hash and no identity in a `none` library cannot be \
-         told apart from another"
-      );
-      continue;
-    }
-    // After the insert, as in the keepers' loop above.
-    report.unnamed += usize::from(unnamed);
-    write_row(
-      &manifest,
-      &Record {
-        src_path: src,
-        // Nothing to read them from. Zero is honest here, and the row is re-keyed by
-        // the cascade the first time its source turns up under a mount — the same deal
-        // a placeholder path makes.
-        size: 0,
-        mtime_ns: 0,
-        sha256: line.sha256.clone(),
-        phash: line.phash.clone(),
-        status: line.status,
-        // The reason is the whole of what is left of the decision, and `error` is the
-        // column that holds a reason with no model behind it. Rendering it back out
-        // produces the line that was read in, which is the only way to check that a
-        // rebuild *remembered* an exclusion rather than merely counting one.
-        error: line.reason.clone(),
-        ingested_at: line.recorded,
-        ..Default::default()
-      },
-    )?;
-    match line.status {
-      Status::Excluded => report.excluded += 1,
-      Status::Error => report.errored += 1,
-      // The record holds no other status today, and a line that said one would
-      // still be a row that came back — just not one of these counts.
-      _ => {}
-    }
-  }
-
-  // The count the report prints is the count actually restored, not the number of
-  // lines in the file: a label with neither a name nor a suggestion is skipped rather
-  // than written, and reporting it as recovered would promise a name that is not in
-  // the database.
-  report.labels = manifest.restore_labels(&labels)?;
   // Sessions are derived from `taken_at`, which every stamped file carries, so a
-  // rebuilt library groups itself — and the labels restored above land on the ids the
-  // grouper produces rather than waiting for some later ingest to notice.
+  // rebuilt library groups itself without waiting for some later ingest to notice.
   occasion::refresh(&manifest, &cfg.occasions)?;
   drop(manifest);
 
@@ -525,16 +445,7 @@ fn jpegs(dir: &Path) -> Vec<PathBuf> {
 /// folder and the packet, because [`decision_said`] settles the two the same way
 /// the audit does rather than letting the answers in the file overrule the folder a
 /// person has just rearranged.
-///
-/// `reason` is what the record beside the folders says about this photo, when it says
-/// anything: see [`reasons`] for why that is the only place some of these rows have a
-/// reason left, and for the one case where a row has a better one of its own.
-fn row(
-  found: &Found,
-  src: &str,
-  reason: Option<&str>,
-  cfg: &Config,
-) -> Record {
+fn row(found: &Found, src: &str, cfg: &Config) -> Record {
   let prov = &found.prov;
   let said = prov
     .answers
@@ -542,16 +453,11 @@ fn row(
     .and_then(Answers::from_json)
     .map(|a| decide::classify(&a, &cfg.model.criteria()));
   let decision = decision_said(found.folder, said);
-  // The record's reason belongs in `error` exactly when nothing else on the row
-  // explains it, which is the same dispatch `export::reason` reads when it renders
-  // these rows back out: a rule's text, and never a decision the `decision` column
-  // is already going to spell. Writing `exclude(blur)` into a row that says
-  // `decision = exclude` would be the same sentence twice, and the second copy is
-  // the one a later reader would start distrusting.
-  let error = decision
-    .is_none()
-    .then(|| reason.map(str::to_string))
-    .flatten();
+  // A rule's text belongs in `error` exactly when nothing else on the row explains
+  // it. Writing a reason beside a `decision` the column is already going to spell
+  // would be the same sentence twice, and the second copy is the one a later reader
+  // would start distrusting.
+  let explained = decision.is_some();
   Record {
     src_path: src.to_string(),
     // From the packet, not from the JPEG: the row's cache key is about the *source*,
@@ -574,83 +480,43 @@ fn row(
     out_bytes: std::fs::metadata(&found.out)
       .map(|md| md.len() as i64)
       .unwrap_or(0),
-    error,
+    error: (!explained).then(|| floor_note(prov, cfg)).flatten(),
     alt: prov.alt.clone(),
-    // `ingested_at` means "when the manifest last wrote this row", and the rebuild
-    // just did: a JPEG holds no date, so a row read off one is dated to the recovery.
-    // It is the one column of `decisions.tsv` a rebuild moves, and the reason the
-    // tests compare that record with the column cut off rather than byte for byte.
-    ingested_at: None,
   }
 }
 
-/// Why each photo in the record left the library, keyed by the row it belongs to.
+/// Why the size floor put this photo out, re-said from the pixels in its packet.
 ///
-/// A photo whose JPEG is still in a folder gets its identity out of that file and its
-/// *reason* out of here, because a JPEG holds what the model answered and never why the
-/// run gave up. Matched by the row key — the source path, or the placeholder standing in
-/// for one with no tree mounted — rather than by content hash.
+/// [`crate::config::Output::floor_note`] is the one owner of the test and the
+/// sentence; this is the second caller, and the reason the pair `w=`/`h=` is in the
+/// packet at all. `[output].long_side` has already shrunk the picture by the time it
+/// is on disk, so the file standing in `exclude/` is the wrong thing to measure — a
+/// 2048px keeper that came off a 600×800 original would come back calling itself big.
 ///
-/// **Two ways the hash keying lost a library its history, both of them quiet.**
-/// [`Manifest::mark_error`] keeps whatever an earlier good pass learned, so a photo that
-/// failed *after* one carries a sha; a photo that failed on its first attempt carries no
-/// hashes at all, which is every photo a model server was down for an afternoon. A
-/// lookup keyed by a hash the row does not have returns nothing, and the failure's text
-/// — the only thing `decisions.tsv` exists to hold for it — is gone, to come back as
-/// `no reason recorded`.
+/// **It speaks on one row only, and only because nothing else can.** `explained` in
+/// [`row`] is `decision.is_some()`, and a `decision` already names who acted, so a
+/// hand veto and an `exclude(blur)` are never overwritten by a rule's text. What that
+/// leans on is a rule about the write side: *the size floor is the only thing that
+/// puts a photo in `exclude/` without asking it anything* — no answers, no word. A
+/// second rule that did the same would arrive here as a row with no `answers` and get
+/// called a thumbnail.
 ///
-/// And the reason is looked up for every folder, not just one of them. An excluded
-/// photo's row keeps its
-/// reason in `error` when a *rule* spoke rather than the model — the size floor writes
-/// `too small: 600x800` there, and `export::reason` prints it — so reading nothing back
-/// left those rows with no reason at all, which `export` renders as `excluded by hand`:
-/// a person credited with a decision the configuration made. The row key is the one
-/// handle both sides always have, because the record's identity cell and a packet's
-/// identity are the same text read by the same function against the same digests.
-fn reasons(
-  decisions: &[export::Line],
-  digests: &HashMap<String, PathBuf>,
-) -> HashMap<String, String> {
-  decisions
-    .iter()
-    .filter_map(|line| {
-      let reason = line.reason.clone()?;
-      let identity = provenance::parse_identity(&line.identity);
-      let (key, _) = key_of(
-        &identity,
-        line.sha256.as_deref(),
-        digests,
-        provenance::pending_record,
-      );
-      Some((key, reason))
-    })
-    .collect()
-}
-
-/// The key a row is written under, and whether that had to be a placeholder.
-///
-/// One function for both readers of a library: [`source_of`], which keys a photo off
-/// its own JPEG, and [`reasons`], which keys a `decisions.tsv` line. They have to fall
-/// back the same way or the JPEG and the line written about one photo never meet,
-/// which is how a rebuild ends up reporting the same photo twice — once from its file
-/// and once from the record — under two keys.
-///
-/// So the only thing a caller may choose is its *last* resort, and even that is
-/// spelled by `provenance`: `#out=<file>` for a photo whose JPEG is the only handle on
-/// it, `#tsv` for a record line with nothing in it at all. `row_key` itself is the
-/// resolution — path, then placeholder — and lives with the identities it reads.
-fn key_of(
-  identity: &provenance::Identity,
-  sha: Option<&str>,
-  digests: &HashMap<String, PathBuf>,
-  last: impl FnOnce() -> String,
-) -> (String, bool) {
-  let key = identity.row_key(sha, digests).unwrap_or_else(last);
-  // "was not where the row said" and "is a placeholder" are the same fact here: a
-  // key that did not resolve is spelled as one, so the flag is read off the result
-  // rather than tracked alongside it.
-  let unnamed = provenance::is_pending(&key);
-  (key, unnamed)
+/// **The floor is the one this run is configured with, not the one that spoke.** The
+/// packet holds the measurement and not the verdict, so this says what *today's*
+/// `min_long_side` makes of those pixels: lower or switch off the floor between a run
+/// and a recovery and a genuine floor exclusion comes back with no reason; raise it
+/// and a row the run left reasonless can gain one. Either way the sentence is true of
+/// the library as configured — but it is the one place a recovery consults config
+/// about a photo instead of reading it. Checking the measurement against the floor is
+/// also what stops a photo whose `ans=` was dropped for length from being called a
+/// thumbnail it never was, and that is the failure worth paying the first two for.
+fn floor_note(
+  prov: &provenance::Provenance,
+  cfg: &Config,
+) -> Option<String> {
+  let (w, h) = (prov.width?, prov.height?);
+  let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+  cfg.output.floor_note(w, h)
 }
 
 /// The rows for the sources this keeper says it stands in for.
@@ -717,20 +583,33 @@ fn stamp_duplicates(
 }
 
 /// The source a packet names, and whether that had to be a placeholder.
+///
+/// `row_key` is the resolution — path, then digest-derived placeholder — and lives
+/// with the identities it reads. The only thing left to decide here is the last
+/// resort for the one packet with neither: `#out=<file>`, the JPEG itself, which at
+/// least keeps two such photos apart.
 fn source_of(
   prov: &provenance::Provenance,
   digests: &HashMap<String, PathBuf>,
   out: &Path,
 ) -> (String, bool) {
-  key_of(&prov.identity, prov.sha256.as_deref(), digests, || {
-    // A file that names no path, no digest, and no content hash: the last thing
-    // that can make a row unique is the JPEG it came from.
-    let name = out
-      .file_name()
-      .map(|n| n.to_string_lossy().into_owned())
-      .unwrap_or_default();
-    provenance::pending_out(&name)
-  })
+  let key = prov
+    .identity
+    .row_key(prov.sha256.as_deref(), digests)
+    .unwrap_or_else(|| {
+      // A file that names no path, no digest, and no content hash: the last thing
+      // that can make a row unique is the JPEG it came from.
+      let name = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+      provenance::pending_out(&name)
+    });
+  // "was not where the row said" and "is a placeholder" are the same fact here: a
+  // key that did not resolve is spelled as one, so the flag is read off the result
+  // rather than tracked alongside it.
+  let unnamed = provenance::is_pending(&key);
+  (key, unnamed)
 }
 
 /// Move the database this rebuild replaces aside, and put the new one in its place.
@@ -789,7 +668,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 mod tests {
   use super::*;
   use crate::config::{Paths, Workers};
-  use crate::manifest::Listing;
   use crate::pipeline::{self, Captions, Options};
   use crate::provenance::IdentityForm;
   use image::codecs::jpeg::JpegEncoder;
@@ -821,7 +699,7 @@ mod tests {
   }
 
   /// A library in the shape the tool leaves one: sources in `src/`, the output
-  /// folders under `lib/`, the records beside `lib/exclude/`.
+  /// folders under `lib/`.
   struct Fixture {
     s: PathBuf,
     exclude: PathBuf,
@@ -862,9 +740,6 @@ mod tests {
       };
       cfg.output.long_side = 32;
       cfg.output.min_long_side = 0;
-      // Low enough that two photos are a session, which is what makes a label
-      // recoverable by a test about recovering labels.
-      cfg.occasions.min_photos = 2;
       cfg
     }
   }
@@ -911,15 +786,25 @@ mod tests {
     m.stats(0.5).unwrap().by_status
   }
 
-  /// The row key of every decision the record holds, in the order the record is
-  /// written in. These are the rows a rebuild cannot fake from a JPEG: an exclusion
-  /// or a failure, keyed on its source or on the placeholder standing in for one.
+  /// The row key of every photo the rebuilt library holds a JPEG for, sorted.
+  ///
+  /// Sorted because `outputs` has no `ORDER BY` and because a `none` rebuild re-keys
+  /// a library onto content hashes: the same library, in another order. Order of its
+  /// own is nothing here's business, and asserting on it would be asserting on SQLite.
+  ///
+  /// `outputs` skips a row whose `status` it cannot read rather than failing, so this
+  /// is a list of what the library could say about itself, not a count of what it
+  /// holds — which is why the tests below also compare [`statuses`], whose counts come
+  /// straight out of SQL, and the rebuild's own `keepers + excluded`.
   fn keys_of(m: &Manifest) -> Vec<String> {
-    m.decisions()
+    let mut keys: Vec<String> = m
+      .outputs()
       .unwrap()
       .into_iter()
       .map(|r| r.src_path)
-      .collect()
+      .collect();
+    keys.sort();
+    keys
   }
 
   /// How many of those keys admit they do not name a source.
@@ -927,48 +812,19 @@ mod tests {
     keys.iter().filter(|k| provenance::is_pending(k)).count()
   }
 
-  /// Why each decision in the record says the photo left. A row with nothing to say
-  /// is left out, so the length of this is the count of rows that still name who
-  /// acted — which is the fact a key has to be right for the record to be able to.
+  /// Why each rebuilt photo says it left the library, where the row says anything.
+  /// The length of this is the count of rows that still name who acted — which,
+  /// since step 3, is a reason read out of the JPEG rather than out of a file beside
+  /// the folder, and only the size floor's is a reason a `decision` does not spell.
   fn reasons_of(m: &Manifest) -> Vec<String> {
-    m.decisions()
+    let mut why: Vec<String> = m
+      .outputs()
       .unwrap()
       .into_iter()
       .filter_map(|r| r.error.filter(|w| !w.is_empty()))
-      .collect()
-  }
-
-  /// `decisions.tsv` with its last column cut off, as a sorted set of rows.
-  ///
-  /// `recorded` is when the manifest last wrote the row, and a recovery legitimately
-  /// stamps it now for every row it read out of a JPEG. Every other column is a claim
-  /// about the photo and has to survive a manifest's death and resurrection unchanged
-  /// — which, for the `identity` column, is the same claim as "the writer and the
-  /// reader still spell a source the same way".
-  ///
-  /// Sorted because the file's order is the *row key's* order, and a `none` rebuild
-  /// re-keys a library onto content hashes: the same library, in another order. Order
-  /// of its own is `export`'s to test, and does.
-  fn record_columns(path: &Path) -> Vec<String> {
-    columns_of(&std::fs::read_to_string(path).unwrap())
-  }
-
-  /// The same, from text already read — for a comparison made against a snapshot
-  /// taken before the file, and the manifest behind it, were gone.
-  fn columns_of(record: &str) -> Vec<String> {
-    let mut lines: Vec<String> = record
-      .lines()
-      // The `#` line naming the build, and the column names.
-      .skip(2)
-      .map(|line| {
-        line
-          .rsplit_once('\t')
-          .map(|(rest, _)| rest.to_string())
-          .unwrap_or_default()
-      })
       .collect();
-    lines.sort();
-    lines
+    why.sort();
+    why
   }
 
   /// Delete a manifest the way losing one does — database and sidecars.
@@ -1006,11 +862,11 @@ mod tests {
   /// different means and losing any one of them would make the claim hollow. A keeper
   /// comes out of its own packet — hashes, capture time, the source's size and mtime.
   /// A duplicate comes out of the `dup=` line on the keeper that stands for it, which
-  /// is the only record it has. And the *reason* an exclusion left the library — the
-  /// size floor's `too small: 96x96`, say — is in no JPEG at all, so it comes out of
-  /// `decisions.tsv` by way of this row's key. Step 2 made that the record's only
-  /// remaining job for an exclusion: the JPEG itself now always comes back, so the
-  /// file beside the folders carries what the file in the folder cannot.
+  /// is the only record it has. And the exclusion a hand made comes out of the pair
+  /// the folder and the packet are: `exclude/` says it is out, the packet says the
+  /// model wanted it kept, and the row has to hold *both* — a recovery that derived
+  /// the word from the answers instead of from the folder would edit the person's
+  /// veto back into the model's opinion.
   #[test]
   fn a_deleted_manifest_is_rebuilt_from_the_files_it_cached() {
     let fx = Fixture::new("library");
@@ -1048,8 +904,6 @@ mod tests {
     let salt = before.library().unwrap().salt.clone();
     let rows = statuses(&before);
     let source_bytes = before.stats(0.5).unwrap().placed_source_bytes;
-    let records = fx.exclude.parent().unwrap().join("decisions.tsv");
-    let tsv = std::fs::read(&records).unwrap();
     drop(before);
 
     lose(&fx.db);
@@ -1076,67 +930,56 @@ mod tests {
       "the rebuild was handed the salt it had to have"
     );
 
-    // The exclusion with no JPEG anywhere: the row exists because the record said so,
-    // and it still reads as the decision it was rather than as a count.
+    // The exclusion whose JPEG a hand deleted and a later run put back: it has a file
+    // again, so the rebuild reads it off the folder — and it has to come back holding
+    // *both* halves, because `decision = keep` under `status = excluded` is the record
+    // of a person overriding the model, and the one thing a recovery is not allowed to
+    // edit back into the model's own opinion.
     let excluded = after
-      .decisions()
+      .outputs()
       .unwrap()
       .into_iter()
       .filter(|r| r.status == Status::Excluded)
       .collect::<Vec<_>>();
     assert_eq!(excluded.len(), 1);
+    let veto = &excluded[0];
     assert!(
-      excluded[0].sha256.is_some(),
+      veto.sha256.is_some(),
       "and it can still be matched to the photo it was made about"
     );
-
-    // The stronger claim: rendering the record from a *deleted* manifest reproduces
-    // every column the run wrote, apart from `recorded`.
-    //
-    // `recorded` is the one column a rebuild is allowed to move, and for a reason: it
-    // means "when the manifest last wrote this row", and the rebuild just did. Step 2
-    // is what put this here rather than left it implied. An exclusion whose JPEG had
-    // been deleted used to come back *out of the record*, timestamp and all; now the
-    // run refills the JPEG, so the row is read off the folder, the folder holds no
-    // date, and a whole-file byte comparison became a race with the wall clock — which
-    // it lost, once, on an otherwise ordinary run. Comparing the columns the rebuild
-    // cannot invent is both the honest claim and the one that stops depending on luck.
-    let rebuilt = Manifest::open(&fx.db).unwrap();
-    export::write(&cfg, &rebuilt).unwrap();
     assert_eq!(
-      record_columns(&records),
-      columns_of(&String::from_utf8(tsv).unwrap()),
-      "every column a JPEG or the record can vouch for survived a deleted manifest; \
-       `recorded` is the one a rebuild legitimately re-dates"
+      veto.decision.as_deref(),
+      Some("keep"),
+      "the hand's word is copied verbatim, not re-derived from the answers \
+       the packet holds"
     );
   }
 
-  /// Every identity form, written by `export` and read back by `rebuild`, lands on
-  /// the same row key — with the source tree mounted, and with nothing mounted.
+  /// Every identity form lands on the same row key whether or not a source tree is
+  /// mounted to resolve it — and on a placeholder that admits it cannot, when there
+  /// is not.
   ///
-  /// A source is written down twice: in the packet inside the JPEG, and in the
-  /// `identity` cell of `decisions.tsv` — in one of three spellings that differ per
-  /// `[output] identity`, and differ again depending on whether a `dir=` digest has a
-  /// tree to resolve against. The two are written by different passes and read by a
-  /// third, which is the drift this plan calls the quietest data loss here: it is
-  /// invisible until the manifest is gone, it loses the exclusions in the record
-  /// rather than erroring, and the rebuild reports success the whole way. So every
-  /// form goes through the same two libraries.
+  /// A source is written into a JPEG in one of three spellings, which differ again
+  /// depending on whether a `dir=` digest has a tree to resolve against. The key a row
+  /// is written under is the answer to that, and it has to be the same answer the
+  /// *next* run computes — a rebuild that keyed a photo by a placeholder and an ingest
+  /// that later finds the real path are the same photo, and putting them together is
+  /// the cascade's rename rather than a duplicate. Getting it wrong is the quiet kind
+  /// of loss: it reports success the whole way. So every form goes through both
+  /// libraries.
   ///
   /// Two photos leave the library, for different reasons, and what each one proves is
-  /// now a different thing:
+  /// a different thing:
   ///
   /// - `small.jpg` is under `[output].min_long_side`, so a rule excluded it and left
-  ///   its JPEG in `exclude/`. `too small: 96x96` lives in no file at all, and a
-  ///   rebuild attaches it by looking this row's key up in the record beside the
-  ///   folders — the one assertion a drifting spelling cannot pass and a rebuild
-  ///   cannot fake.
+  ///   its JPEG in `exclude/`. The floor's reason says `too small: 96x96` while the
+  ///   JPEG on disk is 32 pixels across — `[output].long_side` shrank it — so that
+  ///   number can only have come out of the packet's `w=` and `h=`, and a rebuild that
+  ///   read the file's own dimensions instead would fail here with 32x32.
   /// - `hand.jpg` was dragged into `exclude/` and then deleted from there, which every
-  ///   run since answers by putting the JPEG back. Its reason is *not* in the record
-  ///   any more in the sense that matters: the folder says it is out, the packet says
-  ///   the model wanted it kept, and `keep by hand` is rendered from the two. So this
-  ///   photo is here for the key and the placeholder, not for the reason column —
-  ///   which is step 2 paying part of the bill it opened.
+  ///   run since answers by putting the JPEG back. It has no reason column at all: the
+  ///   folder says out, the packet says the model wanted it kept, and the two together
+  ///   are the record. So this photo is here for the key and the placeholder.
   ///
   /// The two rebuilds then agree on every count except the one that says whether the
   /// sources were mounted, and the next ingest over the mounted share turns every
@@ -1184,8 +1027,6 @@ mod tests {
       let salt = before.library().unwrap().salt.clone();
       let rows = statuses(&before);
       drop(before);
-      let tsv = fx.exclude.parent().unwrap().join(export::DECISIONS);
-      let said = record_columns(&tsv);
       let sources: Vec<String> = ["hand.jpg", "small.jpg"]
         .iter()
         .map(|n| fx.s.join(n).to_string_lossy().into_owned())
@@ -1214,6 +1055,15 @@ mod tests {
       // can name one at all.
       lose(&fx.db);
       let mounted = run(&cfg, &fx.db, None, Some(&salt)).unwrap();
+      // The line the command prints, tied to the files on disk: the report counts
+      // rows it wrote, and a rebuilt row that later fails to read back is exactly
+      // the difference this catches, since `keys_of` below reads through the
+      // listing that skips a row it cannot parse.
+      assert_eq!(
+        mounted.keepers + mounted.excluded,
+        2,
+        "{form:?}: two JPEGs in the two folders, two rows claimed"
+      );
       let after = Manifest::open(&fx.db).unwrap();
       assert_eq!(statuses(&after), rows, "{form:?}");
       let keys = keys_of(&after);
@@ -1226,25 +1076,11 @@ mod tests {
       checked(&keys, true, "mounted");
       let why = reasons_of(&after);
       assert_eq!(
-        why.len(),
-        1,
-        "{form:?}: the size floor's is the one reason a JPEG cannot carry, and \
-         the only one a rebuilt row still needs the record for: {why:?}"
-      );
-      assert!(
-        why.iter().any(|w| w.starts_with("too small: 96x96")),
-        "{form:?}: the size floor's reason is in no JPEG, so it can only \
-         have arrived by matching this row's key to the record's: {why:?}"
-      );
-
-      // And re-rendering the record out of the rebuilt database says the same
-      // thing as the one the recovery read.
-      export::write(&cfg, &after).unwrap();
-      assert_eq!(
-        record_columns(&tsv),
-        said,
-        "{form:?}: every column survives a manifest's death but the \
-         timestamp of the write that revived it"
+        why,
+        vec!["too small: 96x96".to_string()],
+        "{form:?}: the size floor's is the one reason a `decision` column does not \
+         spell, and the JPEG on disk is 32 pixels across — so those numbers came out \
+         of the packet and nowhere else"
       );
       drop(after);
 
@@ -1265,7 +1101,6 @@ mod tests {
         "the same library either way, and only `unnamed` says which of \
          these two rebuilds had the sources mounted"
       );
-      assert_eq!(blind_run.labels, mounted.labels, "{form:?}");
       let after = Manifest::open(&fx.db).unwrap();
       assert_eq!(statuses(&after), rows, "{form:?}");
       let blind_keys = keys_of(&after);
@@ -1276,8 +1111,9 @@ mod tests {
          which of them needed a placeholder"
       );
       checked(&blind_keys, false, "unmounted");
-      // The reason still attaches, even with both sides keyed on a placeholder:
-      // it is the *same* placeholder, which is the whole claim of this test.
+      // And the floor's reason attaches with nothing mounted either, because it
+      // comes out of the file the row was read from rather than out of anything
+      // that had to be looked up by a key.
       assert_eq!(reasons_of(&after).len(), 1, "{form:?}");
       drop(after);
 
@@ -1306,58 +1142,6 @@ mod tests {
       );
       assert_eq!(statuses(&after), rows, "{form:?}");
     }
-  }
-
-  /// Two record lines that name nothing at all spell one key, so a rebuild recovers
-  /// one row out of them — and the counts say one, not two.
-  ///
-  /// This is the case [`provenance::pending_record`] exists to name: a model server
-  /// down for an afternoon leaves photos that never got hashed, and `none` records
-  /// nothing about where a photo came from, so to a recovery two such failures are
-  /// one photo. Dropping the second is the quiet kind of loss this whole module is
-  /// written against, and the printed counts are the only place it could show —
-  /// `unnamed` is a to-do, and a to-do that counts a row nobody wrote is a promise to
-  /// fix something that does not exist. The refusal itself is printed as it happens.
-  #[test]
-  fn two_lines_that_name_nothing_recover_as_one_row() {
-    let fx = Fixture::new("tsv-collision");
-    make_jpeg(&fx.s.join("a.jpg"), 0);
-    let mut cfg = fx.config();
-    cfg.output.identity = IdentityForm::None;
-    ask_and_keep(&cfg, &fx.db).unwrap();
-
-    let m = Manifest::open(&fx.db).unwrap();
-    let salt = m.library().unwrap().salt.clone();
-    // Two failures, spelled exactly as a first attempt that never got as far as
-    // hashing its source leaves them: no hashes at all, and in this identity form
-    // no claim about where the photo came from either.
-    for name in ["down-1.jpg", "down-2.jpg"] {
-      m.upsert(&Record {
-        src_path: fx.s.join(name).to_string_lossy().into_owned(),
-        status: Status::Error,
-        error: Some("the model server was down".into()),
-        ..Default::default()
-      })
-      .unwrap();
-    }
-    export::write(&cfg, &m).unwrap();
-    drop(m);
-
-    lose(&fx.db);
-    let report = run(&cfg, &fx.db, None, Some(&salt)).unwrap();
-    assert_eq!(report.keepers, 1, "{report:?}");
-    assert_eq!(report.errored, 1, "one row out of two record lines");
-    assert_eq!(
-      report.unnamed, 2,
-      "the keeper's `#sha=` key and the failures' shared `#tsv` one: the two \
-       rows this library carries, not the three lines that described them"
-    );
-    let after = Manifest::open(&fx.db).unwrap();
-    assert_eq!(
-      statuses(&after),
-      vec![("error".to_string(), 1), ("placed".to_string(), 1)],
-      "one failure came back, not the two the record described"
-    );
   }
 
   /// A rebuild is not a re-ingest, and the difference is what it costs: the sizes and
@@ -1544,73 +1328,8 @@ mod tests {
     assert!(!fx.db.exists());
   }
 
-  /// The occasion names survive, because they were written out beside the photos and
-  /// not into them.
-  ///
-  /// A label belongs to three hundred photos, which is why it lives in a file rather
-  /// than in the JPEGs; `occasion_id` itself is derived from a `taken_at` that is in
-  /// the file, so a rebuild can group the library again and put the label back on the
-  /// session the grouper produced — with the date a human agreed to it, not the date
-  /// the recovery ran.
-  #[test]
-  fn a_renamed_occasion_comes_back_from_the_file_beside_the_photos() {
-    let fx = Fixture::new("labels");
-    make_jpeg(&fx.s.join("a.jpg"), 0);
-    make_jpeg(&fx.s.join("b.jpg"), 1);
-    let cfg = fx.config();
-    ask_and_keep(&cfg, &fx.db).unwrap();
-
-    let before = Manifest::open(&fx.db).unwrap();
-    let listing = Listing {
-      limit: 5,
-      ..Default::default()
-    };
-    let sessions = before.sessions(&listing, 0.5).unwrap().sessions;
-    assert_eq!(sessions.len(), 1, "two photos, one afternoon");
-    let id = sessions[0].id.clone();
-    before.set_name(&id, "Sample wedding").unwrap();
-    drop(before);
-    // The command that writes a label is the command that rewrites its backup.
-    let m = Manifest::open(&fx.db).unwrap();
-    export::write(&cfg, &m).unwrap();
-    let salt = m.library().unwrap().salt.clone();
-    drop(m);
-
-    lose(&fx.db);
-    let report = run(&cfg, &fx.db, None, Some(&salt)).unwrap();
-    assert_eq!(report.labels, 1);
-
-    let after = Manifest::open(&fx.db).unwrap();
-    let named = after.name_counts().unwrap();
-    assert_eq!(
-      named.named, 1,
-      "and it landed on a session that exists"
-    );
-    let sessions = after
-      .sessions(&listing, 0.5)
-      .unwrap()
-      .sessions
-      .iter()
-      .map(|s| (s.id.clone(), s.name.clone()))
-      .collect::<Vec<_>>();
-    assert_eq!(
-      sessions,
-      vec![(id.clone(), Some("Sample wedding".to_string()))],
-      "the same id, out of the same capture times"
-    );
-    // `confirmed_at` is the only thing that tells a name from a guess once there is no
-    // listing on screen to say which is which, so it comes back rather than now.
-    let label = after
-      .session_labels()
-      .unwrap()
-      .into_iter()
-      .find(|l| l.occasion_id == id)
-      .expect("the label");
-    assert!(label.confirmed_at.is_some());
-  }
-
-  /// A library copied somewhere else is rebuilt from *that* copy — folders, records
-  /// and all — under the folder names `[paths]` gives them.
+  /// A library copied somewhere else is rebuilt from *that* copy — folders and all —
+  /// under the folder names `[paths]` gives them.
   ///
   /// `--from` is the flag for a restored backup or a drive mounted somewhere else, and
   /// the shape of a library is the names in `[paths]` joined to the new root rather
@@ -1627,29 +1346,14 @@ mod tests {
     make_jpeg(&fx.s.join("b.jpg"), 1);
     let cfg = fx.config();
     ask_and_keep(&cfg, &fx.db).unwrap();
-
-    // A named occasion, so the records beside the photos are in scope too.
-    let before = Manifest::open(&fx.db).unwrap();
-    let listing = Listing {
-      limit: 5,
-      ..Default::default()
-    };
-    let id = before.sessions(&listing, 0.5).unwrap().sessions[0]
-      .id
-      .clone();
-    before.set_name(&id, "Sample wedding").unwrap();
-    export::write(&cfg, &before).unwrap();
-    let salt = before.library().unwrap().salt.clone();
-    drop(before);
+    let salt =
+      Manifest::open(&fx.db).unwrap().library().unwrap().salt;
 
     let lib = fx.exclude.parent().unwrap().to_path_buf();
     let backup = lib.parent().unwrap().join("backup");
     copy_dir(&lib, &backup);
     std::fs::rename(backup.join("final"), backup.join("keepers"))
       .unwrap();
-    // The library still sitting where config points loses its record: a label read
-    // back here came out of the copy, and from nowhere else.
-    std::fs::remove_file(lib.join("occasions.tsv")).unwrap();
     let cfg = Config {
       paths: Paths {
         final_dir: Some(lib.join("keepers")),
@@ -1667,10 +1371,6 @@ mod tests {
     assert_eq!(
       report.duplicates, 1,
       "the cluster came out of the copy's own keeper"
-    );
-    assert_eq!(
-      report.labels, 1,
-      "and the label out of the copy's records"
     );
 
     let root = canonical(&backup);

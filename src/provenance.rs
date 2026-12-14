@@ -300,6 +300,16 @@ pub struct Provenance {
   /// The source's mtime in nanoseconds: the other half of that cache key, and a
   /// cache key and nothing else. It is never identity.
   pub mtime_ns: Option<i64>,
+  /// The source's pixel width and height, after orientation and before any
+  /// resize.
+  ///
+  /// The two numbers the size floor was judged on, so the one verdict a JPEG
+  /// cannot otherwise testify to survives being read back: `[output].long_side`
+  /// shrinks a photo, so the file's own dimensions are not the ones that were
+  /// measured, and an exclusion that cannot say *why* it is out is a photo whose
+  /// record depends on a database. See [`crate::rebuild`]'s `floor_note`.
+  pub width: Option<i64>,
+  pub height: Option<i64>,
   /// sha256 of the source. Always written: it is the field that makes the others
   /// unnecessary for correctness, because it survives a rename, a moved parent,
   /// and a copy that lost its timestamps, and checking it costs one read with no
@@ -460,6 +470,8 @@ impl Provenance {
     lines.maybe("fmt", self.fmt.as_deref());
     lines.number("size", self.size);
     lines.number("mtime", self.mtime_ns);
+    lines.number("w", self.width);
+    lines.number("h", self.height);
     lines.maybe("sha", self.sha256.as_deref());
     lines.maybe("phash", self.phash.as_deref());
     lines.maybe("taken", self.taken.as_deref());
@@ -684,6 +696,12 @@ fn parse(text: &str) -> Result<Option<Provenance>> {
       }
       "mtime" => {
         out.mtime_ns.get_or_insert(integer(key, value)?);
+      }
+      "w" => {
+        out.width.get_or_insert(integer(key, value)?);
+      }
+      "h" => {
+        out.height.get_or_insert(integer(key, value)?);
       }
       "sha" => {
         out.sha256.get_or_insert_with(|| value.to_string());
@@ -1288,7 +1306,7 @@ pub struct Retitled {
 ///
 /// A real path starts with `/` (or a drive letter), so this prefix cannot collide
 /// with one, cannot match the root prefixes `mark_gone` compares against, and is
-/// obvious in a `.tsv`, a `check` listing or a `sqlite3` prompt as the thing it is:
+/// obvious in a `check` listing or a `sqlite3` prompt as the thing it is:
 /// a photo whose source this tool has not been able to name *yet*.
 pub const PENDING: char = '#';
 
@@ -1366,14 +1384,14 @@ impl Identity {
   /// when nothing does.
   ///
   /// Every reader of a library keys through here rather than calling `source` and
-  /// `pending` itself, because those two are one decision — the JPEG and the
-  /// `decisions.tsv` line written about the same photo have to fall back the same way
-  /// or the two never meet, and a rebuild reports one photo twice under two keys.
+  /// `pending` itself, because those two are one decision: resolving an identity and
+  /// deciding what to do when it will not resolve are not two questions, and a caller
+  /// that reaches only the first has to answer the second two modules away — usually
+  /// by inventing a fallback nobody else agrees with.
   ///
   /// `None` is the one photo neither half can name: no path, no digest, no content
   /// hash. What that costs is spelled by the caller's last handle on it —
-  /// [`pending_out`] for a JPEG, [`pending_record`] for a record line — which is the
-  /// only difference between the two readers left.
+  /// [`pending_out`] for a JPEG whose own file name is all that is left.
   pub fn row_key(
     &self,
     sha: Option<&str>,
@@ -1382,17 +1400,15 @@ impl Identity {
     self.source(dirs).or_else(|| self.pending(sha))
   }
 
-  /// Where the source came from, spelled for a *record* rather than for a packet:
-  /// one `;`-joined cell that says which form it is in — `src=<path>`, or `dir=` and
-  /// `name=` — and nothing at all for the `none` form.
+  /// Where the source came from, spelled as text: one `;`-joined string that says
+  /// which form it is in — `src=<path>`, or `dir=` and `name=` — and nothing at all
+  /// for the `none` form.
   ///
-  /// [`parse_identity`], immediately below, is its inverse, and the two are the whole
-  /// codec of the `identity` column of `decisions.tsv` and of the tail of a `dup=`
-  /// line. Three passes meet on that text: [`crate::export`] writes it for a record,
-  /// [`crate::cluster`] writes it for a keeper's duplicates, and [`crate::rebuild`]
-  /// reads both — the second through [`crate::cluster::parse_name`]. A drift between
-  /// the writer and the reader is the worst kind of bug this tool has: it is invisible
-  /// until the manifest is gone, it costs the exclusions in the record rather than
+  /// [`parse_identity`], immediately below, is its inverse, and together they are the
+  /// whole codec of the tail of a `dup=` line: [`crate::cluster`] writes it for a
+  /// keeper's duplicates and [`crate::rebuild`] reads it back. A drift between the
+  /// writer and the reader is the worst kind of bug this tool has: it is invisible
+  /// until the manifest is gone, it costs the duplicates in a cluster rather than
   /// erroring, and it reports success the whole way. So the spelling lives beside the
   /// keys, where the three forms are one `match` rather than three.
   pub fn record(&self) -> String {
@@ -1419,33 +1435,21 @@ pub fn pending_out(jpeg: &str) -> String {
   format!("{PENDING}out={jpeg}")
 }
 
-/// The placeholder for a `decisions.tsv` line that names nothing at all: `#tsv`.
-///
-/// The record-side twin of [`pending_out`], with no file name to borrow: a photo that
-/// failed before decoding carries no hashes, and in a `none` library its identity cell
-/// is empty too. Every such line therefore shares one key, so a rebuild writes the
-/// first and drops the rest — and says so as it goes, the way it says so when two
-/// files claim one photo, because a failure with neither a hash nor an identity is a
-/// row nothing can tell apart from another, least of all itself.
-pub fn pending_record() -> String {
-  format!("{PENDING}tsv")
-}
-
 /// An identity read back out of its `;`-joined spelling: `src=<path>`, or
 /// `dir=<digest>` and `name=<basename>`.
 ///
-/// [`Identity::record`] is the writer, and the two spellings this reads — a `dup=`
-/// line's tail and a `decisions.tsv` identity cell — are the same text, which is what
-/// makes this worth one function rather than two: a reader that drifts from the writer
-/// would quietly stop matching its own files. The `d=<hamming>` field a cluster line
-/// carries is ignored here — it is the distance, not the identity — and so is any key
-/// this build does not know.
+/// [`Identity::record`] is the writer, and one text serves both places an identity is
+/// spelled out rather than stored in a column: a `dup=` line's tail and a JPEG's own
+/// `src=`/`dir=` fields. A reader that drifts from the writer would quietly stop
+/// matching its own files. The `d=<hamming>` field a cluster line carries is ignored
+/// here — it is the distance, not the identity — and so is any key this build does
+/// not know.
 ///
 /// Text that names nothing at all comes back as [`Identity::Content`], which is the
 /// `none` form and not a parse failure: nothing here may turn a value it does not
 /// recognise into a claim. A basename containing `;` is the one input that does not
-/// survive the round trip; the writer has the same limit, so a file and a record built
-/// from it are wrong the same way rather than differently.
+/// survive the round trip; the writer has the same limit, so a file and the list it
+/// was written into are wrong the same way rather than differently.
 pub fn parse_identity(text: &str) -> Identity {
   if let Some(path) = text.strip_prefix("src=") {
     return Identity::Plain(path.to_string());
@@ -1675,6 +1679,10 @@ mod tests {
       fmt: Some("heic".into()),
       size: Some(4_812_390),
       mtime_ns: Some(1_720_980_622_000_000_000),
+      // Deliberately larger than any `[output].long_side` a test sets: these are
+      // the pixels that were *measured*, not the ones that survived the resize.
+      width: Some(6000),
+      height: Some(4000),
       sha256: Some("b".repeat(64)),
       phash: Some("a1b2c3d4e5f60718".into()),
       taken: Some("20240714-143022".into()),
@@ -1941,7 +1949,7 @@ mod tests {
     let err = far.to_exif().unwrap_err().to_string();
     assert!(err.contains("nothing left to drop"), "{err}");
     assert!(
-      err.contains("pc fmt size mtime sha phash taken src"),
+      err.contains("pc fmt size mtime w h sha phash taken src"),
       "{err}"
     );
   }
@@ -2622,8 +2630,8 @@ mod tests {
     );
   }
 
-  /// The two spellings an export cell and a `dup=` line share come back out the way
-  /// they went in — including a `plain` path that holds both a space and an `=`.
+  /// The spelling a `dup=` line is written in comes back out the way it went in —
+  /// including a `plain` path that holds both a space and an `=`.
   #[test]
   fn an_identity_cell_round_trips_through_its_own_spelling() {
     let salt = "0123456789abcdef0123456789abcdef";

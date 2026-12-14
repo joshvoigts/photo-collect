@@ -285,15 +285,6 @@ pub struct Record {
   /// in `upsert`'s `SET` list because a re-encode must never be the reason a caption
   /// disappears. The asymmetry is the same one that column list exists to express.
   pub alt: Option<String>,
-  /// When the row was last recorded, if the caller knows better than to stamp now.
-  ///
-  /// `None` on every ordinary write, which means "now". The only writer of a value
-  /// is a rebuild restoring a row out of `decisions.tsv`, where the timestamp is the
-  /// one column a reader cannot check against anything else — so a recovery that
-  /// re-dated every restored decision to the minute it ran would quietly rewrite the
-  /// record it came to save, and the rebuild's own byte-for-byte check would fail
-  /// with nothing wrong in the library.
-  pub ingested_at: Option<i64>,
 }
 
 /// A photo's session is deliberately not mirrored on `Record`. It is derived
@@ -626,50 +617,6 @@ pub struct ClusterRow {
   pub out_path: Option<String>,
 }
 
-/// One row as the decisions export needs it: everything a decision with no keeper
-/// can be remembered by.
-///
-/// Its own struct rather than [`Record`] for the same reason [`ClusterRow`] is, plus
-/// one column `Record` has no room for: `ingested_at`, which is the only timestamp
-/// here that says when the decision was made rather than when the photo was taken.
-#[derive(Debug, Clone, Default)]
-pub struct DecisionRow {
-  /// The row's key, and the thing the `identity` column is rendered from. Read for
-  /// that and for nothing else — it is also what the rows are sorted by, which is
-  /// what makes two renders of one database byte-identical.
-  pub src_path: String,
-  pub status: Status,
-  /// The two hashes, which under `[output] identity = "none"` are the whole record:
-  /// enough to recognise the photo again, not enough to remember it.
-  pub sha256: Option<String>,
-  pub phash: Option<String>,
-  /// Who put the photo out of the library: the model's answer, or whatever else a
-  /// hand left behind. `answers` says what it was about.
-  pub decision: Option<String>,
-  /// The stored probabilities, so the export says `exclude(blur)` and not merely
-  /// `excluded` — turned back into question names every time one is printed, never
-  /// recorded, by the same function that writes the export's one-line summary.
-  pub answers: Option<String>,
-  /// A failure's text, or the size floor's.
-  pub error: Option<String>,
-  /// When the manifest last wrote this row, in Unix seconds.
-  pub ingested_at: i64,
-}
-
-/// One session's labels, as the occasions export writes them out.
-///
-/// Both columns travel together because they are two different kinds of claim: one a
-/// human agreed to, one a model made and nobody has read yet. `confirmed_at` is the
-/// reason a name can be told from a guess when there is no listing on screen to say
-/// which is which.
-#[derive(Debug, Clone)]
-pub struct SessionLabel {
-  pub occasion_id: String,
-  pub name: Option<String>,
-  pub suggested: Option<String>,
-  pub confirmed_at: Option<i64>,
-}
-
 pub struct Manifest {
   conn: Mutex<Connection>,
 }
@@ -718,11 +665,10 @@ impl Manifest {
   /// which is what makes the disagreement visible later.
   ///
   /// `ingested_at` moves too, because it means "when the manifest last wrote
-  /// this row" and this is such a write. `decisions.tsv` prints it as when the
-  /// decision was recorded, and a photo dragged into `exclude/` today that
-  /// still carried the timestamp of the ingest that placed it would date the
-  /// hand's gesture to the wrong day — the one column of that record a reader
-  /// cannot check against anything else. Only reached on a real change: the
+  /// this row" and this is such a write: a photo dragged into `exclude/` today
+  /// that still carried the timestamp of the ingest that placed it would date the
+  /// hand's gesture to the wrong day, and that column is the only date a hand's
+  /// move has. Only reached on a real change: the
   /// audit that calls this has already compared status, decision and path and
   /// left rows that agree alone.
   pub fn set_state(
@@ -810,7 +756,7 @@ impl Manifest {
                 r.status.as_str(), &r.decision, &r.answers, &r.near_of, &r.near_dist,
                 &r.out_path,
                 &r.out_bytes, &r.error,
-                r.ingested_at.unwrap_or_else(naming::now_secs),
+                naming::now_secs(),
             ],
         )?;
     Ok(())
@@ -1039,62 +985,6 @@ impl Manifest {
     Ok(rows)
   }
 
-  /// Every row whose decision has no keeper to carry it: excluded and errored, and
-  /// nothing else.
-  ///
-  /// These are the two states v3 step 6 cannot re-derive from a JPEG. A keeper's whole
-  /// record is inside its file; an exclusion's is the decision plus the reason, and
-  /// an error's is the error text — and neither the reason nor the text is in a JPEG,
-  /// while a failure writes no file to look in at all. Duplicates are left out
-  /// on purpose: they self-heal through the cluster pass, which names every folded
-  /// source in the keeper that stands for it. `unsupported` is left out for the same
-  /// reason with a different mechanism: the row says what this *binary* cannot read,
-  /// which the next `ingest` of a mounted tree writes again off one `stat`. It is the
-  /// one status a rebuild is allowed to lose outright, and the only one nobody would
-  /// think to keep — a record beside the folders holds decisions, and this is not one.
-  /// Which is also why the number that matters is not exported either: how many rows
-  /// are waiting is counted off the rows ([`Manifest::count_status`]) rather than
-  /// carried out beside them, so a rebuild that lost every one of them costs the next
-  /// run a re-`stat` and the operator nothing they could have read in the record.
-  ///
-  /// Ordered by `src_path` because the export compares bytes before it writes, and a
-  /// row order that varied between two renders of one database would rewrite the
-  /// record on every run. It is the manifest's `UNIQUE` column, and the only column
-  /// that gives a total order on its own: under `[output] identity = "none"` nothing
-  /// else on a line is unique, and `sha256` is NULL on every row that failed before
-  /// it was hashed.
-  pub fn decisions(&self) -> Result<Vec<DecisionRow>> {
-    let conn = self.conn();
-    let mut stmt = conn.prepare(
-      "SELECT src_path, status, sha256, phash, decision, answers, error, \
-              ingested_at \
-         FROM photos \
-        WHERE status IN (?1, ?2) \
-        ORDER BY src_path",
-    )?;
-    let rows = stmt.query_map(
-      params![Status::Excluded.as_str(), Status::Error.as_str()],
-      |r| {
-        Ok(DecisionRow {
-          src_path: r.get(0)?,
-          status: status_column(r, 1)?,
-          sha256: r.get(2)?,
-          phash: r.get(3)?,
-          decision: r.get(4)?,
-          answers: r.get(5)?,
-          error: r.get(6)?,
-          ingested_at: r.get(7)?,
-        })
-      },
-    )?;
-    // Propagated rather than `filter_map`-ed away like the read-only listings:
-    // every row here is a decision, and a row that failed to parse and was
-    // dropped anyway is an exclusion that quietly left the record. It cannot
-    // happen as written — the `WHERE` above selects two of the seven statuses,
-    // both of which parse — which is exactly why it is worth spelling out.
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
-  }
-
   /// Mark rows under `root` whose source file vanished as `gone`. Outputs
   /// are never deleted; this only records reality in the manifest. Excluded
   /// rows are skipped: that decision is about the contents, so it outlives
@@ -1162,7 +1052,7 @@ impl Manifest {
   /// A failure has no folder, so this is the only place one can be read: the
   /// source is untouched and always openable, the reason lives here and nowhere
   /// else. Ordered by `src_path` so two runs over an unchanged library print the
-  /// same list — the same reason `decisions` sorts.
+  /// same list — the same reason every other listing sorts.
   pub fn failures(&self) -> Result<Vec<Failure>> {
     let conn = self.conn();
     let mut stmt = conn.prepare(
@@ -1264,46 +1154,6 @@ impl Manifest {
       params![SALT_KEY, library.salt],
     )?;
     Ok(())
-  }
-
-  /// Write session labels back, with the timestamp that says a human agreed to
-  /// them.
-  ///
-  /// The one write that keeps `confirmed_at` from the file rather than stamping
-  /// now, because this is a restore: a name accepted in 2024 that comes back dated
-  /// today has lost the only fact distinguishing it from something the recovery
-  /// invented. `set_name` remains the only statement that dates a label to the
-  /// present, and it remains the only one a human's answer goes through.
-  ///
-  /// Both columns are written as the file has them, and a row with neither is
-  /// skipped — an empty label is not a thing to restore, and writing one over a
-  /// real name would delete it in the name of recovering it.
-  pub fn restore_labels(
-    &self,
-    rows: &[SessionLabel],
-  ) -> Result<usize> {
-    let conn = self.conn();
-    let mut restored = 0;
-    for row in rows {
-      if row.name.is_none() && row.suggested.is_none() {
-        continue;
-      }
-      restored += conn.execute(
-        "INSERT INTO occasion_names (occasion_id, name, suggested, confirmed_at) \
-         VALUES (?1, ?2, ?3, ?4) \
-         ON CONFLICT(occasion_id) DO UPDATE SET \
-         name = COALESCE(excluded.name, name), \
-         suggested = COALESCE(excluded.suggested, suggested), \
-         confirmed_at = COALESCE(excluded.confirmed_at, confirmed_at)",
-        params![
-          row.occasion_id,
-          row.name,
-          row.suggested,
-          row.confirmed_at
-        ],
-      )?;
-    }
-    Ok(restored)
   }
 
   /// Counts for `photo-collect stats`. `min_category` is the probability at
@@ -1709,39 +1559,6 @@ impl Manifest {
     Ok(NameCounts { named, suggested })
   }
 
-  /// Every session anyone has written anything about, named or guessed, for the
-  /// occasions export.
-  ///
-  /// The one value in this database no pass can recompute, and the one a `rebuild`
-  /// therefore has to be handed rather than derive: `occasion_id` comes back from
-  /// `taken_at`, which now lives in the filename, the manifest and
-  /// `DateTimeOriginal`, but a label comes from a human.
-  ///
-  /// Deliberately *not* filtered the way [`Manifest::name_counts`] filters it. That
-  /// query counts what is on a listing, and a label left behind when a session
-  /// regrouped under a new id is on none; this one writes out what exists, orphans
-  /// included, because dropping them is how a regroup loses a name outright. The
-  /// filter is only "does it say anything": a row with neither column set is a row
-  /// that was written by nothing.
-  pub fn session_labels(&self) -> Result<Vec<SessionLabel>> {
-    let conn = self.conn();
-    let mut stmt = conn.prepare(
-      "SELECT occasion_id, name, suggested, confirmed_at \
-         FROM occasion_names \
-        WHERE name IS NOT NULL OR suggested IS NOT NULL \
-        ORDER BY occasion_id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-      Ok(SessionLabel {
-        occasion_id: r.get(0)?,
-        name: r.get(1)?,
-        suggested: r.get(2)?,
-        confirmed_at: r.get(3)?,
-      })
-    })?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
-  }
-
   /// Keepers waiting for a caption, oldest first — and oldest-first
   /// really is the order the description pass consumes them, because
   /// `describe::drain` takes from the *front* of the queue, which
@@ -1981,9 +1798,10 @@ fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<Record> {
     error: row.get(14)?,
     // `alt` and `ingested_at` are not in `SELECT_COLS`: the first is written by
     // `set_caption` and read by `session_text`, never by a row fetch, and the second
-    // is only ever *supplied*, by a rebuild restoring a timestamp. A `Record` read
-    // back from the database therefore carries neither, which is what keeps a fetch
-    // from looking like it knows the caption.
+    // is stamped by every write and read by nothing here — a column for whoever opens
+    // the database with `sqlite3`. A `Record` read back from the database therefore
+    // carries neither, which is what keeps a fetch from looking like it knows the
+    // caption.
     ..Default::default()
   })
 }
@@ -2146,7 +1964,7 @@ mod tests {
   /// left alone.
   ///
   /// Every one of these is the alternative to the one bad default: counting it
-  /// as a photo, grouping it, retiring it, exporting it, or handing it to a run
+  /// as a photo, grouping it, retiring it, or handing it to a run
   /// that would then overwrite it. `check` is where such a row surfaces, and
   /// `get` — the read that every write is guarded by — refuses to answer rather
   /// than guess, which is why the row cannot be requeued either.
@@ -2207,9 +2025,6 @@ mod tests {
       "and the id it was holding is gone"
     );
 
-    // Not exported: `decisions.tsv` is the record of decisions this build can
-    // name, and a row it cannot read is not one it should be rendering.
-    assert!(m.decisions().unwrap().is_empty());
     // Not standing behind a cluster, and not a keeper awaiting a caption.
     assert!(m.cluster_rows().unwrap().is_empty());
     assert!(m.caption_targets(true).unwrap().is_empty());
@@ -2680,10 +2495,9 @@ mod tests {
     );
   }
 
-  /// A folder move is a write, so it dates the row — which is the whole `recorded`
-  /// column of `decisions.tsv`, and the only date on a hand's gesture. Leaving it at
-  /// the ingest that placed the photo would date tonight's veto to last spring, and a
-  /// reader has nothing else to check it against.
+  /// A folder move is a write, so it dates the row — the only date a hand's gesture
+  /// has. Leaving it at the ingest that placed the photo would date tonight's veto to
+  /// last spring, and a reader with `sqlite3` has nothing else to check it against.
   #[test]
   fn a_folder_move_dates_the_row() {
     let m = mem();
@@ -2700,10 +2514,6 @@ mod tests {
         params![1_720_967_422],
       )
       .unwrap();
-    assert!(
-      m.decisions().unwrap().is_empty(),
-      "a keeper has no line: only the residue is exported"
-    );
 
     // Exactly what the folder audit does when a JPEG turns up in `exclude/`.
     m.set_state(
@@ -2714,10 +2524,16 @@ mod tests {
     )
     .unwrap();
 
-    let rows = m.decisions().unwrap();
-    assert_eq!(rows.len(), 1);
+    let written: i64 = m
+      .conn()
+      .query_row(
+        "SELECT ingested_at FROM photos WHERE src_path = ?1",
+        params!["/a.jpg"],
+        |r| r.get(0),
+      )
+      .unwrap();
     assert!(
-      rows[0].ingested_at > 1_720_967_422,
+      written > 1_720_967_422,
       "the move has to be the last thing that wrote this row"
     );
   }

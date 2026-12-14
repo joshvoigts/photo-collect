@@ -465,9 +465,9 @@ fn name(
   if let Some(dist) = member.near_dist {
     field(&mut line, "d", &dist.to_string());
   }
-  // The same spelling `decisions.tsv` uses, so one source is spelled one way
-  // everywhere this tool writes text about it — and so that [`parse_name`], which
-  // reads it back, has one writer to be the inverse of rather than two.
+  // One spelling for one source, everywhere this tool writes text about it — the
+  // same one [`parse_name`] reads back, so a `dup=` line has one writer to be the
+  // inverse of rather than two.
   let identity =
     form.identity(salt, Path::new(&member.src_path)).record();
   if !identity.is_empty() {

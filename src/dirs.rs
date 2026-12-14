@@ -1,11 +1,11 @@
 //! Where the two folders are.
 //!
 //! `final/` and `exclude/` *are* the library: a photo's folder is the human's answer
-//! about it, and the two records beside them live in one of their parents. This
-//! module resolves `[paths]` to those folders, creates them, clears what a killed run
-//! left in them, and says where a given filename stands. It reads nothing about a
-//! photo: [`crate::audit`] asks the folders what they say, [`crate::pipeline`] puts
-//! files in them, [`crate::rebuild`] reads them back whole.
+//! about it. This module resolves `[paths]` to those folders, creates them, proves
+//! they can be written, clears what a killed run left in them, and says where a given
+//! filename stands. It reads nothing about a photo: [`crate::audit`] asks the folders
+//! what they say, [`crate::pipeline`] puts files in them, [`crate::rebuild`] reads
+//! them back whole.
 //!
 //! **Two folders, because there are two answers and nothing in between.** A failure
 //! is not one of them: it is not an answer about the photo, so it gets no folder —
@@ -23,6 +23,7 @@
 use crate::config::Config;
 use crate::manifest::Status;
 use anyhow::{Context, Result};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// Where a photo's JPEG is. The folder a file is in *is* the human's answer about
@@ -143,6 +144,42 @@ impl Dirs {
     self.answers().map(|(_, dir)| dir)
   }
 
+  /// Prove both folders can be written, and say which one cannot.
+  ///
+  /// **By writing, not by reading the mode bits.** The case this exists for is a
+  /// share mounted read-only, which reports itself writable right up until the run
+  /// that has already asked a model about thirty thousand photos tries to leave
+  /// something in it. [`Dirs::prepare`]'s `create_dir_all` is not this check: it
+  /// succeeds against a folder that exists and cannot be written to, which is
+  /// exactly the shape of a read-only mount point.
+  ///
+  /// **Called at the front of a run, before the manifest is opened**, because the
+  /// expensive thing a run spends is model calls, and a destination that cannot
+  /// receive them should be discovered in the first second rather than the last.
+  /// A run that discovers it later does not lose the photos — every one is retried,
+  /// since a folder's row with no JPEG in it is owed a JPEG — but it pays for the
+  /// decisions twice over and prints a summary line made of failures.
+  ///
+  /// `File::create`, not `create_new`, so two runs checking one folder both
+  /// succeed — which is the truth — instead of one reporting a folder it can write
+  /// as a folder it cannot. The probe is deleted again; a leftover dotfile is noise
+  /// in a folder nobody reads, and nothing here mistakes it for an output: both the
+  /// audit and a rebuild only look at files ending `.jpg`. It is named for the tool
+  /// rather than for either folder, because it belongs to neither.
+  pub(crate) fn probe_writable(&self) -> Result<()> {
+    for dir in self.present() {
+      let probe = dir.join(PROBE);
+      File::create(&probe).with_context(|| {
+        format!(
+          "{what} cannot be written to, and a run places photos in it",
+          what = dir.display()
+        )
+      })?;
+      let _ = std::fs::remove_file(&probe);
+    }
+    Ok(())
+  }
+
   /// Where `name` lives now, if anywhere.
   pub(crate) fn locate(
     &self,
@@ -175,49 +212,10 @@ impl Dirs {
       Folder::Exclude => self.exclude_dir.as_path(),
     }
   }
-
-  /// Where a library's two records live: the parent of `exclude/`, whoever
-  /// spelled the path.
-  ///
-  /// `exclude/`'s parent is one of the two library roots, and the records belong
-  /// with the library rather than inside either folder of it; see
-  /// [`crate::export`].
-  ///
-  /// **One function because two spellings of this rule are a quiet data-loss
-  /// bug.** The command that renders the records and the one that reads them back
-  /// ask this the same question, and the day one of them grows a fallback of its
-  /// own — a configured path, a default when there is no parent — the reader looks
-  /// in a folder the writer never wrote to, finds no `decisions.tsv`, and rebuilds
-  /// a library with no exclusions in it while reporting success. The fallback
-  /// decision is made here, once: no parent is an error, never a guess.
-  ///
-  /// The path is anchored but not canonicalized, which is deliberate.
-  /// Canonicalizing `exclude/` and taking its parent — the obvious version — fails
-  /// on a library that has not run yet, and the fallback then prints one spelling
-  /// of the records folder before the first run and another after it, which is
-  /// exactly the sort of thing a human comparing two `exports:` lines reads as two
-  /// different folders. A relative `[paths].exclude = "exclude"` also has no
-  /// parent until it is anchored, and an empty one would put the records in
-  /// whatever directory the tool happened to be started from. Nothing here compares
-  /// this path against a manifest path — the identity column comes from `src_path`,
-  /// not from the folder — so the spelling only has to be the same twice, not the
-  /// canonical one.
-  pub fn records_dir(exclude: &Path) -> Result<PathBuf> {
-    let exclude = if exclude.is_absolute() {
-      exclude.to_path_buf()
-    } else {
-      std::env::current_dir()
-        .context("finding the current directory")?
-        .join(exclude)
-    };
-    exclude.parent().map(Path::to_path_buf).with_context(|| {
-      format!(
-        "{} has no parent folder to hold the records beside it",
-        exclude.display()
-      )
-    })
-  }
 }
+
+/// The probe that proves a folder can be written, deleted again at once.
+const PROBE: &str = ".photo-collect-probe";
 
 /// The canonical spelling of a path, or the path as given when it cannot be
 /// canonicalized — which is only when it does not exist yet.
@@ -269,44 +267,64 @@ mod tests {
 
   static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 
-  /// The records folder, spelled by the command that writes the two files and by
-  /// the one that reads them back.
+  /// A folder that cannot be written is a startup error naming *that* folder, not a
+  /// run that finds out after it has spent the model calls.
   ///
-  /// They used to be two functions walking up from `exclude/`, and they agree
-  /// today only because neither grows a fallback the other does not — which is the
-  /// failure this test exists to catch, since a reader that looks in the wrong
-  /// folder reports an empty library rather than an error.
+  /// [`Dirs::prepare`] is not this check: its `create_dir_all` succeeds against a
+  /// folder that exists and cannot be written to, which is exactly what a read-only
+  /// mount point is. So the proof has to be a write, and a write is worth one here
+  /// against a run that would otherwise make thirty thousand of them.
   #[test]
-  fn export_and_rebuild_name_one_records_folder() {
-    let tmp = TempDir::new("records");
-    let root = tmp.0.join("lib");
+  #[cfg(unix)]
+  fn a_folder_that_cannot_be_written_is_named_at_startup() {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("probe");
+    let root = &tmp.0;
+    let final_dir = root.join("final");
     let exclude = root.join("exclude");
-    std::fs::create_dir_all(&exclude).unwrap();
+    for dir in [&final_dir, &exclude] {
+      std::fs::create_dir_all(dir).unwrap();
+    }
     let cfg = Config {
       paths: Paths {
         sources: vec![],
-        final_dir: Some(root.join("final")),
+        final_dir: Some(final_dir.clone()),
         exclude: Some(exclude.clone()),
       },
       ..Default::default()
     };
+    let dirs = Dirs::resolve(&cfg).unwrap();
 
-    // `photo-collect export`'s answer, which is the folder it writes into.
-    let written = crate::export::prepare(&cfg).unwrap();
-    // `photo-collect rebuild`'s answer, off the resolved library.
-    let read =
-      Dirs::records_dir(&Dirs::resolve(&cfg).unwrap().exclude_dir)
-        .unwrap();
-    assert_eq!(written, read);
-    assert_eq!(written, root, "beside `exclude/`, not inside it");
+    // Writable: the probe comes and goes, leaving nothing behind for a later
+    // listing to mistake for an output.
+    dirs.probe_writable().unwrap();
+    assert!(!final_dir.join(PROBE).exists());
+    assert_eq!(jpegs_in(&final_dir), 0);
 
-    // Re-rooting at a library moves the records with it: a restored backup carries
-    // its own history, and reading the live library's would be reading another
-    // library's decisions.
-    let rooted =
-      Dirs::records_dir(&Dirs::from_root(&root, &cfg).exclude_dir)
-        .unwrap();
-    assert_eq!(rooted, root);
+    std::fs::set_permissions(&exclude, Permissions::from_mode(0o500))
+      .unwrap();
+    let err = dirs.probe_writable().unwrap_err().to_string();
+    // Restored before the asserts, so a failure here does not leave a folder
+    // `TempDir` cannot delete behind for the next run to trip over.
+    std::fs::set_permissions(&exclude, Permissions::from_mode(0o700))
+      .unwrap();
+    assert!(err.contains("cannot be written to"), "{err}");
+    assert!(err.contains(&exclude.display().to_string()), "{err}");
+    assert!(
+      !err.contains(&final_dir.display().to_string()),
+      "the message names the folder that failed, not the library: {err}"
+    );
+  }
+
+  /// Files a listing would call an output, which is what "nothing left behind"
+  /// has to mean here: both the audit and a rebuild read `.jpg` files.
+  fn jpegs_in(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+      .unwrap()
+      .flatten()
+      .filter(|e| e.path().extension().is_some_and(|x| x == "jpg"))
+      .count()
   }
 
   /// `--from` re-roots the two folders and nothing else: the names stay the

@@ -53,8 +53,7 @@ A failure gets no folder, and that is deliberate: "the model did not answer" is 
 | `ingest` | the whole pipeline: reconcile your hand moves, convert, dedupe, decide, place, regroup occasions |
 | `stats` | manifest counts — statuses, decisions, categories, sizes, what's excluded |
 | `check` | audit: manifest vs files, and each JPEG vs its own provenance. Read-only |
-| `rebuild` | write a fresh manifest out of the JPEGs and the two records beside them |
-| `export` | rewrite `decisions.tsv` and `occasions.tsv` (every run does this anyway) |
+| `rebuild` | write a fresh manifest out of the JPEGs in the two output folders |
 | `occasions` | list the sessions the capture times spell; `--name`, `--suggest` |
 | `grep WORDS…` | find keepers by the words in their captions |
 
@@ -74,7 +73,7 @@ Two things about `--re-ask`: it deliberately does not touch exclusions or duplic
 
 `ingest` needs a model to decide with: `[model].url`, or `--server`. There is no flag that converts a library without one, because there is no folder left to put the undecided results in honestly. `--dry-run` is the run that asks for nothing and so needs nothing.
 
-The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys each source by `(path, size, mtime)`, so a re-run only processes what is new or changed, and a killed run resumes where it stopped — a `.part` file left behind by the kill is cleared by the next run. A source tree that has been renamed, remounted, or restored from backup follows its rows instead of being re-ingested ([the cascade](docs/design.md#why-re-running-is-cheap-the-cache-key-and-the-cascade)).
+The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys each source by `(path, size, mtime)`, so a re-run only processes what is new or changed, and a killed run resumes where it stopped — a `.part` file left behind by the kill is cleared by the next run. A run also proves both output folders can be written before it asks the model about anything, so a share mounted read-only costs you a sentence at the start rather than thirty thousand decisions. A source tree that has been renamed, remounted, or restored from backup follows its rows instead of being re-ingested ([the cascade](docs/design.md#why-re-running-is-cheap-the-cache-key-and-the-cascade)).
 
 A run prints one summary line, in the order it earns the numbers:
 
@@ -134,8 +133,6 @@ url  = "http://192.0.2.50:8080"         # llama-server base URL; a trailing /v1 
 name = "d1-2B"
 exclude_categories = ["blur", "sensitive", "document", "screenshot"]
 review_lo = 0.35                          # at or above this, an excluded answer takes the photo out
-review_hi = 0.65                          # past this the model was not unsure; the number says which
-                                          # questions carried an exclusion
 category_min = 0.5                        # the floor at which an answer counts as a category
 
 [dedup]
@@ -183,7 +180,7 @@ Two judge the photo itself, and are stored as probabilities and never listed as 
 
 Every one is answerable from the frame alone, by someone who has never met the photographer — which is why there is no `travel` question, and why `occasion` asks whether a celebration is *visible* rather than whether the photo was taken at one.
 
-Calibrate before trusting the defaults: the model ships calibrated in general, not for your library, and `review_lo` is where a bad number bites — set it too low and keepers start landing in `exclude/`. Run a few hundred labeled photos through and read what came back: `exiftool -UserComment` prints one photo's probabilities out of its own file, and `decisions.tsv` names the question behind every exclusion.
+Calibrate before trusting the defaults: the model ships calibrated in general, not for your library, and `review_lo` is where a bad number bites — set it too low and keepers start landing in `exclude/`. Run a few hundred labeled photos through and read what came back: `exiftool -UserComment` prints one photo's probabilities out of its own file, `review_lo` is the line they are read against, and whichever excluded question cleared it is why that photo is out. Nothing spells the sentence for you — `stats` prints the configured exclusion list and the counts, and the numbers are where the detail lives.
 
 Two server-side details are worth confirming before a long run, because if either is wrong it fails *every* photo rather than a few: `/v1/systemone` reads label probabilities, so llama-server may need `--logprobs-mode raw_logprobs`; and every request sends `"state": null` with the image as the whole state, which some checkpoints reject. The cheap test is an `ingest` over a handful of photos — a server that has this wrong fails all of them, and the summary line says so in seconds.
 
@@ -208,7 +205,7 @@ Why sixteen independent questions rather than one multiple choice, and why exclu
 | `DateTimeOriginal`, `DateTimeDigitized` | the capture time the filename is spelled from |
 | `ImageDescription` | the caption, once `--describe` has written one |
 | `Software` | `photo-collect` and the version that wrote the file |
-| `UserComment` | a line-oriented `key=value` packet: `pc=1`, `fmt=`, `size=`, `mtime=`, `sha=`, `phash=`, `taken=`, the source identity, `ans=` (the model's probabilities as JSON), and one `dup=` line per source folded in by dedup |
+| `UserComment` | a line-oriented `key=value` packet: `pc=1`, `fmt=`, `size=`, `mtime=`, `w=` and `h=` (the source's pixels, before any resize), `sha=`, `phash=`, `taken=`, the source identity, `ans=` (the model's probabilities as JSON), and one `dup=` line per source folded in by dedup |
 
 `exiftool -UserComment final/20240714-143022_a1b2c3d4.jpg` prints it. Three things follow from the packet being written rather than copied:
 
@@ -228,7 +225,7 @@ A library assembled from four people's drives puts four names and their folder h
 
 A file keeps whichever form it was written in until it is rewritten for a reason that already existed, so changing this key moves the library forward lazily. ([More](docs/design.md#why-name-is-the-default-identity))
 
-**The manifest is a cache, not the only record.** Everything it knows about a photo lives either inside that photo's file or in the two records beside the folders, and `photo-collect rebuild` is the proof: it writes a fresh database out of the output folders, `decisions.tsv` and `occasions.tsv` alone, and prints what it could not recover.
+**The manifest is a cache, not the only record.** Everything it knows about a photo lives inside that photo's own file, and `photo-collect rebuild` is the proof: it writes a fresh database out of the two output folders and nothing else — one packet read per JPEG — and prints what it could not recover.
 
 ```sh
 photo-collect rebuild                    # over the configured folders
@@ -236,27 +233,6 @@ photo-collect rebuild --from /mnt/backup # out of a copy, nothing configured
 ```
 
 It inherits the library's salt rather than minting one, and refuses without `--salt` when there is nothing to inherit from. The database it replaces is kept beside the new one under a timestamped name. [What does and doesn't come back](docs/design.md#what-does-not-come-back).
-
-## The records beside the photos
-
-Exclusions, failures, and the names you gave your sessions have no keeper to carry them, so they are written out as two tab-separated files in the parent of `exclude/`, at the end of every run:
-
-```
-exclude/../decisions.tsv   one line per excluded or errored photo
-exclude/../occasions.tsv   one line per session anyone has named or guessed
-```
-
-```
-status    sha256  phash             identity                                       reason                recorded
-excluded  3f9a…   deadbeefdeadbeef  dir=9f2c8ab13c4d5e6f;name=IMG_4471.HEIC        too small: 600x800    2024-07-14T14:30:22Z
-excluded  81be…   1122334455667788  dir=9f2c8ab13c4d5e6f;name=DSC_0412.CR3         exclude(blur)         2024-07-16T09:12:44Z
-excluded  c404…   9a8b7c6d5e4f3a2b  dir=22aa11bb33cc44dd;name=IMG_2011.HEIC        keep by hand          2024-08-02T20:05:10Z
-error                               dir=22aa11bb33cc44dd;name=notes.pdf            unsupported image data 2024-08-02T20:05:11Z
-```
-
-`reason` says *who* acted: `exclude(blur)` is the model, `keep by hand` is you, `too small: 600x800` is the size floor, and a failure prints its own error text rather than a decision from an earlier attempt that did decide. The hashes are written in full (64 and 16 digits) and are empty only on a failure that never got as far as decoding. Lines starting with `#` are comments. Both files follow `[output].identity`, same as a JPEG does.
-
-They are generated, never maintained — one query and one write per run, and neither is rewritten unless its bytes changed. `photo-collect export` does it on demand. Back these two files up with the library: they are the only piece of state that has to be. What they cannot do is remember a decision nobody recorded.
 
 ## Occasions
 
@@ -336,7 +312,6 @@ A format this build can't decode is recorded as `unsupported` and skipped, count
 
 - RAW orientation is read from EXIF and applied here; if a RAW ever comes out double-rotated, rawler is already applying it and the `apply_orientation` call in `decode.rs` should go.
 - HEIC rotation is applied by `zune-heic` and the EXIF date is read separately — verify on a sample that iPhone photos come out upright exactly once. 10-bit HEIC is rejected and recorded as an error.
-- Review-folder promotion is manual: move the file, and the manifest keeps recording the model's original decision.
 - Timestamps mix two bases: EXIF capture times are local, the mtime fallback is UTC. Inside the tool the difference is voted out of the library itself; outside it, a `sqlite3` query over `taken_at` is still comparing two clocks.
 - Filenames that are not valid UTF-8 are skipped and reported, not ingested: rows are keyed by path text, and a lossy conversion would let two files claim the same row.
 - Rows written by the three-question build keep their decision but lose their probabilities, and that migration is a one-way door: copy `db.sqlite3` before the first run of a new build if you want the option of going back.
@@ -346,4 +321,5 @@ A format this build can't decode is recorded as `unsupported` and skipped, count
 ## Documentation
 
 - [docs/design.md](docs/design.md) — why it works this way. The reasoning behind every choice above, including the ones that look like quirks.
-- `docs/plan-v1.md` … `docs/plan-v4.md` — the retired records of the four phases. All four are shipped and no plan is in progress; a new one starts at `PLAN.md`. When a document and the code disagree, the code is right.
+- [PLAN.md](PLAN.md) — the plan in progress: two folders, and a manifest that is only a cache.
+- `docs/plan-v1.md` … `docs/plan-v4.md` — the retired records of the four phases before it. When a document and the code disagree, the code is right.

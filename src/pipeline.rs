@@ -17,7 +17,6 @@ use crate::decode;
 use crate::decode::Format;
 use crate::describe;
 use crate::dirs::{canonical, Dirs, Folder};
-use crate::export;
 use crate::manifest::{HashIndex, Manifest, Record, Status};
 #[cfg(test)]
 use crate::model::FakeJudge;
@@ -330,7 +329,7 @@ struct Ctx<'a> {
   /// What the operator considers a bad photo: the excluded question ids and the
   /// thresholds. Borrowed from the one value [`ingest`] builds, because the
   /// warning that counts hand overrules and the workers that place photos have to
-  /// be reading the same policy — `classify` and `reasons` certainly do.
+  /// be reading the same policy — every `classify` in a run reads this one value.
   criteria: &'a Criteria,
   /// The library's salt, read once from `meta` at startup rather than minted per
   /// file: a run that minted its own would write digests that no other run can
@@ -513,17 +512,12 @@ pub(crate) fn ingest(
   }
   let dirs = Dirs::resolve(cfg)?;
 
-  // Prove the export folder can be written now rather than at the end.
-  // `decisions.tsv` is the record of what this run threw away, and a run that cannot
-  // leave one behind should find out before it spends six hours and thirty thousand
-  // model calls rather than after: a silently unwritten record is a decision record
-  // that quietly stopped existing, and the next run re-decodes, re-encodes and
-  // re-asks photos somebody already said no to.
-  //
-  // `--dry-run` is exempt for the reason every such guard here is: it writes nothing,
-  // and pricing a run against a read-only destination is worth being able to do.
+  // Prove the two folders can be written before anything expensive is spent finding
+  // out. `--dry-run` is exempt for the reason every such guard here is: it writes
+  // nothing, and pricing a run against a destination that is read-only today is a
+  // thing worth being able to do.
   if !opts.dry_run {
-    export::prepare(cfg)?;
+    dirs.probe_writable()?;
   }
 
   let manifest = Manifest::open(state_path)?;
@@ -749,10 +743,6 @@ pub(crate) fn ingest(
     // so a run with nothing to process still has work for this pass — and the run
     // that first reaches an already-ingested library is exactly such a run.
     stamp_clusters(&manifest, cfg, &salt)?;
-    // The records before the captions, which is the one pass measured in hours: a
-    // sweep someone kills at 3am should not also have lost the record of yesterday's
-    // exclusions, and neither file says anything about a caption.
-    export::refresh(cfg, &manifest)?;
     // A run with nothing to *process* is the common way a caption pass gets
     // started — the library is already ingested, and tonight's job is the
     // captions — so this path runs it too, the same way it refreshes occasions.
@@ -889,11 +879,6 @@ pub(crate) fn ingest(
   // below, which is that a run should not spend the night describing photos the
   // decision, or a hand tomorrow, is about to throw out.
   stamp_clusters(&manifest, cfg, &salt)?;
-  // The records before the captions: they cost two queries and a write, and a
-  // caption sweep that runs all night and gets killed should not also have lost the
-  // record of what this run decided to throw away. Neither file says anything about a
-  // caption, so nothing here waits on one.
-  export::refresh(cfg, &manifest)?;
   // Captions last: they are the slow pass by a wide margin, they read the JPEGs
   // the workers just placed, and a run that has not finished deciding should not
   // spend the night describing photos that the decision (or a human moving the
@@ -1608,8 +1593,10 @@ fn process_one(
   // `long_side` never makes it look small. Panos and tall scans pass: the
   // long side is the measure of whether there is enough picture left.
   let (w, h_px) = decoded.size;
-  let too_small = ctx.cfg.output.min_long_side > 0
-    && w.max(h_px) < ctx.cfg.output.min_long_side;
+  // One call owns both the rule and its sentence, because the recovery that reads
+  // this photo's file later has to print the same words from the same test.
+  let floor_note = ctx.cfg.output.floor_note(w, h_px);
+  let too_small = floor_note.is_some();
 
   let img = decoded.image;
   let h = phash::phash(&img);
@@ -1686,6 +1673,11 @@ fn process_one(
     fmt: Some(format.as_str().into()),
     size: Some(f.size),
     mtime_ns: Some(f.mtime_ns),
+    // The pixels the floor above was judged on, in the file rather than only in the
+    // row: `[output].long_side` has already shrunk `img`, so these are the one record
+    // of the measurement, and a rebuild is the reader that needs them.
+    width: Some(w as i64),
+    height: Some(h_px as i64),
     sha256: Some(sha.clone()),
     // An undersized photo says nothing about its perceptual hash for the same
     // reason its row does not: it is not in the dedup index, and a file claiming
@@ -1739,12 +1731,7 @@ fn process_one(
   let (folder, decision, answers, note) = if too_small {
     // Out on a rule rather than on an answer, so there is no word, and the floor
     // writes its own reason every time it speaks.
-    (
-      Folder::Exclude,
-      None,
-      None,
-      Some(format!("too small: {w}x{h_px}")),
-    )
+    (Folder::Exclude, None, None, floor_note)
   } else if let Some((r, folder)) = re_render {
     (
       folder,
@@ -1944,15 +1931,15 @@ fn claim_output_name(
 #[cfg(test)]
 mod tests {
   /// Step 3: one library, driven end to end. In its own file because it spans the
-  /// whole crate — the walk, the folders, both models, the two records beside the
-  /// photos and the rebuild that is the point of all of it — rather than one module.
+  /// whole crate — the walk, the folders, both models and the rebuild that is the
+  /// point of all of it — rather than one module.
   mod scenario;
 
   use super::*;
   use crate::audit::{check, Field, Report};
   use crate::config::{Paths, Workers};
   use crate::dirs::{Dirs, Folder};
-  use crate::manifest::{Listing, UnreadableRow};
+  use crate::manifest::{Listing, Session, UnreadableRow};
   use crate::model::{FakeJudge, FakeWriter};
   use crate::provenance::{dir_digest, Identity, IdentityForm};
   use std::fs::{FileTimes, OpenOptions};
@@ -2257,7 +2244,7 @@ mod tests {
   /// reasonable assumption that it was only re-reading the library.
   #[test]
   fn an_overrule_is_a_decision_that_disagrees_with_its_answers() {
-    let criteria = Criteria::new(vec!["blur".into()], 0.3, 0.7);
+    let criteria = Criteria::new(vec!["blur".into()], 0.3);
     let decided = |decision: &str, answers: &str| Record {
       decision: Some(decision.into()),
       answers: Some(answers.into()),
@@ -3240,26 +3227,17 @@ mod tests {
     assert_eq!(listing(&sc.fx.f).len(), 1);
     assert_eq!(listing(&sc.fx.x).len(), 3);
 
-    // And the row agrees with the folder, in the words the export prints. An
-    // exclusion is terminal the moment it is written, so it is a status of its
-    // own and not merely `placed` with a decision on it.
+    // And the row agrees with the folder. An exclusion is terminal the moment it is
+    // written, so it is a status of its own and not merely `placed` with a decision
+    // on it. The probabilities behind that word are the rest of the record: nothing
+    // beside the row, or beside the file, explains an exclusion in prose any more.
     let row = sc.row("blur.jpg");
     assert_eq!(row.status, Status::Excluded);
     assert_eq!(row.decision.as_deref(), Some("exclude"));
-    assert_eq!(
-      decide::explain(
-        row.decision.as_deref(),
-        row
-          .answers
-          .as_deref()
-          .and_then(decide::Answers::from_json)
-          .as_ref(),
-        &cfg.model.criteria(),
-      )
-      .as_deref(),
-      Some("exclude(blur)"),
-      "an exclusion names the question that objected, derived from the stored \
-       probabilities rather than recorded beside them"
+    assert!(
+      row.answers.as_deref().is_some_and(|a| a.contains("blur")),
+      "the question behind the word is stored with it: {:?}",
+      row.answers
     );
   }
 
@@ -5547,91 +5525,17 @@ mod tests {
     );
   }
 
-  /// Where the records live, spelled the way `export` spells it: the parent of
-  /// `exclude/`, so one file covers a library whose two folders sit on two mounts.
-  fn record(fx: &Fixture, name: &str) -> PathBuf {
-    fx.x.parent().unwrap().join(name)
-  }
-
-  /// The three ways a photo can leave this run are three different outcomes, and only
-  /// two of them have a row that no JPEG can explain. So the record says one line for
-  /// the exclusion — whose *reason* is in no file — and one for the failure, which has
-  /// no file at all, and nothing for the keeper, whose own packet already says
-  /// everything the line would.
+  /// What step 2 made the rule and step 3 left standing: an exclusion whose JPEG is
+  /// gone is a missing *target*, so the next run writes it again out of the row — and
+  /// the reason the row holds is the floor's own words, unchanged, because re-rendering
+  /// a decision does not re-make it.
   #[test]
-  fn a_run_writes_the_decisions_no_keeper_carries() {
-    let fx = Fixture::new("records");
-    make_jpeg(&fx.s.join("keeper.jpg"), 0);
-    make_jpeg_sized(&fx.s.join("tiny.jpg"), 1, 40);
-    std::fs::write(
-      fx.s.join("broken.jpg"),
-      b"a text file wearing a photo's name",
-    )
-    .unwrap();
-
-    let mut cfg = fx.config();
-    cfg.output.min_long_side = 64;
-    let summary = kept(&cfg, &fx.db).unwrap();
-    assert_eq!((summary.too_small, summary.errors), (1, 1));
-
-    let text =
-      std::fs::read_to_string(record(&fx, "decisions.tsv")).unwrap();
-    let lines: Vec<&str> = text.lines().skip(2).collect();
-    assert_eq!(lines.len(), 2, "one per row, no more: {lines:?}");
-    assert!(
-      lines.iter().any(|l| l.starts_with("excluded")
-        && l.contains("too small: 40x40")),
-      "the size floor's own words: {lines:?}"
-    );
-    // The failure carries its reason and no hashes, because it never got far
-    // enough to have any — an empty cell is the truth, not a gap to paper over.
-    let broken = lines
-      .iter()
-      .find(|l| l.starts_with("error"))
-      .unwrap()
-      .to_string();
-    assert!(broken.contains("\t\t\t"), "no sha, no phash: {broken}");
-    assert!(
-      !text.contains("keeper.jpg"),
-      "a keeper is not in this file: {text}"
-    );
-    // The identity column is spelled as config says *and* as the JPEG would spell
-    // it, from the library's one salt, so one `grep` serves both.
-    assert!(
-      broken.contains("broken.jpg")
-        && text.contains(&format!(
-          "dir={};name=tiny.jpg",
-          dir_digest(&salt_of(&fx.db), &fx.s.to_string_lossy())
-        )),
-      "{text}"
-    );
-    // And the other record exists too, empty of labels rather than missing.
-    assert!(record(&fx, "occasions.tsv").exists());
-  }
-
-  /// What step 2 changed about the record beside the folders. `decisions.tsv` used
-  /// to be the only place an exclusion whose JPEG had been deleted still existed,
-  /// which is why emptying `exclude/` was safe and why this file had to be there.
-  /// Now a run puts the file back, so the record is a *rendering* of a decision
-  /// rather than the last copy of one — and the test for that is that the reason
-  /// comes back unchanged out of a row that was rewritten, and the JPEG comes back
-  /// beside it.
-  #[test]
-  fn an_emptied_exclude_folder_rewrites_the_row_and_the_record() {
-    let fx = Fixture::new("records-emptied");
+  fn an_emptied_exclude_folder_is_refilled_by_the_same_rule() {
+    let fx = Fixture::new("exclude-emptied");
     make_jpeg_sized(&fx.s.join("tiny.jpg"), 0, 40);
     let mut cfg = fx.config();
     cfg.output.min_long_side = 64;
     kept(&cfg, &fx.db).unwrap();
-
-    let path = record(&fx, "decisions.tsv");
-    let first = export::read_decisions(&path).unwrap();
-    assert_eq!(first.len(), 1);
-    assert_eq!(
-      first[0].reason.as_deref(),
-      Some("too small: 40x40"),
-      "the size floor's own words, out of the row"
-    );
 
     for entry in std::fs::read_dir(&fx.x).unwrap().flatten() {
       std::fs::remove_file(entry.path()).unwrap();
@@ -5649,124 +5553,78 @@ mod tests {
       .unwrap()
       .unwrap();
     assert_eq!(row.status, Status::Excluded);
-    let after = export::read_decisions(&path).unwrap();
     assert_eq!(
-      after
-        .iter()
-        .map(|l| (l.status, l.reason.clone()))
-        .collect::<Vec<_>>(),
-      first
-        .iter()
-        .map(|l| (l.status, l.reason.clone()))
-        .collect::<Vec<_>>(),
-      "and re-rendering the record out of the rewritten row says the same thing"
+      row.error.as_deref(),
+      Some("too small: 40x40"),
+      "and the row still says what put it out, out of its own mouth rather than \
+       out of a file beside the folder"
     );
   }
 
-  /// `photo-collect export` and the end of a run go through one function, which is
-  /// all "a rendering, so it cannot disagree" has to mean in order to be true — and
-  /// it is what lets v3 step 6's `rebuild` read this file instead of the database.
-  ///
-  /// `docs/plan-v3.md` phrases this as deleting the *manifest*; `export` renders the manifest,
-  /// so what is deleted here is the record, and what is asserted is that the run's
-  /// bytes and the command's bytes are the same bytes.
-  #[test]
-  fn a_record_written_without_a_run_matches_one_written_with_it() {
-    let fx = Fixture::new("records-rendered");
-    make_jpeg_sized(&fx.s.join("tiny.jpg"), 0, 40);
-    let mut cfg = fx.config();
-    cfg.output.min_long_side = 64;
-    kept(&cfg, &fx.db).unwrap();
-
-    let m = Manifest::open(&fx.db).unwrap();
-    let decisions = record(&fx, "decisions.tsv");
-    let occasions = record(&fx, "occasions.tsv");
-    let from_run = std::fs::read_to_string(&decisions).unwrap();
-
-    std::fs::remove_file(&decisions).unwrap();
-    let pass = export::write(&cfg, &m).unwrap();
-    assert_eq!(
-      std::fs::read_to_string(&decisions).unwrap(),
-      from_run,
-      "the command's bytes are the run's bytes"
-    );
-    assert!(
-      pass.files.iter().any(|f| f.written && f.path == decisions),
-      "the deleted one came back: {pass:?}"
-    );
-    assert!(
-      pass.files.iter().all(|f| f.path != occasions || !f.written),
-      "and the one that already said this was left alone: {pass:?}"
-    );
-
-    // A label is the one value in this database no pass can recompute, so it goes
-    // out beside the photos rather than living only in `db.sqlite3`.
-    m.set_name("20240615-180000", "Sample wedding").unwrap();
-    m.set_suggestion("20240609-120233", "picnic, dog").unwrap();
-    export::write(&cfg, &m).unwrap();
-    let named = std::fs::read_to_string(&occasions).unwrap();
-    assert!(named.contains("Sample wedding"), "{named}");
-    assert!(named.contains("picnic, dog"), "{named}");
-    assert!(
-      export::write(&cfg, &m).unwrap().is_quiet(),
-      "a third pass with nothing new to say writes nothing"
-    );
-  }
-
-  /// A parent that cannot be written is a startup error naming the path, not a
-  /// record that quietly stopped existing — and not one discovered after six hours
-  /// and thirty thousand model calls. The manifest is not even opened.
+  /// `--dry-run` promises to touch nothing, so it cannot also require somewhere to
+  /// write: pricing a run against a destination that is read-only today is a thing
+  /// worth being able to do. Every folder is sealed here — the two output folders as
+  /// well as their parent — because a run's writability probe is the only guard that
+  /// could object, and it is the one thing a dry run is exempt from.
   #[test]
   #[cfg(unix)]
-  fn a_run_refuses_a_folder_it_cannot_write_the_record_to() {
+  fn a_dry_run_needs_nowhere_to_write() {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
-    let fx = Fixture::new("records-readonly");
+    let fx = Fixture::new("read-only-lib");
     make_jpeg(&fx.s.join("a.jpg"), 0);
-    let parent = fx.x.parent().unwrap().to_path_buf();
-    std::fs::set_permissions(&parent, Permissions::from_mode(0o500))
+    let sealed = [&fx.f, &fx.x, fx.x.parent().unwrap()];
+    for dir in sealed {
+      std::fs::set_permissions(dir, Permissions::from_mode(0o500))
+        .unwrap();
+    }
+
+    let outcome = run(&fx.config(), PRICING_DESCRIBING, &fx.db);
+    // Restored before the assert, so a failed assert does not leave a folder
+    // `TempDir` cannot delete behind for the next test run to trip over.
+    for dir in sealed {
+      std::fs::set_permissions(dir, Permissions::from_mode(0o700))
+        .unwrap();
+    }
+
+    let summary = outcome.unwrap();
+    assert_eq!((summary.scanned, summary.todo), (1, 1));
+  }
+
+  /// The other half of that pair: a real run finds out in the first second.
+  ///
+  /// Nothing else on the way catches a read-only destination. `create_dir_all` —
+  /// what [`Dirs::prepare`] does — succeeds against a folder that exists and cannot
+  /// be written to, which is exactly what a read-only mount point is, and a run that
+  /// only fails at `write_output` still asks the model about every photo in the
+  /// library to end up with a summary line made of failures. Refusing before the
+  /// manifest is opened is the whole claim, so it is asserted with the database.
+  #[test]
+  #[cfg(unix)]
+  fn a_run_refuses_a_folder_it_cannot_place_photos_in() {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new("read-only-dest");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    std::fs::set_permissions(&fx.x, Permissions::from_mode(0o500))
       .unwrap();
 
     let outcome = kept(&fx.config(), &fx.db);
-    // Restored before the asserts below, so a failed assert does not leave a
-    // folder `TempDir` cannot delete behind for the next test run to trip over.
-    std::fs::set_permissions(&parent, Permissions::from_mode(0o700))
+    // Restored before the asserts below, for the same reason as above.
+    std::fs::set_permissions(&fx.x, Permissions::from_mode(0o700))
       .unwrap();
 
     let msg = format!(
       "{:#}",
       outcome
         .err()
-        .expect("a read-only destination stops the run")
+        .expect("a folder that cannot receive a JPEG stops the run")
     );
-    assert!(msg.contains("records cannot be written to"), "{msg}");
-    assert!(msg.contains(&parent.display().to_string()), "{msg}");
+    assert!(msg.contains("cannot be written to"), "{msg}");
+    assert!(msg.contains(&fx.x.display().to_string()), "{msg}");
     assert!(
       !fx.db.exists(),
-      "refused before the manifest is opened, not midway"
+      "refused before the manifest is opened, not midway: {msg}"
     );
-  }
-
-  /// `--dry-run` promises to touch nothing, so it cannot also require somewhere to
-  /// write: pricing a run against a destination that is read-only today is a thing
-  /// worth being able to do.
-  #[test]
-  #[cfg(unix)]
-  fn a_dry_run_needs_nowhere_to_write() {
-    use std::fs::Permissions;
-    use std::os::unix::fs::PermissionsExt;
-    let fx = Fixture::new("records-dry");
-    make_jpeg(&fx.s.join("a.jpg"), 0);
-    let parent = fx.x.parent().unwrap().to_path_buf();
-    std::fs::set_permissions(&parent, Permissions::from_mode(0o500))
-      .unwrap();
-
-    let outcome = run(&fx.config(), PRICING_DESCRIBING, &fx.db);
-    // Restored before the assert, as in the test above.
-    std::fs::set_permissions(&parent, Permissions::from_mode(0o700))
-      .unwrap();
-
-    let summary = outcome.unwrap();
-    assert_eq!((summary.scanned, summary.todo), (1, 1));
   }
 }

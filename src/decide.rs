@@ -2,8 +2,8 @@
 //! into one folder.
 //!
 //! Nothing here talks to a server. The questions are data, the answers are a map,
-//! and what sits between them — [`classify`], [`reasons`], [`explain`] — is
-//! arithmetic over numbers with a name attached, which is why every rule in this
+//! and what sits between them — [`classify`] — is arithmetic over numbers with a
+//! name attached, which is why every rule in this
 //! file has a test and why none of them needs a port. Asking is `model`'s job: it
 //! is handed [`questions`] to put in a request, and hands a reply back to
 //! [`parse_answers`].
@@ -256,12 +256,11 @@ impl Answers {
   }
 
   /// The questions the model failed to answer — the ones whose answer is not a
-  /// number. That is a response that never arrived rather than an unsure answer
-  /// about this photo, so it excludes whatever the exclusion list says, and so it
-  /// is named first in `reasons`: an exclusion nobody can explain is an exclusion
-  /// nobody acts on. Only current questions count, which is why a row asked under
-  /// an older set is silent rather than pinned out of the library by a gap in a
-  /// question nobody asks any more.
+  /// number. That is a response that never arrived rather than an unsure answer about
+  /// this photo, so it excludes whatever the exclusion list says: a photo this tool
+  /// could not read is not a photo it can vouch for. Only current questions count,
+  /// which is why a row asked under an older set is silent rather than pinned out of
+  /// the library by a gap in a question nobody asks any more.
   fn unanswered(&self) -> Vec<&'static str> {
     QUESTIONS
       .iter()
@@ -366,26 +365,21 @@ impl Decision {
   }
 }
 
-/// The list and the two thresholds a decision is made from, in one place so
-/// `classify` and `reasons` cannot drift apart.
+/// The list and the threshold a decision is made from, in one place so a photo's
+/// row and every later reader of it classify the same way.
 #[derive(Debug, Clone)]
 pub struct Criteria {
   /// A question on this list that the model said yes to sends the photo to
   /// `exclude/`. `[model] exclude_categories`.
   exclude: Vec<String>,
   /// `[model] review_lo`: the floor an excluded answer has to reach to take the
-  /// photo out. One definition, because [`Self::unsure`] reads the same number
-  /// from the other side and the two are one rule.
+  /// photo out.
   lo: f64,
-  /// `[model] review_hi`: past this an answer is not a wobble. Routes nothing —
-  /// both halves of the band go to `exclude/` — and only says which questions
-  /// [`reasons`] credits with the exclusion.
-  hi: f64,
 }
 
 impl Criteria {
-  pub fn new(exclude: Vec<String>, lo: f64, hi: f64) -> Self {
-    Self { exclude, lo, hi }
+  pub fn new(exclude: Vec<String>, lo: f64) -> Self {
+    Self { exclude, lo }
   }
 
   /// The excluded questions this photo answered, strongest first: the only
@@ -401,19 +395,6 @@ impl Criteria {
   /// question at or above the floor is an objection, and takes the photo out.
   fn objects(&self, p: f64) -> bool {
     p >= self.lo
-  }
-
-  /// An answer the model did not settle either way: past the floor, but not past
-  /// `review_hi`. Not a third outcome — an exclusion whose reason was a wobble,
-  /// which [`reasons`] says in as many words. A probability nothing resolved is
-  /// as uncertain as one inside the band: neither is an objection anyone read.
-  fn unsure(&self, p: f64) -> bool {
-    p.is_nan() || (self.objects(p) && p <= self.hi)
-  }
-
-  /// Far enough past the band that the answer is not a wobble.
-  fn out(&self, p: f64) -> bool {
-    p > self.hi
   }
 }
 
@@ -431,20 +412,17 @@ impl Criteria {
 /// out most of the library, because the categories overlap so much that several
 /// of them sit near 0.5 on an ordinary photo.
 ///
-/// **`review_hi` is deliberately absent here.** It splits the answers that
-/// object into the confident ones and the wobbling ones, and both go to the same
-/// folder: unsure is an answer, and there is nobody left to hand it to. What the
-/// number still decides is which questions [`reasons`] credits, and only where
-/// that is visible: a photo with one objected-to question prints `exclude(blur)`
-/// at 0.64 and at 0.66 alike, because that question is the reason either way. The
-/// two numbers part company only when several answers object and none of them is
-/// clear — which is where `exclude(blur)` starts meaning *"nothing clearer did"*
-/// rather than *"the model called this a blur"*.
+/// **There is one threshold.** The old band split the answers that object into
+/// confident ones and wobbling ones with a second key, `[model].review_hi`, and both
+/// halves went to the same folder: unsure is an answer, and there is nobody left to
+/// hand it to. Nothing downstream needed the distinction once the records beside the
+/// folders were gone — the probabilities travel in the JPEG, and
+/// `exiftool -UserComment` is where a person reads them — so the key went too.
 pub fn classify(a: &Answers, c: &Criteria) -> Decision {
   // A question the model failed to answer is not a number under the bar: there is
-  // no answer here to clear it, whatever the exclusion list says. It is an
-  // exclusion whose reason is that the read failed — not the same fact as a low
-  // score, and `reasons` names it first so nobody confuses the two.
+  // no answer here to clear it, whatever the exclusion list says. It is treated as
+  // an exclusion rather than a keep precisely because the read failed — a photo this
+  // tool cannot describe is not a photo it can vouch for.
   if !a.unanswered().is_empty() {
     return Decision::Exclude;
   }
@@ -453,106 +431,6 @@ pub fn classify(a: &Answers, c: &Criteria) -> Decision {
   } else {
     Decision::Keep
   }
-}
-
-/// Which questions put a photo where it is, as question names. Derived from the
-/// stored probabilities rather than recorded, so the label cannot drift from
-/// `classify` and no row needs a new field to explain itself.
-///
-/// `Keep` has no reason, because nothing was objected to. An exclusion names the
-/// questions that *carried* it — the ones past `review_hi` — and, when none got
-/// that far, the ones the band caught, which is what an exclusion made of wobbles
-/// honestly looks like: `blur=0.4, screenshot=0.5` has no single clear reason, and
-/// the list is the answer.
-pub fn reasons(
-  decision: Decision,
-  a: &Answers,
-  c: &Criteria,
-) -> Vec<&'static str> {
-  match decision {
-    Decision::Keep => vec![],
-    Decision::Exclude => {
-      // Questions the model failed to answer come first: they reach the folder
-      // whatever the exclusion list says, and a photo nobody can explain is a
-      // photo nobody acts on. A question can satisfy both rules at once, so the
-      // ones that follow drop anything already named.
-      let mut ids = a.unanswered();
-      let judged = c.judged(a);
-      // The questions that cleared `review_hi` — and, when none of them did, the
-      // ones the band caught instead. Not both: a wobble named beside a confident
-      // answer reads as a second reason, when the honest sentence is *"this one,
-      // and nothing was clearer than it"*, or *"nothing was clear, and these were
-      // the objections"*.
-      let clear: Vec<&'static str> = judged
-        .iter()
-        .filter(|(_, p)| c.out(*p))
-        .map(|(id, _)| *id)
-        .collect();
-      let named: Vec<&'static str> = if clear.is_empty() {
-        judged
-          .iter()
-          .filter(|(_, p)| c.unsure(*p))
-          .map(|(id, _)| *id)
-          .collect()
-      } else {
-        clear
-      };
-      for id in named {
-        if !ids.contains(&id) {
-          ids.push(id);
-        }
-      }
-      ids
-    }
-  }
-}
-
-/// The decision and the questions behind it, e.g. `exclude(blur)`.
-///
-/// Derived from the stored probabilities rather than recorded, so the label cannot
-/// drift from [`classify`] and no row needs a new field to explain itself. The one
-/// sentence is what the `decisions.tsv` export of everything that left the library
-/// prints, and it lives here beside [`reasons`] so no second reader can explain one
-/// photo another way.
-///
-/// `None` when there is no decision to explain at all: the size floor wrote a rule
-/// where the model did not, and a row a hand moved out of a folder the model never
-/// answered for has nothing either. Each caller says which in its own words rather
-/// than this function guessing.
-///
-/// A decision with nothing behind it is *not* `None`; it is the bare word. The two
-/// are different facts and the callers act on them apart: `None` is a rule or a hand
-/// moving a row the model never answered for, while `Some("exclude")` with no
-/// probabilities is still the model's decision and must keep its author. A row a
-/// hand moved into a folder by [`crate::manifest::Manifest::set_state`] — which
-/// writes a `decision` and cannot write probabilities it does not have — is of the
-/// second kind.
-pub fn explain(
-  decision: Option<&str>,
-  answers: Option<&Answers>,
-  criteria: &Criteria,
-) -> Option<String> {
-  let decision = decision?;
-  let Some(a) = answers else {
-    return Some(decision.to_string());
-  };
-  // A row from an older question set has probabilities for questions that no longer
-  // exist. Its decision still says where the JPEG belongs, which is all there is to
-  // honestly show it.
-  //
-  // Anything that is not `keep` is read as an exclusion, and the word itself is
-  // printed verbatim either way: an explanation is derived from the answers, but
-  // the decision is whatever the row says it was.
-  let d = match decision {
-    "keep" => Decision::Keep,
-    _ => Decision::Exclude,
-  };
-  let fired = reasons(d, a, criteria);
-  Some(if fired.is_empty() {
-    decision.to_string()
-  } else {
-    format!("{decision}({})", fired.join(","))
-  })
 }
 
 /// How many photos call themselves what: the category breakdown of `stats`.
@@ -601,7 +479,6 @@ mod tests {
   use super::*;
 
   const LO: f64 = 0.35;
-  const HI: f64 = 0.65;
   const THR: f64 = 0.5;
 
   fn strings(ids: &[&str]) -> Vec<String> {
@@ -610,7 +487,7 @@ mod tests {
 
   /// The rules a test judges by. `d()` is what an unconfigured run uses.
   fn criteria(ids: &[&str]) -> Criteria {
-    Criteria::new(strings(ids), LO, HI)
+    Criteria::new(strings(ids), LO)
   }
 
   fn d() -> Criteria {
@@ -717,49 +594,30 @@ mod tests {
     );
   }
 
-  /// At the floor it is out, under it nobody objected — and the band inside which
-  /// the model was unsure no longer routes anywhere, because there is nobody left
-  /// to hand an unsure answer to.
+  /// One number decides where a photo goes: at or above the floor an excluded answer
+  /// takes it out, under it nobody objected. Nothing between the floor and certainty
+  /// routes anywhere else, because there is nobody left to hand an unsure answer to —
+  /// `0.4` and `0.66` are one folder and one word, and the only thing that still
+  /// separates them is the probability itself, which travels inside the JPEG for
+  /// anyone who wants to read it.
   #[test]
-  fn the_floor_excludes_and_the_band_only_explains() {
-    for blur in [0.35, 0.5, 0.65, 0.66] {
+  fn the_floor_is_the_only_number_consulted() {
+    for blur in [0.35, 0.4, 0.5, 0.65, 0.66] {
       assert_eq!(
         classify(&a(&[("blur", blur), ("portrait", 0.9)]), &d()),
         Decision::Exclude,
-        "blur={blur}: at or above the floor, out"
+        "blur={blur}: at or above the floor, out — a wobble and a certainty alike"
       );
     }
     assert_eq!(
+      classify(&a(&[("blur", 0.34), ("portrait", 0.9)]), &d()),
+      Decision::Keep,
+      "a hundredth under it, and nobody objected"
+    );
+    assert_eq!(
       classify(&a(&[("sensitive", 0.34), ("portrait", 0.9)]), &d()),
       Decision::Keep,
-      "under it, nothing was objected to"
-    );
-  }
-
-  /// `review_hi` does not decide where the photo goes. It decides what is honest
-  /// to say about the exclusion: name the question that cleared the bar, and when
-  /// none did, name the wobbles that did instead — a photo excluded on `blur=0.4`
-  /// has no single clear reason, and `blur,screenshot` is the answer.
-  #[test]
-  fn a_confident_answer_is_what_reasons_names() {
-    let both = a(&[("blur", 0.95), ("screenshot", 0.5)]);
-    assert_eq!(reasons(Decision::Exclude, &both, &d()), ["blur"]);
-    // The confident question first, whatever the order the answers came in.
-    let reversed = a(&[("screenshot", 0.5), ("blur", 0.95)]);
-    assert_eq!(
-      reasons(Decision::Exclude, &reversed, &d()),
-      ["blur"],
-      "and the reason does not depend on the order the answers arrived in"
-    );
-    let wobbling = a(&[("blur", 0.4), ("screenshot", 0.5)]);
-    assert_eq!(
-      reasons(Decision::Exclude, &wobbling, &d()),
-      ["screenshot", "blur"],
-      "strongest first, as `judged` orders them"
-    );
-    assert!(
-      reasons(Decision::Keep, &a(&[("blur", 0.2)]), &d()).is_empty(),
-      "and a photo nobody objected to has no reason to give"
+      "and on any excluded question, not just the first"
     );
   }
 
@@ -788,10 +646,10 @@ mod tests {
     );
   }
 
-  /// The exclusion has to still be explainable after the run that produced it is
-  /// gone. A dropped non-answer is indistinguishable from never having asked, so
-  /// the row would come back with fifteen numbers and nothing to say for itself —
-  /// and a photo nobody can explain gets filed back into `final/` on a guess.
+  /// The exclusion has to still hold up after the run that produced it is gone. A
+  /// dropped non-answer is indistinguishable from never having asked, so a row that
+  /// came back with fifteen numbers and a null would otherwise be re-read as a
+  /// photo nobody objected to — and filed back into `final/` on a guess.
   #[test]
   fn a_missing_answer_is_stored_as_one() {
     let mut asked = Answers::default();
@@ -801,27 +659,11 @@ mod tests {
     assert!(json.contains("\"nature\":null"), "{json}");
 
     let back = Answers::from_json(&json).expect("reads back");
-    assert_eq!(classify(&back, &d()), Decision::Exclude);
     assert_eq!(
-      reasons(Decision::Exclude, &back, &d()),
-      ["nature"],
-      "and not a bare `exclude` with no question behind it"
+      classify(&back, &d()),
+      Decision::Exclude,
+      "a question this build could not read is not a low score"
     );
-    assert_eq!(
-      explain(Some("exclude"), Some(&back), &d()).as_deref(),
-      Some("exclude(nature)"),
-      "`portrait=0.9` was never the reason this is out"
-    );
-  }
-
-  /// A `blur` the model never answered still goes out — there is nobody left to ask
-  /// — but it is named first, and once: not once for the gap and once for the band
-  /// it cannot possibly be in.
-  #[test]
-  fn a_missing_answer_is_named_as_the_reason() {
-    let a = a(&[("blur", f64::NAN), ("portrait", 0.9)]);
-    assert_eq!(classify(&a, &d()), Decision::Exclude);
-    assert_eq!(reasons(Decision::Exclude, &a, &d()), ["blur"]);
   }
 
   /// Retired numbers are read for nothing, gaps included: a null under a question
@@ -833,70 +675,21 @@ mod tests {
       Answers::from_json(r#"{"wildlife":null,"blur":0.02}"#)
         .expect("readable");
     assert_eq!(classify(&older, &d()), Decision::Keep);
-    assert!(reasons(Decision::Exclude, &older, &d()).is_empty());
   }
 
+  /// Every question on the list is consulted, and the loudest answer is not special.
+  /// Two objections put a photo out; so does one, even when a stronger answer belongs
+  /// to a question that is not on the list at all.
   #[test]
-  fn reasons_name_the_questions_that_decided_it() {
-    let blurry = a(&[("portrait", 0.9), ("blur", 0.8)]);
-    assert_eq!(classify(&blurry, &d()), Decision::Exclude);
-    assert_eq!(reasons(Decision::Exclude, &blurry, &d()), ["blur"]);
-
-    let sharp = a(&[("portrait", 0.9)]);
-    assert_eq!(classify(&sharp, &d()), Decision::Keep);
-    assert!(reasons(Decision::Keep, &sharp, &d()).is_empty());
-  }
-
-  /// The two kinds of "nothing to read" are different facts, and one of them keeps
-  /// its author. No decision at all is a rule or a hand; a decision with no
-  /// probabilities beside it — handed a folder by `set_state`, which writes a
-  /// decision and cannot write answers it does not have — is still the model's
-  /// answer. Collapsing the second into the first is what let the export append
-  /// `by hand` to a decision no hand made.
-  #[test]
-  fn a_decision_without_probabilities_is_still_a_decision() {
-    assert_eq!(explain(None, None, &d()), None);
-    assert_eq!(
-      explain(Some("exclude"), None, &d()).as_deref(),
-      Some("exclude")
-    );
-
-    // With probabilities the same word carries the questions behind it.
-    let blurry = a(&[("blur", 0.8)]);
-    assert_eq!(
-      explain(Some("exclude"), Some(&blurry), &d()).as_deref(),
-      Some("exclude(blur)")
-    );
-  }
-
-  /// All of them, strongest first. A photo can be objected to three times over
-  /// and the count is the honest answer: the person deciding whether to move it
-  /// back wants to know everything the model minded about, not just the loudest.
-  #[test]
-  fn an_exclusion_names_everything_that_objected() {
-    let shot = a(&[("screenshot", 0.9)]);
-    assert_eq!(classify(&shot, &d()), Decision::Exclude);
-    assert_eq!(
-      reasons(Decision::Exclude, &shot, &d()),
-      ["screenshot"]
-    );
-
+  fn every_question_on_the_list_is_consulted() {
     let both = a(&[("document", 0.9), ("sensitive", 0.8)]);
-    assert_eq!(
-      reasons(Decision::Exclude, &both, &d()),
-      ["document", "sensitive"]
-    );
+    assert_eq!(classify(&both, &d()), Decision::Exclude);
 
-    // A question that is not on the list is not a reason, however sure its
-    // answer was.
     let sure_of_many = a(&[("document", 0.95), ("nature", 0.9)]);
     assert_eq!(
-      reasons(
-        Decision::Exclude,
-        &sure_of_many,
-        &criteria(&["document"])
-      ),
-      ["document"]
+      classify(&sure_of_many, &criteria(&["nature"])),
+      Decision::Exclude,
+      "`nature` objected and `document` was not on this narrower list"
     );
   }
 

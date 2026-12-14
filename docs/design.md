@@ -49,7 +49,7 @@ You never need SQL, or this tool, to correct a decision: move a JPEG and the fol
 The split between `status` and `decision` is what makes the gesture expressive enough. The folder says who acted on the photo and the row keeps both:
 
 - A model exclusion goes to `exclude/` with `decision=exclude`.
-- A photo you drag there also goes to `exclude/`, and keeps whatever `decision` it had — which is how `decisions.tsv` can print `keep by hand` beside the model's opinion, rather than overwriting it.
+- A photo you drag there also goes to `exclude/`, and keeps whatever `decision` it had: a row whose `status` says excluded while its `decision` says `keep` *is* the hand, next to the model's opinion rather than over it.
 
 A failure is deliberately *not* one of the two things a file can answer with, and it therefore has no folder: a photo the model was not asked about is not a decision about the photo. Putting one in `exclude/` would let a stalled server clear a library out; giving it a folder of its own made a file that said more than its row did, a folder a hand must not answer with, and a page of prose in three documents explaining why it was not an answer. It is a to-do item, and a to-do item is a row.
 
@@ -71,7 +71,7 @@ Which makes one thing load-bearing: *which* row a refill reads. A renamed folder
 
 ### Why the disk outranks the manifest
 
-A row that says `placed` is only skipped while its JPEG is actually there. Files you move or delete by hand are re-created on the next run instead of being quietly missing forever. What a run prints follows the folders for the same reason: `folders: accept 4 · exclude 11` counts files that are not where their rows point, never decisions the database happens to hold.
+A row that says `placed` is only skipped while its JPEG is actually there. Files you move or delete by hand are re-created on the next run instead of being quietly missing forever. What a run prints follows the folders for the same reason: `placed 15 (keep 4 · exclude 11)` counts where the photos ended up, not what the database believes about them.
 
 Failing never costs you work already done either: a photo placed on an earlier run keeps its JPEG and keeps its row — the run overwrites the failure and the reason onto the row it already had, and gives back its slot in the dedup index so its burst-mates are not filed as duplicates of a photo that was never placed. What it does change is the row's status, and that is a real disagreement for as long as it lasts: the file is standing in `final/` and the row calls the photo unfinished. Nothing merges the two behind your back, which is why `check` prints the pair as `unfiled` and names `--retry-errors` as the way to settle it.
 
@@ -167,46 +167,26 @@ A duplicate's whole identity in that form is its content hash, which for an exac
 
 ### Why the manifest holds only one thing nothing can recompute
 
-The path salt — a library-wide value with no photo to live in, which is why `stats --show-salt` reports it. Everything the manifest knows about a *photo* is either inside that photo's file or written out beside the folders. The one exception is `photos.landmark`, which lives only in the database: recoverable only by paying for the caption again, and not worth a field in a JPEG for something that should never be trusted as a fact.
+The path salt — a library-wide value with no photo to live in, which is why `stats --show-salt` reports it. Everything the manifest knows about a *photo* is inside that photo's file. The one exception is `photos.landmark`, which lives only in the database: recoverable only by paying for the caption again, and not worth a field in a JPEG for something that should never be trusted as a fact.
 
-## The two records beside the photos
-
-A keeper carries its own record. Three things have no keeper to carry them: the exclusions, the failures, and the names you gave your sessions. So they are written out as two tab-separated files in the parent of `exclude/`.
-
-They are **generated, never maintained** — a rendering of the manifest, one query and one write each, at the end of every run. There is nothing to merge and nothing to keep in step by hand. Neither is rewritten unless its bytes changed, so a run that learned nothing leaves both files' mtimes where they were.
-
-They are one file for both `decisions.tsv` and `occasions.tsv` in the *same* directory because `[paths]` lets `final` and `exclude` sit on two mounts, and a record split across them is two records.
-
-### Why `reason` says who acted
-
-Because the file is read by a human trying to remember why four hundred receipts left the library. `exclude(blur)` is the model, spelled out of the stored probabilities rather than recorded beside them; `keep by hand` is a photo you dragged into `exclude/` yourself, with the model's opinion left visible beside it; `too small: 600x800` is the size floor; and a failure prints its own error text rather than a decision from an earlier attempt that did decide.
-
-`recorded` is when the manifest last wrote the row. A model's decision and a size-floor exclusion are stamped as they happen; a hand is stamped by the run that *notices* the file has moved, which is the next one — the tool is not watching the folders while you drag.
-
-### Why the records follow `[output].identity`
-
-Same as a JPEG does. That is deliberate: `decisions.tsv` sits next to `exclude/`, and a list of what you excluded is the most sensitive artifact in the tree rather than the least. Worth knowing the edge that comes with it — tightening `[output].identity` to `none` rewrites the record with less in it, because it is a rendering and not a log. The previous render's basenames are gone from the file, though nothing is lost that the database does not still have.
-
-### What they cannot do
-
-They cannot remember a decision nobody recorded. An exclusion whose JPEG is gone *and* whose line has been deleted from `decisions.tsv` by hand is a decision nobody made any more, and the next run asks the model about that photo again.
+A *session's* name is the other thing, and it is temporary: nothing recomputes it today, and [PLAN.md](../PLAN.md) step 5 makes one from the categories and captions. Step 6 takes the salt away, and with it the last thing a lost database costs you more than a read pass.
 
 ## Why `rebuild` is the test, not the recovery
 
-The claim the library is built on is that a photo's row knows nothing that is not inside the photo's file or in the two records. `rebuild` is that claim made testable: it writes a fresh database out of the output folders and the two `.tsv` files alone, and the counts it prints are where a step above it has a bug.
+The claim the library is built on is that a photo's row knows nothing that is not inside the photo's file. `rebuild` is that claim made testable: it writes a fresh database out of the two output folders alone, and the counts it prints are where a step above it has a bug.
 
 Four rules follow from that:
 
 - **It inherits the salt rather than minting one.** A second salt would orphan every `dir=` in the library, which is the one outcome this command is forbidden. A rebuild with no database to inherit from refuses until `stats --show-salt`'s value is handed to it with `--salt`. That flag is also an override when a database exists and disagrees, and says so when it is used: `--from` is precisely the case where the manifest on disk may describe a different library than the folders being read, and taking the flag while quietly using the other value would leave your stated intent with no record.
 - **The database it replaces is kept** beside the new one under a timestamped name. A recovery that silently moved the old manifest is a recovery nobody trusts the second time.
 - **A folder holding nothing this tool wrote is refused** rather than recorded as an empty library.
-- **An unknown `status` in `decisions.tsv` is a refusal, not a skipped line.** That file is the only place an exclusion whose JPEG has since been deleted still exists, so a dropped line is a decision lost under a count that printed fine. It is also the one way an older binary can refuse a library a newer one wrote: rebuild with the build that knows the status.
+- **A row's reason is re-said out of the packet, never guessed at.** One exclusion is not spelled by a `decision`: the size floor's. Its numbers are the *source's*, taken before `[output].long_side` resized the photo, so the JPEG standing in `exclude/` is the wrong file to measure — a 2048px keeper that came off a 600×800 original would come back calling itself big. `w=` and `h=` are in the packet for exactly this, and the sentence is rebuilt only on a row nothing else explains: a `decision` already says who acted, and a recovery is not allowed to talk over a hand. What the packet holds is the measurement rather than the verdict, so the rebuild reads it against the floor configured *now* — changing `min_long_side` between a run and a recovery changes what that one row says.
 
 ### What does not come back
 
-The answers for a keeper whose file is gone. An exclusion whose JPEG *and* `decisions.tsv` line went together. `landmark`. And, for a photo with no JPEG of its own — a duplicate its keeper answers for, a failure that left no file — the numbers of the source file itself: its size, its mtime, and the format it was read as.
+The answers for a keeper whose file is gone. `landmark`. A session's name, until the naming pass derives one from the categories and captions — the *grouping* comes back, because it is a function of `taken_at`, which every stamped file carries. And, for a photo with no JPEG of its own — a duplicate its keeper answers for — the numbers of the source file itself: its size, its mtime, and the format it was read as.
 
-A content hash survives both ways, because the keeper's list carries one for every copy it stands for and `decisions.tsv` has a column for it, and a failure's perceptual hash comes back with it while a duplicate's does not. Nothing beside the folders ever read those sources, so nothing beside the folders can say what they were; the next ingest re-meets each one, puts the row back the way it was, and costs one read per photo and no model call.
+A content hash does survive, because the keeper's list carries one for every copy it stands for. A failure is the other case: it wrote no file, so after a rebuild the library has no row for that photo at all, and the next ingest walks its source and asks about it from the beginning — the free retry, and the reason a recovery does not fill in a to-do item nobody made. Nothing outside a photo's own file ever read those sources, so nothing can say what they were; the next ingest re-meets each one, puts the row back the way it was, and costs one read per photo and no model call.
 
 ## Occasions
 
@@ -244,7 +224,7 @@ A library photographed in two zones gets the majority's offset, so the minority'
 
 A session's label is the one thing here a model cannot be trusted with and a database cannot derive, so it is one row of `occasion_names(occasion_id, name, suggested, confirmed_at)` rather than a column on `photos`. On the row it would repeat four hundred times and disagree with itself the first time one of them was edited.
 
-And it stays out of the JPEGs for the opposite reason: one label over three hundred photos means a rename is three hundred file writes, and a sweep that dies halfway leaves a library disagreeing with itself with no way to tell which copy is right. A caption goes *in* a file because it belongs to one photo; a session name goes *beside* them, into `occasions.tsv`, where renaming it is one write.
+And it stays out of the JPEGs for the opposite reason: one label over three hundred photos means a rename is three hundred file writes, and a sweep that dies halfway leaves a library disagreeing with itself with no way to tell which copy is right. A caption goes *in* a file because it belongs to one photo; a session name stays in the database, where renaming it is one write — and where it is also, today, the one fact a rebuild cannot recover. [PLAN.md](../PLAN.md) step 5 derives it from the categories and captions, which is what makes losing it a re-run rather than a loss.
 
 ### Why `--suggest` asks about the library, not the photographs
 
@@ -275,7 +255,7 @@ sqlite3 $XDG_STATE_HOME/photo-collect/db.sqlite3 \
   'SELECT occasion_id, name, datetime(confirmed_at, "localtime") FROM occasion_names'
 ```
 
-`confirmed_at` is recorded on the same principle — it costs nothing at the moment of the write and cannot be recovered afterwards, and "was this agreed to last week or in 2024?" is otherwise unanswerable about a label. No listing prints it and no filter uses it; its readers are `occasions.tsv`, so a label's provenance survives a lost manifest, and the query above.
+`confirmed_at` is recorded on the same principle — it costs nothing at the moment of the write and cannot be recovered afterwards, and "was this agreed to last week or in 2024?" is otherwise unanswerable about a label. No listing prints it and no filter uses it; its reader is the query above. Note what step 3 of [PLAN.md](../PLAN.md) cost here: this column's other reader was `occasions.tsv`, so a label written down beside the photos kept its provenance through a lost manifest, and now a lost manifest takes the label with it.
 
 ## Captions
 
@@ -351,6 +331,6 @@ What *is* a one-way door is a change to the columns themselves: a binary from be
 
 `docs/plan-v4.md` is the most recent: "the seams". It changed no shape this tool has — it put a seam between the pipeline and the two models (`model.rs`'s `Judge` and `Writer`) so the decision path can be tested without a live server, made `status` a type so the terminal and excluded rules are enforced by the compiler rather than by prose, wrapped a whole library in one scenario test, split the audit and the folder resolution out of `pipeline.rs` into `audit.rs` and `dirs.rs` — which also gave the library's layout one owner instead of two — and said the rules that were written twice (the library's clock offset, how a source is spelled in a record) once. What it carries rather than schedules is named there with the reason each thing waits: a stored answer is not yet a resume marker, the perceptual index's single lock until a library makes it measurable, faces, and embeddings over `alt`.
 
-`docs/plan-v3.md` is the retired record of the third phase: "the files are the record". All six of its steps are shipped — the EXIF writer and the splicer that puts provenance into a finished JPEG without re-compressing it, the identity form a JPEG names its source in, `read_provenance` and the three answers it gives, the cluster pass that names a keeper's duplicates, the two generated records beside the photos, and the cascade that decides when a source can be skipped without being read. With them is `photo-collect rebuild`, which is the *test* of that claim rather than a way to recover from it: a library read back out of its own files is the same library, and the counts it prints are where a step above that has a bug. Faces, deferred from v2, obeys the same rule when it lands and nothing else waits for it.
+`docs/plan-v3.md` is the retired record of the third phase: "the files are the record". All six of its steps are shipped — the EXIF writer and the splicer that puts provenance into a finished JPEG without re-compressing it, the identity form a JPEG names its source in, `read_provenance` and the three answers it gives, the cluster pass that names a keeper's duplicates, the two generated records beside the photos (deleted again by `PLAN.md` step 3, once every decision they held had a JPEG of its own), and the cascade that decides when a source can be skipped without being read. With them is `photo-collect rebuild`, which is the *test* of that claim rather than a way to recover from it: a library read back out of its own files is the same library, and the counts it prints are where a step above that has a bug. Faces, deferred from v2, obeys the same rule when it lands and nothing else waits for it.
 
 `docs/plan-v1.md` and `docs/plan-v2.md` are the retired records of the first two phases — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. `plan-v2.md` is also where the deferred faces step still lives. When they disagree, the code is right and the document needs fixing.

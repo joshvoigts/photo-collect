@@ -40,10 +40,6 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 #                                         # there is no queue — so a wobble is excluded with its
 #                                         # probabilities written into the JPEG, which is what lets a
 #                                         # changed floor re-decide it without asking the model again
-# review_hi = 0.65                       # past this the model was not unsure. It routes nothing:
-#                                         # both halves of the band land in exclude/, and the number
-#                                         # says only which questions carried the exclusion when the
-#                                         # record beside the folder explains one.
 #                                         # Only excluded questions are read at all, so a wobbly
 #                                         # `nature` never costs you a photo — except one answered
 #                                         # with no number at all, which always does, since that is a
@@ -165,7 +161,6 @@ pub struct Model {
   /// nothing is excluded by content — only the size floor still applies.
   pub exclude_categories: Vec<String>,
   pub review_lo: f64,
-  pub review_hi: f64,
   /// The probability at which an answer counts as a yes when naming a photo's
   /// categories: below it, `child` was asked and did not win.
   ///
@@ -177,16 +172,13 @@ pub struct Model {
   pub category_min: f64,
 }
 
-/// The excluded ids and the two thresholds a decision is made from. Built here
-/// rather than at each call site so the run that places a photo and the record
-/// that later explains it cannot disagree about why it is where it is.
+/// The excluded ids and the threshold a decision is made from. Built here rather
+/// than at each call site so the run that places a photo, the audit that reads the
+/// folders, and the recovery that reads the JPEGs cannot disagree about what the
+/// same answers mean.
 impl Model {
   pub fn criteria(&self) -> Criteria {
-    Criteria::new(
-      self.exclude_categories.clone(),
-      self.review_lo,
-      self.review_hi,
-    )
+    Criteria::new(self.exclude_categories.clone(), self.review_lo)
   }
 }
 
@@ -200,7 +192,6 @@ impl Default for Model {
         .map(|s| s.to_string())
         .collect(),
       review_lo: 0.35,
-      review_hi: 0.65,
       category_min: 0.5,
     }
   }
@@ -257,6 +248,30 @@ impl Default for Output {
       min_long_side: 640,
       identity: IdentityForm::default(),
     }
+  }
+}
+
+impl Output {
+  /// Why the size floor is throwing this photo out of the library, in the one
+  /// sentence both the row and the recovery print: `too small: 600x800`.
+  ///
+  /// `Some` *is* the verdict, so a caller who needs the yes-or-no asks this and
+  /// takes `is_some()` rather than writing the comparison again. That is the whole
+  /// reason it lives here: the run that places a photo and [`crate::rebuild`] that
+  /// later reads its file have to agree on both the test and the wording, because
+  /// the wording is what a person reads when they decide whether to drag the JPEG
+  /// back into `final/`.
+  ///
+  /// `w`/`h` are the source's pixels — after orientation, before
+  /// [`Output::long_side`] shrinks the picture — which is why the caller hands them
+  /// in rather than this function measuring anything: a keeper is 2048 pixels
+  /// across whatever it came from, so the file on disk is the wrong thing to
+  /// measure. [`crate::provenance`] carries the pair as `w=` and `h=` for exactly
+  /// this reader.
+  pub fn floor_note(&self, w: u32, h: u32) -> Option<String> {
+    let floor = self.min_long_side;
+    (floor > 0 && w.max(h) < floor)
+      .then(|| format!("too small: {w}x{h}"))
   }
 }
 
@@ -395,19 +410,14 @@ impl Config {
             );
     }
     let m = &self.model;
-    // The floor decides and the ceiling explains, so an inverted pair describes a
-    // band nothing can stand inside: `reasons` would then be naming the questions
-    // past a bar the floor already cleared, and the record beside the folder would
-    // explain an exclusion in words nothing agrees with.
-    if !(0.0..=1.0).contains(&m.review_lo)
-      || !(0.0..=1.0).contains(&m.review_hi)
-      || m.review_lo > m.review_hi
-    {
+    // The one number the decision reads, so the one worth refusing an
+    // impossible value for: at 1.4 nothing is ever excluded by content, and a
+    // library silently stops being filtered is a hard thing to notice.
+    if !(0.0..=1.0).contains(&m.review_lo) {
       bail!(
-                "[model] review_lo/review_hi need 0 <= review_lo <= review_hi <= 1, got {} and {}",
-                m.review_lo,
-                m.review_hi
-            );
+        "[model] review_lo must be between 0 and 1, got {}",
+        m.review_lo
+      );
     }
     if !(0.0..=1.0).contains(&m.category_min) {
       bail!(
@@ -525,7 +535,6 @@ mod tests {
     let c = Config::default();
     assert_eq!(c.model.name, "d1-2B");
     assert_eq!(c.model.review_lo, 0.35);
-    assert_eq!(c.model.review_hi, 0.65);
     assert_eq!(c.model.category_min, 0.5);
     assert_eq!(
       c.model.exclude_categories,
@@ -760,7 +769,7 @@ mod tests {
       "[output]\nquality = 0",
       "[output]\nquality = 101",
       "[dedup]\nnear_threshold = 65",
-      "[model]\nreview_lo = 0.9\nreview_hi = 0.1", // band could never fire
+      "[model]\nreview_lo = 1.4", // a floor nothing can clear
       "[model]\ncategory_min = 2.0",
       // The typo that would otherwise be invisible: a question that does not
       // exist excludes nothing, quietly, forever.

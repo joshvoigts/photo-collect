@@ -9,7 +9,6 @@ mod decide;
 mod decode;
 mod describe;
 mod dirs;
-mod export;
 mod manifest;
 mod model;
 mod naming;
@@ -119,19 +118,18 @@ enum Cmd {
   /// Audit the manifest against the files on disk, and ask each JPEG whether it
   /// agrees about where it came from
   Check,
-  /// Write a fresh manifest out of the JPEGs and the two records beside them
+  /// Write a fresh manifest out of the JPEGs in the two output folders
   ///
   /// The claim the library is built on, made testable: whatever a photo's row knows is
-  /// inside the photo's file, or in `decisions.tsv` and `occasions.tsv`, so deleting
-  /// the manifest costs a read pass rather than a library. An existing database is
-  /// renamed aside, never deleted, and its `meta` rows — the path salt above all — are
-  /// carried into the new one. Minting a second salt is what would orphan every `dir=`
-  /// digest in the library, which is the one outcome this command is forbidden.
+  /// inside the photo's file, so deleting the manifest costs a read pass rather than a
+  /// library. An existing database is renamed aside, never deleted, and its `meta`
+  /// rows — the path salt above all — are carried into the new one. Minting a second
+  /// salt is what would orphan every `dir=` digest in the library, which is the one
+  /// outcome this command is forbidden.
   Rebuild {
     /// Rebuild the library at this folder instead of at `[paths]`: a restored backup,
     /// or a drive mounted somewhere else. Reads `final/` and `exclude/`
-    /// beneath it, under the names `[paths]` gives them, plus the two records beside
-    /// `exclude/`.
+    /// beneath it, under the names `[paths]` gives them.
     #[arg(long)]
     from: Option<PathBuf>,
     /// The library's path salt: required for a rebuild with no existing manifest to
@@ -141,20 +139,6 @@ enum Cmd {
     /// that is one read pass over every source.
     #[arg(long)]
     salt: Option<String>,
-  },
-  /// Write the records that live beside the photos: `decisions.tsv` and
-  /// `occasions.tsv`
-  ///
-  /// Both are regenerated from the manifest at the end of every run anyway. This is
-  /// for the case where you want the file and not a run — before a backup, or after
-  /// editing config to point at another library — and it renders them through the
-  /// same functions, so it cannot produce a file a run would disagree with.
-  Export {
-    /// Folder whose parent holds the records (default: [paths].exclude). One folder
-    /// for both files: `[paths]` lets `final` and `exclude` sit on separate mounts,
-    /// and a record split across two is two records.
-    #[arg(long)]
-    exclude: Option<PathBuf>,
   },
   /// List the occasions: runs of photos that came off one camera in one
   /// afternoon, grouped from capture times rather than asked of the model
@@ -467,21 +451,6 @@ fn main() -> Result<()> {
       // which is what `check` costs one more pass to confirm.
       println!("`photo-collect check` to confirm the rebuilt rows against the files");
     }
-    Cmd::Export { exclude } => {
-      let mut cfg = load_cfg(cli.config.as_deref())?;
-      if exclude.is_some() {
-        cfg.paths.exclude = exclude;
-      }
-      let m = Manifest::open(&config::state_path()?)?;
-      // The same call `ingest` makes at the end of a run, so the two can never
-      // render one library two ways. Quiet is not a reason for silence here: a
-      // command that writes a file says where it put it and what it says, whether or
-      // not the bytes changed.
-      let pass = export::write(&cfg, &m)?;
-      for line in pass.lines() {
-        println!("{line}");
-      }
-    }
     Cmd::Stats { show_salt } => {
       let cfg = load_cfg(cli.config.as_deref())?;
       let m = Manifest::open(&config::state_path()?)?;
@@ -726,13 +695,9 @@ fn main() -> Result<()> {
         println!("{id} named: {label}");
         wrote = true;
       }
-      // A session id is derived from `taken_at` and can be recomputed; a label
-      // cannot be recomputed by anything, which is why it also lives in
-      // `occasions.tsv` beside the photos. So the command that writes one ends by
-      // rewriting that record, rather than leaving the only backup of tonight's work
-      // waiting for some unrelated ingest to happen to exist.
+      // Writes happen before the listing is printed, so what you read is the state the
+      // command left behind rather than the state it started from.
       if wrote {
-        refresh_records(&cfg, &m);
         list = m.sessions(&listing, cfg.model.category_min)?;
       }
       if list.sessions.is_empty() {
@@ -898,24 +863,4 @@ fn main() -> Result<()> {
     }
   }
   Ok(())
-}
-
-/// Rewrite the records beside the photos after a command that is not a run wrote one
-/// of the values they hold.
-///
-/// A warning rather than an error, because the write the operator came for is already
-/// committed: failing here would undo nothing and would bury that success under a
-/// usage error, and the value is safe in the manifest either way. But not silence
-/// either — `occasions.tsv` is the backup of the only thing in this database that no
-/// pass can recompute, and a naming session that never reached it is unprotected until
-/// some later run happens. The reason is printed as `export` named it, which matters
-/// because the commonest one — `[paths].exclude` unset, so there is nowhere beside the
-/// photos to write — already says which key to set.
-fn refresh_records(cfg: &config::Config, m: &Manifest) {
-  if let Err(e) = export::refresh(cfg, m) {
-    eprintln!(
-      "warning: the records beside the photos were not rewritten: \
-       {e:#}"
-    );
-  }
 }
