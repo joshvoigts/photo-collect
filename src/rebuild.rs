@@ -32,6 +32,7 @@ use crate::dirs::{canonical, Dirs, Folder};
 use crate::manifest::{
   Library, Manifest, Record, Status, UnreadableRow,
 };
+use crate::model::Writer;
 use crate::naming;
 use crate::occasion;
 use crate::provenance::{self, Identity, Reading};
@@ -992,11 +993,28 @@ impl Report {
 /// has been written whole: this is the tool reached for when a manifest has gone wrong,
 /// so the one failure it is not allowed to have is destroying the thing it is
 /// rebuilding from.
+///
+/// `writer` is `[describe].url`, and it is only reached with `[occasions].name` on: a
+/// rebuilt library names its own sessions out of the categories and captions that came
+/// back with the rows, which is what makes a lost database cost a read pass rather than
+/// two things. `None` is normal — the key is off by default — and a write with the key
+/// on and no writer is refused below rather than left as a silently unnamed library.
 pub fn run(
   cfg: &Config,
   state_path: &Path,
   opts: Options<'_>,
+  writer: Option<&dyn Writer>,
 ) -> Result<Report> {
+  // Refused before a packet is read, for the same reason the salt is: this command is
+  // what an operator runs when something has already gone wrong, and a recovery that
+  // got three quarters of the way through a library before discovering it had nobody
+  // to ask for the labels would be a recovery they have to trust twice.
+  if cfg.occasions.name && !opts.dry_run && writer.is_none() {
+    bail!(
+      "[occasions].name is on, so a rebuild names the sessions it writes, and \
+       there is no writer to ask — set [describe].url"
+    );
+  }
   let dirs = match opts.at {
     Some(root) => Dirs::from_root(root, cfg),
     None => Dirs::resolve(cfg)?,
@@ -1129,6 +1147,27 @@ pub fn run(
   // Sessions are derived from `taken_at`, which every stamped file carries, so a
   // rebuilt library groups itself without waiting for some later ingest to notice.
   occasion::refresh(&manifest, &cfg.occasions)?;
+  // …and names itself, from the categories and captions that came back with the rows.
+  // This is the half that makes a lost database cost a read pass rather than a loss:
+  // the labels used to be the one thing in the manifest nothing could recompute, and
+  // they are now derived out of the same JPEGs the rows were written from, so a
+  // recovery ends with a library that reads like the one that went away.
+  //
+  // Before the database is swapped in, so the names are part of what a rebuild
+  // writes rather than a second pass somebody owes it — and a rebuild that could not
+  // reach the model fails here, with the old manifest still in place, rather than
+  // leaving the new one unnamed and nobody the wiser.
+  if cfg.occasions.name {
+    let pass = occasion::name(
+      &manifest,
+      // Checked at the top of this function: a write that means to name has a writer.
+      writer.expect("checked above"),
+      cfg.model.category_min,
+    )?;
+    if !pass.is_quiet() {
+      println!("{}", pass.line());
+    }
+  }
   drop(manifest);
 
   // The findings the write settled, and the ones it did not: a fresh manifest is
@@ -1619,11 +1658,13 @@ mod tests {
 
   /// `photo-collect rebuild` over the configured folders. The salt is the one value an
   /// operator carries from `stats --show-salt`, and `None` is the case a rebuild
-  /// refuses rather than mints.
-  fn rebuilt<'a>(
+  /// refuses rather than mints. No writer: every test here leaves
+  /// `[occasions].name` off, which is the default, and the one that turns it on
+  /// calls `run` with a fake in the room.
+  fn rebuilt(
     cfg: &Config,
     db: &Path,
-    salt: Option<&'a str>,
+    salt: Option<&str>,
   ) -> Result<Report> {
     run(
       cfg,
@@ -1632,6 +1673,7 @@ mod tests {
         salt,
         ..Default::default()
       },
+      None,
     )
   }
 
@@ -2197,6 +2239,7 @@ mod tests {
         dry_run: true,
         ..Default::default()
       },
+      None,
     )
     .unwrap();
     assert_eq!(report.keepers, 1, "the one JPEG in `final/`");
@@ -2215,6 +2258,58 @@ mod tests {
       !fx.db.exists(),
       "and the report that answered without a salt created no database either"
     );
+  }
+
+  /// `[occasions].name` on means a rebuild names the sessions it writes, so it needs
+  /// somebody to ask. Refused at the top, before a packet is read: this is the
+  /// command an operator reaches for when something has already gone wrong, and a
+  /// recovery that got four hundred sessions into a new database before discovering it
+  /// had nobody to ask is one they would have to trust twice.
+  ///
+  /// A `--dry-run` with the same config is not refused, on the salt's reasoning — it
+  /// writes no rows, so it has no sessions to name and nothing to require.
+  #[test]
+  fn a_rebuild_that_means_to_name_refuses_without_a_writer() {
+    let fx = Fixture::new("naming-no-writer");
+    // Two, not three: `make_jpeg` only distinguishes mode 0 from the rest, so two
+    // is what this fixture can hold without one of them deduping away — and two is
+    // what `min_photos` is set to below.
+    for mode in 0..2u8 {
+      make_jpeg(&fx.s.join(format!("{mode}.jpg")), mode);
+    }
+    let mut cfg = fx.config();
+    cfg.occasions.min_photos = 2;
+    ask_and_keep(&cfg, &fx.db).unwrap();
+    // The key goes on after the library exists, because a *run* refuses the same
+    // combination for the same reason and this test is about the recovery.
+    cfg.occasions.name = true;
+    let salt =
+      Manifest::open(&fx.db).unwrap().library().unwrap().salt;
+
+    let err =
+      rebuilt(&cfg, &fx.db, Some(&salt)).unwrap_err().to_string();
+    assert!(err.contains("[occasions].name"), "{err}");
+    assert!(err.contains("[describe].url"), "{err}");
+
+    let report = run(
+      &cfg,
+      &fx.db,
+      Options {
+        dry_run: true,
+        ..Default::default()
+      },
+      None,
+    )
+    .unwrap();
+    assert_eq!(
+      report.keepers, 2,
+      "and the report answered the same photos without asking anybody"
+    );
+
+    // With the key off the same rebuild finishes, and says nothing about names.
+    cfg.occasions.name = false;
+    let report = rebuilt(&cfg, &fx.db, Some(&salt)).unwrap();
+    assert_eq!(report.keepers, 2);
   }
 
   /// A folder holding nothing this tool wrote is not an empty library.
@@ -2287,6 +2382,7 @@ mod tests {
         salt: Some(&salt),
         ..Default::default()
       },
+      None,
     )
     .unwrap();
     assert_eq!(unreadable(&report), 0);

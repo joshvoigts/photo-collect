@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
@@ -19,8 +19,7 @@ mod rebuild;
 mod walk;
 
 use manifest::Manifest;
-use model::Http;
-use occasion::Sweep;
+use model::{Http, Writer};
 use pipeline::Captions;
 
 #[derive(Parser)]
@@ -134,9 +133,14 @@ enum Cmd {
     dry_run: bool,
   },
   /// List the occasions: runs of photos that came off one camera in one
-  /// afternoon, grouped from capture times rather than asked of the model
+  /// afternoon, grouped from capture times rather than asked of the model, with the
+  /// labels `[occasions].name` has derived for them
   Occasions {
-    /// Recompute the grouping from `taken_at` before listing it
+    /// Recompute the grouping from `taken_at` before listing it. A session's id is
+    /// its first photo, so a refresh can move one — and a label lives at an id, so
+    /// a moved session loses it, which this command prints when it happens. With
+    /// `[occasions].name` on the next `ingest` or `rebuild` names what moved; with
+    /// it off nothing re-derives it, whoever wrote it.
     #[arg(long)]
     refresh: bool,
     /// Only sessions starting on or after this date: `2024`, `202406`,
@@ -147,22 +151,10 @@ enum Cmd {
     /// Maximum number of sessions (default 30, newest first)
     #[arg(long)]
     limit: Option<usize>,
-    /// Restrict the listing to one session by id. Also what a write applies to:
-    /// a label is only ever written to the session you are looking at. The id's
-    /// punctuation is flexible — `2024-06-15 18:00` is `20240615-180000`.
+    /// Restrict the listing to one session by id. The id's punctuation is
+    /// flexible — `2024-06-15 18:00` is `20240615-180000`.
     #[arg(long)]
     session: Option<String>,
-    /// Name the session you are listing. The one thing in the library only a
-    /// human writes; a label nobody confirmed stays in `suggested` and is
-    /// displayed as a guess.
-    #[arg(long)]
-    name: Option<String>,
-    /// Ask the description model (`[describe].url`) for a label for every session
-    /// on the page that has neither a name nor a suggestion — one request each,
-    /// from the categories and captions already in the database. Nothing is named
-    /// by this: it fills `suggested`, and `--name` is what accepts it.
-    #[arg(long)]
-    suggest: bool,
   },
   /// Find photos by the words in their captions — a keyword match over the alt
   /// text and the landmark, not a search over meaning
@@ -302,6 +294,14 @@ fn main() -> Result<()> {
     }
     Cmd::Rebuild { at, salt, dry_run } => {
       let cfg = load_cfg(cli.config.as_deref())?;
+      // `[occasions].name` is on for a rebuild the same way it is for a run: a
+      // library read back out of its own folders names itself, rather than coming
+      // back with sessions and no labels and waiting for somebody to notice the gap.
+      let wanted = match (cfg.occasions.name, dry_run) {
+        (true, false) => vec!["[occasions].name"],
+        _ => Vec::new(),
+      };
+      let writer = Http::wanted(&cfg.describe, &wanted)?;
       let report = rebuild::run(
         &cfg,
         &config::state_path()?,
@@ -310,6 +310,7 @@ fn main() -> Result<()> {
           salt: salt.as_deref(),
           dry_run,
         },
+        writer.as_ref().map(|http| http as &dyn Writer),
       )?;
       // Every finding the pass left standing, one line each, in the one order the read
       // put them — file or source first, so everything said about one photo is
@@ -413,14 +414,18 @@ fn main() -> Result<()> {
         );
       }
       // Same rule as the line above: a library nobody has named yet is not a
-      // broken one, so nothing is printed until someone has. The two numbers
-      // stay apart because they mean different things — one is a label somebody
-      // agreed to, the other is a guess nobody has read yet.
-      let named = m.name_counts()?;
-      if named.named + named.suggested > 0 {
+      // broken one, so nothing is printed until a name exists. The denominator is
+      // what the line is for — 400 of 412 is a library that has been named, and
+      // 400 of 4900 is one whose newest imports have not been — and the names are
+      // spelled as what they are, because there is no command that writes them:
+      // a label comes from the categories and captions under the session, and
+      // `[occasions].name` is the switch that pays for it.
+      let names = m.name_counts()?;
+      if names.named > 0 {
         println!(
-          "names: {} occasions named, {} suggested and unconfirmed",
-          named.named, named.suggested
+          "names: {} of {} sessions named (from their own categories and \
+           captions; [occasions].name)",
+          names.named, names.sessions
         );
       }
       // Two separate lines because they answer two different questions: what the
@@ -466,50 +471,9 @@ fn main() -> Result<()> {
       since,
       limit,
       session,
-      name,
-      suggest,
     } => {
       let cfg = load_cfg(cli.config.as_deref())?;
       let m = Manifest::open(&config::state_path()?)?;
-      // Every flag that can be refused is refused before anything writes. The
-      // order matters more than it looks: `--refresh` rewrites the whole
-      // grouping, so a command that is about to reject itself should reject
-      // itself rather than print a successful refresh on the way out.
-      //
-      // One flag writes a human's answer and the other asks a model for a
-      // guess, and the point of keeping them in two columns is that you read
-      // the guess before you accept it. Doing both in one command would let the
-      // model name the afternoon and the human approve it sight unseen.
-      if name.is_some() && suggest {
-        bail!(
-          "--name is a human's label and --suggest is a model's guess: run \
-           them separately, so you can read the suggestion before deciding"
-        );
-      }
-      // A suggestion costs a generation per session, so it is checked the way
-      // `--describe` is — once, here, naming the key — rather than once per
-      // session with a URL that goes nowhere. And the writer is built in the same
-      // breath it is checked in: `--suggest` is the only thing here that speaks to
-      // a model, so there is one place that decides whether there is somebody to
-      // ask, and nothing downstream has to agree with it.
-      let writer = if suggest {
-        cfg.validate()?;
-        let url = cfg.describe.url.as_deref().ok_or_else(|| {
-          anyhow!(
-            "--suggest needs a vision-language model: set \
-             [describe].url (it is the model that can write, not the \
-             [model].url that only decides)"
-          )
-        })?;
-        Some(Http::writing(url, &cfg.describe.name))
-      } else {
-        None
-      };
-      if let Some(label) = name.as_deref().map(str::trim) {
-        if label.is_empty() {
-          bail!("--name wants a label: `--name \"Sample wedding\"`");
-        }
-      }
       if refresh {
         // A refresh writes, so it checks the two numbers it is about to group
         // by first: a gap of zero would make every photo its own session and
@@ -517,11 +481,12 @@ fn main() -> Result<()> {
         cfg.validate()?;
         let r = occasion::refresh(&m, &cfg.occasions)?;
         println!(
-          "grouped {} photos into {} sessions · {} rows changed{}",
+          "grouped {} photos into {} sessions · {} rows changed{}{}",
           r.photos,
           r.sessions,
           r.changed,
-          occasion::offset_note(r.offset, r.agreed)
+          occasion::offset_note(r.offset, r.agreed),
+          occasion::label_note(r.dropped_labels, cfg.occasions.name)
         );
       }
       // Echoed back in the error either way: a `--since` that matches nothing
@@ -537,7 +502,7 @@ fn main() -> Result<()> {
         session: session.as_deref().map(occasion::session_filter),
         limit,
       };
-      let mut list = m.sessions(&listing, cfg.model.category_min)?;
+      let list = m.sessions(&listing, cfg.model.category_min)?;
       // An id nothing has is a typo, and saying so beats printing "no sessions"
       // at someone who asked about one specific afternoon.
       if list.sessions.is_empty() {
@@ -547,41 +512,6 @@ fn main() -> Result<()> {
              a --refresh can move one when a session gains an earlier photo"
           );
         }
-      }
-
-      // Writes happen before the listing is printed, so what you read is the
-      // state the command left behind rather than the state it started from.
-      let mut wrote = false;
-      if suggest {
-        let pass = occasion::suggest(
-          &m,
-          writer.as_ref().expect("checked above"),
-          &list.sessions,
-          if listing.session.is_some() {
-            // One session asked about by id: re-asking is the point.
-            Sweep::Selected
-          } else {
-            Sweep::Untitled
-          },
-        )?;
-        // Nothing asked, nothing said. An empty page still prints a footer, and
-        // a `names: 0 suggested` line above it reads like a pass that ran and
-        // found nothing rather than one that had nothing to do.
-        if pass.written + pass.failed + pass.blind > 0 {
-          println!("{}", pass.line());
-        }
-        wrote = pass.written > 0;
-      }
-      if let Some(label) = name.as_deref().map(str::trim) {
-        let id = occasion::target(&list.sessions)?;
-        m.set_name(&id, label)?;
-        println!("{id} named: {label}");
-        wrote = true;
-      }
-      // Writes happen before the listing is printed, so what you read is the state the
-      // command left behind rather than the state it started from.
-      if wrote {
-        list = m.sessions(&listing, cfg.model.category_min)?;
       }
       if list.sessions.is_empty() {
         println!(
@@ -609,8 +539,9 @@ fn main() -> Result<()> {
       }
       // Padded to the widest string on the page rather than to a fixed column:
       // four categories plus a ` +2` runs past any fixed width, a label is as
-      // long as whoever typed it, and the filenames are the part worth keeping
-      // lined up.
+      // long as the words the afternoon gave it — a derived one stops at
+      // `MAX_LABEL_CHARS` and one written by hand stops at nothing — and the
+      // filenames are the part worth keeping lined up.
       let categories: Vec<String> = list
         .sessions
         .iter()
@@ -642,9 +573,12 @@ fn main() -> Result<()> {
       // session are the ones whose timestamps disagree about the timezone, or
       // that really were taken on a quiet Tuesday. The session count is the
       // whole library's, so a page of 30 says what it is a page of. The last
-      // clause keeps the two kinds of label apart, because a library with 40
-      // suggestions and no names has been guessed at, not organised.
-      let named = m.name_counts()?;
+      // clause is the same shape, over the other derived fact: a library with 40
+      // of 412 sessions named has had the pass run on it recently, and one with
+      // 40 of 4900 has a year of imports nobody has asked about yet — which is
+      // `[occasions].name`, not a flag on this command, because a listing that
+      // cost a generation per row on the page would not be a listing.
+      let names = m.name_counts()?;
       println!(
         "\n{} sessions · {} of {} placed photos grouped · gap {} · min {} photos{}{}",
         list.sessions_total,
@@ -657,12 +591,18 @@ fn main() -> Result<()> {
         } else {
           String::new()
         },
-        if named.named + named.suggested == 0 {
+        if names.named == 0 {
           String::new()
         } else {
           format!(
-            " · {} named, {} suggested and unconfirmed",
-            named.named, named.suggested
+            " · {} of {} named ({})",
+            names.named,
+            names.sessions,
+            if cfg.occasions.name {
+              "[occasions].name is on"
+            } else {
+              "[occasions].name is off"
+            }
           )
         }
       );

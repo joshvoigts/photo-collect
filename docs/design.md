@@ -167,7 +167,7 @@ A duplicate's whole identity in that form is its content hash, which for an exac
 
 The path salt — a library-wide value with no photo to live in, which is why `stats --show-salt` reports it. Everything the manifest knows about a *photo* is inside that photo's file. The one exception is `photos.landmark`, which lives only in the database: recoverable only by paying for the caption again, and not worth a field in a JPEG for something that should never be trusted as a fact.
 
-A *session's* name is the other thing, and it is temporary: nothing recomputes it today, and [PLAN.md](../PLAN.md) step 5 makes one from the categories and captions. Step 6 takes the salt away, and with it the last thing a lost database costs you more than a read pass.
+A *session's* name was the other thing, and it stopped being one: it is derived from the categories and the captions, both of which a rebuild brings back, so a lost database costs a naming pass rather than a library's history. Step 6 takes the salt away, and with it the last thing a lost database costs you more than a read pass.
 
 ## Why `rebuild` is the test, not the recovery
 
@@ -183,7 +183,9 @@ Five rules follow from that:
 
 ### What does not come back
 
-The answers for a keeper whose file is gone. `landmark`. A session's name, until the naming pass derives one from the categories and captions — the *grouping* comes back, because it is a function of `taken_at`, which every stamped file carries. And, for a photo with no JPEG of its own — a duplicate its keeper answers for — the numbers of the source file itself: its size, its mtime, and the format it was read as.
+The answers for a keeper whose file is gone. `landmark`. And, for a photo with no JPEG of its own — a duplicate its keeper answers for — the numbers of the source file itself: its size, its mtime, and the format it was read as.
+
+A session's name is no longer on this list, which is what step 5 was for: the grouping comes back because it is a function of `taken_at`, and the label comes back off the categories and captions the recovered rows carry, with `[occasions].name` on. It costs one short generation per afternoon rather than nothing, which is the difference between a name and the rest of what survives — so a rebuild of a library with the key *off* ends unnamed, and says nothing about it, exactly as a run with `--describe` off ends uncaptioned.
 
 A content hash does survive, because the keeper's list carries one for every copy it stands for. A failure is the other case: it wrote no file, so after a rebuild the library has no row for that photo at all, and the next ingest walks its source and asks about it from the beginning — the free retry, and the reason a recovery does not fill in a to-do item nobody made. Nothing outside a photo's own file ever read those sources, so nothing can say what they were; the next ingest re-meets each one, puts the row back the way it was, and costs one read per photo and no model call.
 
@@ -221,40 +223,45 @@ A library photographed in two zones gets the majority's offset, so the minority'
 
 ### Why a label is its own table, and stays out of the JPEGs
 
-A session's label is the one thing here a model cannot be trusted with and a database cannot derive, so it is one row of `occasion_names(occasion_id, name, suggested, confirmed_at)` rather than a column on `photos`. On the row it would repeat four hundred times and disagree with itself the first time one of them was edited.
+A session's label is one row of `occasion_names(occasion_id, name)` rather than a column on `photos` because a session is four hundred rows: on the row it would repeat four hundred times and disagree with itself the first time one of them was edited.
 
-And it stays out of the JPEGs for the opposite reason: one label over three hundred photos means a rename is three hundred file writes, and a sweep that dies halfway leaves a library disagreeing with itself with no way to tell which copy is right. A caption goes *in* a file because it belongs to one photo; a session name stays in the database, where renaming it is one write — and where it is also, today, the one fact a rebuild cannot recover. [PLAN.md](../PLAN.md) step 5 derives it from the categories and captions, which is what makes losing it a re-run rather than a loss.
+And it stays out of the JPEGs for the opposite reason: one label over three hundred photos means a rename is three hundred file writes, and a sweep that dies halfway leaves a library disagreeing with itself with no way to tell which copy is right. A caption goes *in* a file because it belongs to one photo; a session name stays in the database, where renaming it is one write — and where it is now also just a cache entry, because the same sentence can be derived again from the categories and captions under the session. That is what made it possible for step 3 to delete `occasions.tsv`, and what makes a lost database cost a naming pass rather than a history.
 
-### Why `--suggest` asks about the library, not the photographs
+### Why a name is asked of the library, not the photographs
 
-One request's worth of text per session, no images: the session's dominant categories with their counts, an even sweep of a dozen of its captions, and whatever landmarks those captions claimed. That is what makes the step cheap enough to run over a whole library and good enough to accept.
+One request's worth of text per session, no images: the session's dominant categories with their counts, an even sweep of a dozen of its captions, and whatever landmarks those captions claimed. The frames were already looked at once, by the pass that wrote those captions, and asking again about three hundred photographs to name one afternoon is a different price for the same information. That is what makes the step cheap enough to run over a whole library, and it is why the pass runs *after* the captions rather than before them: a label is made of the sentences under it, and naming first would spend a thin label on every afternoon of a library it was about to be given the words for.
 
-### Why a guess is only saved when it is a guess
+### Why a name is only saved when it is a name
 
-`suggested` is the resume marker, so storing the wrong thing retires a session from every later sweep. Three replies are refused rather than written: a model that wrote `NAME:` and then nothing (`Sure!` is not an afternoon's name), a model that declined (`none`, `N/A`, `none visible.` — the same list `photos.landmark` uses for the same reason), and a reply with no label in it at all. Each is counted as a failure and asked again next run.
+Having a label is what takes a session off the queue, so storing the wrong thing retires the afternoon from every later pass. Three replies are refused rather than written: a model that wrote `NAME:` and then nothing (`Sure!` is not an afternoon's name), a model that declined (`none`, `N/A`, `none visible.` — the same list `photos.landmark` uses for the same reason), and a reply with no label in it at all. Each is counted as a failure and asked again next run, which is the same shape a failed caption is.
 
-The known cost of sharing that decline rule: a label that *begins* with the word — `no party, just dinner` — reads as a decline, so it is counted rather than stored, and `--name` writes it directly.
+The known cost of sharing that decline rule: a label that *begins* with the word — `none of the above, just dinner` — reads as a decline, so it is counted rather than stored, and writing the word yourself (the `UPDATE` in the README's [Occasions](../README.md#occasions) section) files it in one go.
 
-### Why nothing but a human writes `name`
+### Why the naming pass never overwrites a name
 
-`set_suggestion` leaves the column out of its `UPDATE` rather than remembering to, so a pass cannot overwrite a human's answer even on a re-run. `--suggest` skips a session that has a name, and skips one that already has a guess — the same shape `alt` is, so you can interrupt a 400-session sweep and finish it later. `--name` together with `--suggest` is refused: doing both in one command would have the model name the afternoon and you approve it sight unseen, which is the one thing the two columns exist to prevent.
+The queue it walks is *sessions with no row in `occasion_names`*, so a label that stands is never asked about again. One rule does the two jobs that used to need a column and a refusal:
 
-A `?` in the listing is the whole difference between the two columns made visible — a suggestion prints with a `?` on the front and a confirmed name prints plain, because that has to survive being pasted into a screenshot.
+- **A killed sweep finishes itself.** The pass wrote four hundred names and died on the four hundred and first; the next run finds four hundred sessions off the queue and one on it. This is `photos.alt`'s shape, and for the same reason.
+- **An edit you make by hand outlives every run after it.** Nothing in the tool writes a label any more, so the only thing that can overwrite yours is a pass that mistook your afternoon for an unnamed one — and it cannot, because yours has a row.
 
-### Why `--name` only writes to the session you are looking at
-
-A label is written to the listing, and only when the listing is one session — so the id has to be one the grouper produced *and* one on your screen. A typo is not a mislabelled afternoon, it is an error that tells you to pass `--session <ID>` or narrow with `--since`. An id typed from memory is forgiven its punctuation, since an exact match cannot sort wrong: `--session 2024-06-15 18:00` finds `20240615-180000`.
-
-### Why an orphaned label is kept rather than pruned
-
-A session that later gains an earlier photo gets a new id, which leaves its name attached to the old one. The row is kept: deleting the only value in the database that no pass can recompute is the worse error, and an id that comes back brings its label with it. Until then it is on no listing and counted nowhere. That makes this the query for seeing them, and `occasions --session <NEW ID> --name "..."` the way to move one:
+To *replace* a name you dislike, delete the row and let the next pass have another go (or write your own word and it stays):
 
 ```sh
 sqlite3 $XDG_STATE_HOME/photo-collect/db.sqlite3 \
-  'SELECT occasion_id, name, datetime(confirmed_at, "localtime") FROM occasion_names'
+  "DELETE FROM occasion_names WHERE occasion_id = '20240615-180000'"
 ```
 
-`confirmed_at` is recorded on the same principle — it costs nothing at the moment of the write and cannot be recovered afterwards, and "was this agreed to last week or in 2024?" is otherwise unanswerable about a label. No listing prints it and no filter uses it; its reader is the query above. Note what step 3 of [PLAN.md](../PLAN.md) cost here: this column's other reader was `occasions.tsv`, so a label written down beside the photos kept its provenance through a lost manifest, and now a lost manifest takes the label with it.
+The listing prints a label plain, with no `?` in front of it. There used to be one, and it meant *nobody agreed to this* — the whole difference between a model's guess and a human's answer, made visible because a listing gets pasted into a screenshot. With one source for both there is nothing left to distinguish: every name in the library is derived, which is worth saying once, here and in `stats`, rather than repeated down a column.
+
+### Why a label whose session is gone goes with it
+
+A session that gains an earlier photo has a new id — the id *is* its first photo — so the label stored at the old one describes an afternoon no listing can show, while the afternoon itself, under its new id, has nothing. Writing labels used to mean keeping that orphan for ever, because it held the one value in the database nothing could recompute. A name is derived now, so the answer is what a cache does: `set_occasions` writes the ids a regroup produced and drops the labels whose id it no longer makes, in the same transaction, and the next pass names the afternoon again for the id that replaced it.
+
+Two things that buys are worth having out loud rather than discovered. One afternoon's regroup costs one request, which is what a wrong `gap_hours` costs when you fix it — the whole library's names are re-derived once, and `names: N derived` says so. And `occasion_names` then holds nothing but the library's own sessions, which is why `stats` can count it plainly instead of filtering for rows nobody can list.
+
+One command can strand a name and it is worth knowing which: `occasions --refresh` re-groups and does not name, because a listing has no reason to hold a model the way a run does. A session that moves its id under a `--refresh` is therefore unnamed until the next `ingest` or `rebuild` with `[occasions].name` on — and with the key off nothing names it at all, whether the label it lost was a model's word or yours.
+
+So the drop is *said*, not merely documented: `set_occasions` counts the rows it deletes, `Refresh::dropped_labels` carries the number, and both printers end their line with `· 3 sessions lost their labels — [occasions].name is off, so nothing re-derives them` ([`label_note`](../src/occasion.rs)). It is the one number a refresh prints that reports a loss rather than a change, and the one an operator cannot recover by running the command again, which is a poor thing to learn from a paragraph in a design document. `--refresh`'s `--help` says it too, because the clause only prints when there is something to report.
 
 ## Captions
 

@@ -428,27 +428,27 @@ pub fn run(
     ),
   };
   // `[describe].url` being unset is a perfectly normal library — nothing is
-  // captioned unless it is asked for — so `validate` does not require it. This
-  // does, because `--describe` was: asking for the pass and not having the model
-  // that writes it is the one configuration where every keeper fails. Better one
-  // startup error naming the key than thirty thousand identical ones, and better
-  // before the ingest has re-encoded anything than after.
+  // captioned and no session is named unless a setting asks for it — so `validate`
+  // does not require it. This does, because a run that was told to write words and
+  // has no model that can write them is the one configuration where every keeper or
+  // every afternoon fails. Better one startup error naming the key than thirty
+  // thousand identical ones, and better before the ingest has re-encoded anything
+  // than after.
   //
-  // `--dry-run` is exempt because the guard's own reasoning does not apply to it:
-  // a dry run makes no requests and so cannot fail once per keeper, and quoting
-  // what the pass would cost is the one thing an operator wants *before* they
-  // have a server configured.
-  let writer = if opts.captions == Captions::Off || opts.dry_run {
-    None
-  } else {
-    let url = cfg.describe.url.as_deref().ok_or_else(|| {
-      anyhow!(
-        "--describe needs a vision-language model: set [describe].url \
-         (it is a different model from [model].url, which cannot write)"
-      )
-    })?;
-    Some(Http::writing(url, &cfg.describe.name))
-  };
+  // `--dry-run` is exempt because the guard's own reasoning does not apply to it: a
+  // dry run makes no requests and so cannot fail once per photo, and quoting what the
+  // pass would cost is the one thing an operator wants *before* they have a server
+  // configured.
+  let mut words = Vec::new();
+  if !opts.dry_run {
+    if opts.captions != Captions::Off {
+      words.push("--describe");
+    }
+    if cfg.occasions.name {
+      words.push("[occasions].name");
+    }
+  }
+  let writer = Http::wanted(&cfg.describe, &words)?;
   ingest(
     cfg,
     opts,
@@ -768,6 +768,7 @@ pub(crate) fn ingest(
     // started — the library is already ingested, and tonight's job is the
     // captions — so this path runs it too, the same way it refreshes occasions.
     describe_keepers(&manifest, writer, cfg, opts.captions)?;
+    name_sessions(&manifest, cfg, writer)?;
     return Ok(summary);
   }
 
@@ -882,11 +883,21 @@ pub(crate) fn ingest(
   // below, which is that a run should not spend the night describing photos the
   // decision, or a hand tomorrow, is about to throw out.
   stamp_clusters(&manifest, cfg, &salt)?;
-  // Captions last: they are the slow pass by a wide margin, they read the JPEGs
-  // the workers just placed, and a run that has not finished deciding should not
-  // spend the night describing photos that the decision (or a human moving the
-  // file tomorrow) is about to throw out.
+  // Captions last of the two slow passes: they are the slow one by a wide margin,
+  // they read the JPEGs the workers just placed, and a run that has not finished
+  // deciding should not spend the night describing photos that the decision (or a
+  // human moving the file tomorrow) is about to throw out.
   describe_keepers(&manifest, writer, cfg, opts.captions)?;
+  // …and the names after them, which is the only order that can be right: a
+  // session's label is made of the captions under it, so a pass that ran first
+  // would spend a thin label on every afternoon of a library it was about to be
+  // given the words for. A name is never re-derived once it stands, so a label
+  // named off two category names because the captions arrived after it is a
+  // label that stays thin — which is the one ordering mistake this pass could
+  // make, and the reason the cheap-looking order is not a free one.
+  // [`a_label_is_named_off_the_captions_of_its_own_run`] reads back the brief it
+  // was actually handed.
+  name_sessions(&manifest, cfg, writer)?;
   Ok(summary)
 }
 
@@ -967,16 +978,63 @@ fn describe_keepers(
 /// It writes an id and nothing else. Placement stays the folders' business.
 fn settle_occasions(manifest: &Manifest, cfg: &Config) -> Result<()> {
   let r = occasion::refresh(manifest, &cfg.occasions)?;
+  // A regroup can cost a label, and with `[occasions].name` on the pass running
+  // seconds from now is what pays for it — which is why this only says the count
+  // and leaves the re-derivation to the `names:` line under it.
+  let labels =
+    occasion::label_note(r.dropped_labels, cfg.occasions.name);
   // Quiet when the library already looked like this: a line that prints on
-  // every run is a line that stops being read.
-  if r.changed > 0 {
+  // every run is a line that stops being read. The label clause is on the
+  // condition too because a number nobody has to be told twice about is still a
+  // number nobody has to be told about *never* — an id going missing without a
+  // row moving cannot happen today, and a line that depended on that would be a
+  // line that goes quiet the day it matters.
+  if r.changed > 0 || !labels.is_empty() {
     println!(
-      "occasions: {} sessions over {} photos · {} rows changed{}",
+      "occasions: {} sessions over {} photos · {} rows changed{}{}",
       r.sessions,
       r.photos,
       r.changed,
-      occasion::offset_note(r.offset, r.agreed)
+      occasion::offset_note(r.offset, r.agreed),
+      labels
     );
+  }
+  Ok(())
+}
+
+/// Label the sessions this library has none for, if `[occasions].name` says to.
+///
+/// Runs after the folders have settled and after the captions, because both are what
+/// a label is made of: an afternoon a hand just moved into `exclude/` is a different
+/// afternoon, and a caption written this run is a sentence the label gets to quote.
+///
+/// Silent on the ordinary run, which is one query returning nothing. What it prints
+/// is the pass that *did* work and the pass that failed, because a run that spent
+/// eight requests and stored no names has to say so out loud: the alternative —
+/// `[occasions].name` on, `[describe].url` unreachable, every afternoon still
+/// nameless next morning — looks exactly like a library with nothing to name.
+fn name_sessions(
+  manifest: &Manifest,
+  cfg: &Config,
+  writer: Option<&dyn Writer>,
+) -> Result<()> {
+  if !cfg.occasions.name {
+    return Ok(());
+  }
+  // Refused by [`run`], before a photo is touched, naming `[describe].url`. Getting
+  // here anyway means a caller drove `ingest` directly and handed it a pass it had no
+  // way to run — the same shape as the caption pass above, for the same reason: a run
+  // that quietly named nothing is the failure this refuses to be.
+  let Some(writer) = writer else {
+    bail!(
+      "[occasions].name is on with no writer: `ingest` takes one whenever \
+       that key is on"
+    );
+  };
+  let pass =
+    occasion::name(manifest, writer, cfg.model.category_min)?;
+  if !pass.is_quiet() {
+    println!("{}", pass.line());
   }
   Ok(())
 }
@@ -1996,6 +2054,8 @@ mod tests {
         dry_run: true,
         ..Default::default()
       },
+      // A report writes nothing, so it has nothing to name and nobody to ask.
+      None,
     )
     .unwrap()
   }
@@ -2518,6 +2578,100 @@ mod tests {
     // placement — which is exactly how far a run with no `--describe` gets.
     let summary = run(&cfg, OFF, &fx.db).unwrap();
     assert_eq!(summary.errors, 1, "it reached a worker");
+  }
+
+  /// `[occasions].name` is the other setting that asks for a model that can write,
+  /// so it is refused the same way and for the same money: a run that spends the
+  /// afternoon converting and then fails eight times over the labels has cost the
+  /// whole run and still not told anybody which key to edit.
+  #[test]
+  fn naming_without_a_writing_model_is_refused_up_front() {
+    let fx = Fixture::new("no-naming-model");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let mut cfg = fx.config();
+    // A model to decide with, so what is being reached is this guard and not the one
+    // above it. Nothing is asked: the refusal happens first.
+    cfg.model.url = Some("http://127.0.0.1:1".into());
+    cfg.occasions.name = true;
+    let err = run(&cfg, OFF, &fx.db).unwrap_err().to_string();
+    assert!(err.contains("[occasions].name"), "{err}");
+    assert!(err.contains("[describe].url"), "{err}");
+    assert!(
+      !fx.db.exists(),
+      "refused before the manifest is opened, not after the work"
+    );
+
+    // Both settings asking and neither satisfied names both: fixing one does not
+    // answer the other, and an error that quotes one key sends a person to the
+    // wrong section to find the second still unset.
+    let err = run(&cfg, DESCRIBING, &fx.db).unwrap_err().to_string();
+    assert!(err.contains("--describe"), "{err}");
+    assert!(err.contains("[occasions].name"), "{err}");
+
+    // The dry run gets through, because a report writes no rows and so has no
+    // sessions to label: the guard's own reason does not reach it.
+    let priced = run(
+      &cfg,
+      Options {
+        dry_run: true,
+        ..OFF
+      },
+      &fx.db,
+    )
+    .unwrap();
+    assert_eq!(
+      priced.todo, 1,
+      "the one photo, priced and not processed"
+    );
+  }
+
+  /// The seam refuses too. [`run`] is what guards an operator's config, but a caller
+  /// that drives `ingest` directly with the key on and no writer would otherwise end
+  /// a run that stored no names and printed nothing about it — the exact failure
+  /// this pass exists not to be. Both ways through a run are covered, because both
+  /// run the after-passes: the one that worked, and the idle one.
+  #[test]
+  fn a_run_cannot_name_nothing_quietly() {
+    let fx = Fixture::new("names-no-writer");
+    for i in 0..3 {
+      make_jpeg(&fx.s.join(format!("{i}.jpg")), i);
+    }
+    let mut cfg = fx.config();
+    cfg.occasions.min_photos = 2;
+    cfg.occasions.name = true;
+    let err =
+      keep_everything(&cfg, OFF, &fx.db).unwrap_err().to_string();
+    assert!(err.contains("[occasions].name"), "{err}");
+
+    // Same config, same key, nothing left to convert — the idle path bails for the
+    // same reason rather than printing `nothing to do` over a pass that could not
+    // run. (The photos are already in `final/`: this guard is at the end of a run,
+    // and the run above did its placement before reaching it. `run` refuses the
+    // combination up front, so an operator never sees that order.)
+    let err =
+      keep_everything(&cfg, OFF, &fx.db).unwrap_err().to_string();
+    assert!(err.contains("[occasions].name"), "{err}");
+
+    // The key off, the library finishes: it has three keepers and one session, and
+    // a run that wants no names is not missing anything.
+    cfg.occasions.name = false;
+    let summary = keep_everything(&cfg, OFF, &fx.db).unwrap();
+    assert_eq!(summary.todo, 0, "the work was done by the run above");
+    assert_eq!(
+      Manifest::open(&fx.db)
+        .unwrap()
+        .sessions(
+          &Listing {
+            limit: 30,
+            ..Default::default()
+          },
+          0.5
+        )
+        .unwrap()
+        .sessions_total,
+      1,
+      "three keepers, one session, and no name asked for"
+    );
   }
 
   /// The dry run is how you find out what the overnight pass will cost, so it has to
@@ -3719,6 +3873,93 @@ mod tests {
     assert!(
       m.caption_targets(false).unwrap().is_empty(),
       "the keeper is finished, so an overnight pass has nothing left to ask"
+    );
+  }
+
+  /// The one ordering in step 5 that is not free: a label is made of the
+  /// sentences under it, so the naming pass runs *after* the caption pass.
+  ///
+  /// Swap the two and nothing fails loudly — the pass still asks one question per
+  /// afternoon and stores an answer — but the answer is built off "Notes written
+  /// on the photos: none", and a thin label is a label: nothing overwrites a name
+  /// that stands, so a first run with both settings on would spend a guess made
+  /// from two category names on every afternoon of the library it was about to
+  /// have the words for. `Names::bare` counts those; this is what keeps the count
+  /// near zero.
+  ///
+  /// One fake answers both kinds of ask, because that is what one run is: a
+  /// caption off the photo shown to it, a label out of the brief. The brief is
+  /// kept rather than asserted from inside the closure so the failure prints what
+  /// the model was actually handed.
+  #[test]
+  fn a_label_is_named_off_the_captions_of_its_own_run() {
+    let mut sc = Scenario::tagged("name-after-captions");
+    sc.photo("a.jpg", Verdict::Say(KEEP));
+    sc.photo("b.jpg", Verdict::Say(KEEP));
+    let mut cfg = sc.config();
+    cfg.occasions.min_photos = 2;
+    cfg.occasions.name = true;
+    cfg.describe.workers = 1;
+
+    let briefs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = briefs.clone();
+    let writer =
+      FakeWriter::new(move |_, prompt| match prompt.jpeg() {
+        Some(jpeg) => Ok(format!(
+          "ALT: caption number {}\nLANDMARK: none",
+          mode_of(jpeg)
+        )),
+        None => {
+          seen.lock().unwrap().push(prompt.instruction().into());
+          Ok("NAME: two keepers, same afternoon".into())
+        }
+      });
+    sc.judged(
+      &cfg,
+      Options {
+        captions: Captions::Missing,
+        ..OFF
+      },
+      Some(&writer),
+    )
+    .unwrap();
+
+    assert_eq!(
+      writer.asked(),
+      3,
+      "two captions and one label, and no photo asked twice"
+    );
+    let briefs = briefs.lock().unwrap();
+    assert_eq!(briefs.len(), 1, "two keepers make one afternoon");
+    for mode in 0..2 {
+      assert!(
+        briefs[0].contains(&format!("caption number {mode}")),
+        "the label is made of the captions this same run wrote: {}",
+        briefs[0]
+      );
+    }
+    assert!(
+      !briefs[0].contains("nobody has described these yet"),
+      "…and not out of the sentence a session with no captions gets: {}",
+      briefs[0]
+    );
+
+    // And the label landed on the afternoon rather than on a photograph.
+    let sessions = Manifest::open(&sc.fx.db)
+      .unwrap()
+      .sessions(
+        &Listing {
+          limit: 30,
+          ..Default::default()
+        },
+        0.5,
+      )
+      .unwrap()
+      .sessions;
+    assert_eq!(
+      sessions[0].name.as_deref(),
+      Some("two keepers, same afternoon"),
+      "the session is what got named"
     );
   }
 

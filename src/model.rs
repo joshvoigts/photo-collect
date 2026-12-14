@@ -31,6 +31,7 @@
 //! decision a test has an opinion about rests on, with no server, no port, and no
 //! sandbox that allows `bind`.
 
+use crate::config::Describe;
 use crate::decide::{self, Answers};
 use crate::provenance;
 use anyhow::{anyhow, Context, Result};
@@ -187,8 +188,49 @@ impl Http {
   /// request waits behind its neighbours before it starts. A session label is a
   /// short generation, and short requests still queue behind long ones on the same
   /// server, so it inherits the same patience rather than carrying its own.
-  pub fn writing(url: &str, name: &str) -> Self {
+  ///
+  /// Private, and [`Http::wanted`] the only way to one: a pass that needs this model
+  /// has to say which setting needs it, or the error it produces on a machine with no
+  /// `[describe].url` tells nobody what to edit.
+  fn writing(url: &str, name: &str) -> Self {
     Self::new(url, name, 120, 900)
+  }
+
+  /// The writing model, if this run needs one — or the reason it cannot have it.
+  ///
+  /// Two settings ask for a model that can generate: `--describe`, and
+  /// `[occasions].name`. Both are opt-in precisely because of what they cost, and
+  /// neither works with `[model].url`, which is a d1-2B that reads probabilities and
+  /// has no generative head to answer with. So the check is one function called by
+  /// both commands that can reach either pass — `ingest` and `rebuild` — rather than
+  /// two copies that agree until one of them is edited.
+  ///
+  /// `wanted_by` names what is asking, in the spelling the operator typed or the key
+  /// they set, because the missing line is in a *different* section: being told
+  /// "`[occasions].name` needs `[describe].url`" is the fix, and being told "no model
+  /// configured" is a search. Everything on the `&[..]` is named when several ask at
+  /// once, since one of them being satisfied does not answer the other.
+  ///
+  /// `wanted_by` empty is `Ok(None)`, and that is the ordinary library: nothing is
+  /// captioned and nothing is named unless a setting says so. A dry run belongs here
+  /// too — it asks nothing of anybody, so it has nothing to require, and pricing a
+  /// library before a server is standing up is the first thing anyone does with it.
+  pub fn wanted(
+    cfg: &Describe,
+    wanted_by: &[&str],
+  ) -> Result<Option<Self>> {
+    if wanted_by.is_empty() {
+      return Ok(None);
+    }
+    let url = cfg.url.as_deref().ok_or_else(|| {
+      anyhow!(
+        "{} need{} a vision-language model: set [describe].url (it is a \
+         different model from [model].url, which cannot write)",
+        wanted_by.join(" and "),
+        if wanted_by.len() == 1 { "s" } else { "" },
+      )
+    })?;
+    Ok(Some(Self::writing(url, &cfg.name)))
   }
 
   fn new(
@@ -678,6 +720,47 @@ mod tests {
       endpoint("http://localhost:8080/v1", "chat/completions"),
       "http://localhost:8080/v1/chat/completions"
     );
+  }
+
+  /// The writing model is wanted by two settings, and the answer is either "nobody
+  /// is needed", "here is a client", or an error naming the setting that is short of
+  /// a URL — which is the whole reason the three live in one function.
+  #[test]
+  fn a_writer_is_unasked_for_wanted_or_refused_by_name() {
+    // `Http` holds an agent rather than a `Debug`-able value, so the refusal is
+    // taken out of the `Result` by `.err()` rather than by `unwrap_err`.
+    let refused = |asked: &[&str]| {
+      Http::wanted(&Describe::default(), asked)
+        .err()
+        .expect("no [describe].url, so a refusal is the only answer")
+        .to_string()
+    };
+    assert!(
+      Http::wanted(&Describe::default(), &[])
+        .unwrap()
+        .is_none(),
+      "an ordinary library wants nothing, which is the one answer that is not an \
+       error"
+    );
+    for asked in ["--describe", "[occasions].name"] {
+      let err = refused(&[asked]);
+      assert!(err.contains(asked), "{err}");
+      assert!(err.contains("[describe].url"), "{err}");
+      assert!(err.contains(" needs "), "{err}");
+      assert!(err.ends_with("cannot write)"), "{err}");
+    }
+    // Both asking, one refusal naming both: satisfying one key does not answer
+    // the other, and an error quoting only the first sends a person away with a
+    // run that still fails on the second.
+    let err = refused(&["--describe", "[occasions].name"]);
+    assert!(err.contains("--describe and [occasions].name"), "{err}");
+    assert!(err.contains(" need "), "{err}");
+
+    let set = Describe {
+      url: Some("http://127.0.0.1:8080".into()),
+      ..Default::default()
+    };
+    assert!(Http::wanted(&set, &["--describe"]).unwrap().is_some());
   }
 
   #[test]

@@ -245,9 +245,9 @@ pub(crate) fn clean(text: &str) -> Option<String> {
 /// with the letters of a decline and is exactly the answer worth keeping.
 ///
 /// Shared with the naming pass, which needs the same judgement for the same
-/// reason — and pays more for getting it wrong, because a session's `suggested`
-/// column is its resume marker, so a stored decline quietly retires the session
-/// from every future sweep.
+/// reason — and pays more for getting it wrong, because having a label is what
+/// takes a session off the naming queue, so a stored decline quietly retires the
+/// afternoon from every later pass as well as mislabelling it.
 pub(crate) fn no_claim(text: &str) -> bool {
   let lower = text.to_ascii_lowercase();
   let bare = lower
@@ -1283,7 +1283,11 @@ mod tests {
       };
       let err = run(
         &m,
-        &Http::writing(cfg.url.as_deref().unwrap(), &cfg.name),
+        // Built the way a run builds one, so the fixture is testing the client
+        // that ships rather than a constructor nothing calls.
+        &Http::wanted(&cfg, &["--describe"])
+          .unwrap()
+          .expect("the fixture sets [describe].url"),
         &cfg,
         false,
       )
@@ -1386,7 +1390,9 @@ mod tests {
       };
       let pass = run(
         &m,
-        &Http::writing(cfg.url.as_deref().unwrap(), &cfg.name),
+        &Http::wanted(&cfg, &["--describe"])
+          .unwrap()
+          .expect("the fixture sets [describe].url"),
         &cfg,
         false,
       );

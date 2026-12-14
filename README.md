@@ -50,10 +50,10 @@ A failure gets no folder, and that is deliberate: "the model did not answer" is 
 | command | what it does |
 |---|---|
 | `init` | write a starter config file |
-| `ingest` | the whole pipeline: reconcile your hand moves, convert, dedupe, decide, place, regroup occasions |
+| `ingest` | the whole pipeline: reconcile your hand moves, convert, dedupe, decide, place, regroup occasions — and name them, with `[occasions].name` |
 | `stats` | manifest counts — statuses, decisions, categories, sizes, what's excluded |
-| `rebuild` | write a fresh manifest out of the JPEGs in the two output folders; `--dry-run` reports what the folders say and writes nothing, `--at DIR` reads a copy instead of the configured library |
-| `occasions` | list the sessions the capture times spell; `--name`, `--suggest` |
+| `rebuild` | write a fresh manifest out of the JPEGs in the two output folders, naming the sessions they spell once `[occasions].name` is on; `--dry-run` reports what the folders say and writes nothing, `--at DIR` reads a copy instead of the configured library |
+| `occasions` | list the sessions the capture times spell, with the labels `[occasions].name` has derived for them |
 | `grep WORDS…` | find keepers by the words in their captions |
 
 `ingest` flags:
@@ -95,6 +95,7 @@ failures: 3
   /mnt/share/Photos/2024/DSC_0417.CR3: the model refused this photo
   /mnt/share/Photos/2024/DSC_0418.CR3: read timed out after 30s
   /mnt/share/Photos/2023/IMG_2201.jpg: reply held no probabilities at all
+names: 397 of 412 sessions named (from their own categories and captions; [occasions].name)
 identity: name (what the next run writes; files already stamped keep their own form)
 library: payload 1 · path salt hidden (stats --show-salt) — neither is ever regenerated…
 ```
@@ -151,6 +152,10 @@ identity = "name"                         # what a JPEG says about where it came
 [occasions]
 gap_hours = 4                             # the longest gap that is still the same occasion
 min_photos = 5                            # a shorter run gets no session
+name = false                              # label each session, from its own photos' categories and captions.
+                                          # The one occasions key that costs model calls: one short
+                                          # generation per session that has no label yet, at the end of
+                                          # every `ingest` and `rebuild`. Needs [describe].url.
 
 [workers]
 # count = 8                               # omitted or 0 = one per CPU
@@ -250,22 +255,26 @@ photo-collect occasions --session 20240615-180000  # one afternoon, in full
 ```
 
 ```
-20240615-180000    312 photos  18:00→21:10   Sample wedding              portrait,occasion,food  20240615-180000_a1b2c3d4.jpg .. 20240615-211012_9f8e7d6c.jpg
-20240609-120233     18 photos  12:02→13:05   ? picnic, dog, park         nature,pet              20240609-120233_5c3d2e1f.jpg .. 20240609-130510_77aa00bb.jpg
+20240615-180000    312 photos  18:00→21:10   wedding, backyard, ~20   portrait,occasion,food  20240615-180000_a1b2c3d4.jpg .. 20240615-211012_9f8e7d6c.jpg
+20240609-120233     18 photos  12:02→13:05   picnic, dog, park        nature,pet              20240609-120233_5c3d2e1f.jpg .. 20240609-130510_77aa00bb.jpg
 
-412 sessions · 30112 of 33480 placed photos grouped · gap 4h · min 5 photos · 3 named, 12 suggested and unconfirmed
+412 sessions · 30112 of 33480 placed photos grouped · gap 4h · min 5 photos · 397 of 412 named ([occasions].name is on)
 ```
 
-Naming a session is the one thing in this tool only a human does:
+A session's label is derived, not typed: with `[occasions].name = true` the end of each `ingest` and each `rebuild` asks the description model once per session that has no label yet — from its categories and the captions under it, no images — and stores what it says. It is off by default because it is the one part of a run measured in generations rather than milliseconds, and it needs `[describe].url`.
+
+Because having a label is what takes a session off that queue, an interrupted sweep finishes itself, a nightly run asks about nothing, and a label you change yourself outlasts every run after it:
 
 ```sh
-photo-collect occasions --session 20240615-180000 --name "Sample wedding"
-photo-collect occasions --suggest                    # a guess for every session on the page
+sqlite3 $XDG_STATE_HOME/photo-collect/db.sqlite3 \
+  "UPDATE occasion_names SET name = 'Sample wedding' WHERE occasion_id = '20240615-180000'"
 ```
 
-A leading `?` means nobody agreed to that label. `--suggest` asks the description model once per session — from its categories and captions, no images — fills `suggested`, and skips anything already named or guessed, so a 400-session sweep can be interrupted and finished later. `--name` and `--suggest` together is refused: the model would name the afternoon and you'd approve it sight unseen. `--suggest` covers the page you were shown, so a whole-library sweep wants `--limit 10000`.
+Delete the row instead of updating it and the next pass derives a fresh one. A name is a cache entry, which is also why a rebuild names a recovered library rather than leaving it anonymous.
 
-Why sessions are derived rather than asked, and how the tool resolves EXIF-vs-mtime timezones without a timezone database or a config key: [docs/design.md](docs/design.md#occasions).
+Being a cache entry costs one thing worth knowing about. A session's id *is* its first photo, so a regroup that gives an afternoon an earlier start gives it a new id, and the label filed at the old one goes with it — a `gap_hours` you corrected re-derives the whole library's names once. Both `ingest` and `occasions --refresh` print that when they do it (`· 3 sessions lost their labels — …`), because with `[occasions].name` off a label is the only value in the database nothing recomputes, and a listing that cost you three of them without a word would be the worst way to find out.
+
+Why sessions are derived rather than asked, why the naming pass never overwrites a name, and how the tool resolves EXIF-vs-mtime timezones without a timezone database or a config key: [docs/design.md](docs/design.md#occasions).
 
 ## Captions and search
 
@@ -318,9 +327,8 @@ A format this build can't decode is recorded as `unsupported` and skipped, count
 - HEIC rotation is applied by `zune-heic` and the EXIF date is read separately — verify on a sample that iPhone photos come out upright exactly once. 10-bit HEIC is rejected and recorded as an error.
 - Timestamps mix two bases: EXIF capture times are local, the mtime fallback is UTC. Inside the tool the difference is voted out of the library itself; outside it, a `sqlite3` query over `taken_at` is still comparing two clocks.
 - Filenames that are not valid UTF-8 are skipped and reported, not ingested: rows are keyed by path text, and a lossy conversion would let two files claim the same row.
-- Rows written by the three-question build keep their decision but lose their probabilities, and that migration is a one-way door: copy `db.sqlite3` before the first run of a new build if you want the option of going back.
-- Categories and captions are descriptive only — nothing routes a photo on either, so a wrong one costs you a bad query and never a photo. `photos.landmark` is the sharpest form of that: a place name in `grep` output is a small model's claim.
-- An occasion's label can outlive the session id it was written against if a later refresh regroups that afternoon. Nothing prunes those rows; [the query and the fix](docs/design.md#why-an-orphaned-label-is-kept-rather-than-pruned).
+- Schema changes are one-way doors: a binary from before a column change and a database written after one do not open each other's files, and nothing migrates them for you. Copy `db.sqlite3` before the first run of a new build if you want the option of going back ([why that is the rule](docs/design.md#migrations-are-one-way-doors)).
+- Categories and captions are descriptive only — nothing routes a photo on either, so a wrong one costs you a bad query and never a photo. `photos.landmark` is the sharpest form of that: a place name in `grep` output is a small model's claim. The same goes for a session's label, which is why nothing files a photo because of the afternoon it was named into.
 
 ## Documentation
 

@@ -106,10 +106,9 @@ impl Library {
 
     let mut cfg = sc.config();
     cfg.output.min_long_side = FLOOR;
-    // A session name is the only value in this database nothing can recompute, which
-    // makes it the sharpest test of a rebuild available — and a session needs two
-    // placed photos to exist at all, which the default threshold of five forbids in
-    // a fixture this size.
+    // The box needs a session to exist for the naming test at the end, and a
+    // session needs two placed photos, which the default threshold of five forbids
+    // in a fixture this size.
     cfg.occasions.min_photos = 2;
     // One source that is not mounted, because that is the ordinary state of a
     // library on a machine that also has a NAS: it costs a run a warning and a
@@ -171,6 +170,9 @@ impl Library {
         dry_run: true,
         ..Default::default()
       },
+      // A report names nothing: it writes no rows, so it has no sessions to label
+      // and nobody to ask about them.
+      None,
     )
     .unwrap()
   }
@@ -303,20 +305,15 @@ impl Library {
     out
   }
 
-  /// Name the one session this library makes, the way `occasions --name` does, and
-  /// hand back the id so a caller can ask for the same name after a rebuild.
-  fn name_the_session(&self, name: &str) -> String {
-    let id = self
+  /// The id of the one session this library makes: three keepers in `final/`
+  /// taken minutes apart, over the box's `min_photos` of two.
+  fn only_session(&self) -> String {
+    self
       .listing()
       .first()
       .expect("the box makes one session")
       .id
-      .clone();
-    Manifest::open(&self.sc.fx.db)
-      .unwrap()
-      .set_name(&id, name)
-      .unwrap();
-    id
+      .clone()
   }
 
   /// The sessions `photo-collect occasions` would print, newest first.
@@ -364,8 +361,43 @@ impl Library {
       .salt
   }
 
-  /// `photo-collect rebuild`, over the configured folders.
-  fn rebuild(&self, salt: &str) -> rebuild::Report {
+  /// A naming model, for the one test that turns `[occasions].name` on.
+  ///
+  /// It is picky on purpose, from inside the reply: a label has to be asked for with
+  /// no photo (the frames were already read by the pass that wrote the captions this
+  /// brief quotes), and the brief has to carry the caption the rebuild recovered out
+  /// of `sunset.jpg`'s own packet. So a name that lands on the afternoon proves the
+  /// sentence it was made from came back with the rows, which is the whole claim step
+  /// 5 made about a lost database.
+  fn namer(
+    &self,
+  ) -> FakeWriter<
+    impl Fn(usize, &Prompt) -> Result<String> + Send + Sync,
+  > {
+    let caption =
+      format!("photo {} at golden hour", self.sc.mode("sunset.jpg"));
+    FakeWriter::new(move |_, prompt| {
+      assert!(
+        prompt.jpeg().is_none(),
+        "a session is named off the library, not off a photograph"
+      );
+      let brief = prompt.instruction();
+      assert!(
+        brief.contains(&caption),
+        "the recovered caption is what the label is made of: {brief}"
+      );
+      assert!(brief.contains("portrait"), "and the tally: {brief}");
+      Ok("NAME: zoo, late afternoon".to_string())
+    })
+  }
+
+  /// `photo-collect rebuild`, over the configured folders. `writer` is the naming
+  /// model, which only matters with `[occasions].name` on.
+  fn rebuild(
+    &self,
+    salt: &str,
+    writer: Option<&dyn Writer>,
+  ) -> rebuild::Report {
     rebuild::run(
       &self.cfg,
       &self.sc.fx.db,
@@ -373,6 +405,7 @@ impl Library {
         salt: Some(salt),
         ..Default::default()
       },
+      writer,
     )
     .unwrap()
   }
@@ -539,7 +572,7 @@ fn measured(value: i64) -> String {
 /// the database and rebuild.
 #[test]
 fn a_library_survives_losing_its_manifest() {
-  let lib = Library::new();
+  let mut lib = Library::new();
 
   // ── The first run: ten photos, each one a different rule. ────────────────
   let captions = lib.caption();
@@ -704,10 +737,14 @@ fn a_library_survives_losing_its_manifest() {
     "and the exclusion nobody argued with is not"
   );
 
-  // A session name: the one value in the database no later run can recompute, and
-  // the one a rebuild therefore loses. Step 5 makes it a cache entry derived from
-  // the categories and captions, which is what has just stopped being a lie.
-  let session = lib.name_the_session("zoo, june");
+  // A session name: the one value in this database that used to be unrecoverable,
+  // and the one a rebuild therefore used to lose. It is a cache entry now — derived
+  // from the categories and the captions, both of which come back out of the JPEGs —
+  // so `[occasions].name` goes on here, between the run and the loss, and the
+  // recovery is expected to name the library with no manifest to have held a label
+  // and nobody in the loop to type one.
+  lib.cfg.occasions.name = true;
+  let session = lib.only_session();
 
   // ── The read: folders, rows and packets in agreement. ───────────────────
   //
@@ -733,7 +770,8 @@ fn a_library_survives_losing_its_manifest() {
   let salt = lib.salt();
   let before = lib.columns();
   lib.lose_manifest();
-  let rebuilt = lib.rebuild(&salt);
+  let namer = lib.namer();
+  let rebuilt = lib.rebuild(&salt, Some(&namer));
   assert_eq!(
     (
       rebuilt.keepers,
@@ -758,9 +796,11 @@ fn a_library_survives_losing_its_manifest() {
   );
   // Two claims, and only a test that asks them apart can hold both: the afternoon
   // comes back, because a session is a function of `taken_at` and every stamped file
-  // carries one; the *name* does not, because a label lives in the database and in no
-  // photo. Asking for the name alone answers `None` either way — which is how a
-  // rebuild that lost the grouping entirely would pass a test about losing a label.
+  // carries one; and it comes back *named*, because a label is derived from the
+  // categories and the caption under it, both of which travelled inside the same
+  // JPEGs. Asking for the name alone cannot tell a lost grouping from an unnamed one
+  // — which is how a rebuild that lost the grouping entirely used to pass a test
+  // about losing a label.
   let grouped = lib.session(&session).expect(
     "the rebuild re-grouped the afternoon out of the capture times in its own files",
   );
@@ -770,9 +810,14 @@ fn a_library_survives_losing_its_manifest() {
   );
   assert_eq!(
     grouped.name.as_deref(),
-    None,
-    "…and lost the one value nothing in a JPEG speaks — the gap step 5 closes by \
-     deriving a name rather than storing one"
+    Some("zoo, late afternoon"),
+    "…and named, out of what the recovered rows say: the fake refused any brief \
+     that did not quote the caption `sunset.jpg`'s own packet brought back"
+  );
+  assert_eq!(
+    namer.asked(),
+    1,
+    "one afternoon in the library, one request about it, and nobody asked to type it"
   );
 
   // The whole claim, column by column. The one rule that decides what may differ
@@ -856,7 +901,11 @@ fn a_library_survives_losing_its_manifest() {
   // no file, so a rebuild had nothing to recover but the fact that it failed, and a
   // failure is a to-do item. Retrying it is the free retry step 2 promises, and it
   // fails again here because the fixture's judge never changed its mind.
-  let third = lib.run(OFF, None).unwrap();
+  // The namer comes back for this run, because `[occasions].name` is on and a run
+  // that means to name has to be able to — and it is *called* here for the same
+  // reason: a rebuild that named the afternoon should leave the next run with
+  // nothing to ask, which is the idempotence the key promises an overnight ingest.
+  let third = lib.run(OFF, Some(&namer)).unwrap();
   assert_eq!(
     third.todo, 4,
     "the two copies, the RAW and the refused photo: every photo whose row the \
@@ -878,6 +927,13 @@ fn a_library_survives_losing_its_manifest() {
     Vec::<String>::new(),
     "so the recovered library *becomes* the library that was lost, column for \
      column, on the run after the one that recovered it"
+  );
+  assert_eq!(
+    namer.asked(),
+    1,
+    "and the run after the recovery asked about nothing: the rebuild named the \
+     afternoon, a named session is off the queue, and a nightly ingest does not \
+     pay twice for the same label"
   );
 
   // The landmark is the loss README names and `Record` cannot show: it is not a

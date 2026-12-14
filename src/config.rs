@@ -82,18 +82,23 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 # min_photos = 5                         # a shorter run gets no session at all: four shots before
 #                                         # dinner is not an occasion, and a listing of one-photo
 #                                         # sessions is noise.
-                                         # A session's label is not config and not a column on the
-                                         # photo: it is one row of `occasion_names`, written by
-                                         # `occasions --name` (only ever by you) and guessed at by
-                                         # `occasions --suggest`, which uses [describe] below.
+# name = false                           # give every session a short label, derived from the
+                                         # categories and captions its own photos already carry.
+                                         # The one key in here that costs model calls — one short
+                                         # generation per session that has no label yet, at the end
+                                         # of each `ingest` and each `rebuild` — so it is off until
+                                         # you want it, and it needs [describe].url below.
+                                         # A session that has a label is never asked again: that is
+                                         # both the resume marker, and the reason a label you change
+                                         # by hand outlives the next run.
 
 # [describe]
 # url = "http://192.0.2.50:8080"       # a SECOND model: a vision-language model that can write,
 #                                         # served by the same llama-server binary. Deliberately not
 #                                         # defaulted to [model].url — d1-2B reads probabilities and
 #                                         # has no generative head to answer with, so pointing this
-#                                         # at it produces nothing useful. Required to run ingest
-#                                         # --describe or occasions --suggest: the two passes that
+#                                         # at it produces nothing useful. Required by ingest
+#                                         # --describe and by [occasions].name: the two passes that
 #                                         # need sentences written.
 # name = "lfm-vl"                        # sent as the request's "model", which a request without
 #                                         # one is rejected for. A server that loaded one model
@@ -281,9 +286,10 @@ pub struct Workers {
   pub count: Option<usize>,
 }
 
-/// How capture times are grouped into occasions (see `occasion`). Both numbers
-/// are cheap to change because the grouping is recomputed from `taken_at` on
-/// every run — a session id nobody likes is a config edit away, not a migration.
+/// How capture times are grouped into occasions, and whether their sessions get
+/// labels (see `occasion`). Both numbers are cheap to change because the grouping
+/// is recomputed from `taken_at` on every run — a session id nobody likes is a
+/// config edit away, not a migration.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Occasions {
@@ -296,6 +302,15 @@ pub struct Occasions {
   /// A run shorter than this is an ordinary Tuesday: it gets no session rather
   /// than a one-photo occasion.
   pub min_photos: usize,
+  /// Whether the passes that write a manifest also name the sessions they find.
+  ///
+  /// A bool rather than a flag because a name is a cache entry like the session id
+  /// beside it: derived, cheap to redo, and there whether a run was told to make
+  /// it or not. What the bool is paying for is the request — one short generation
+  /// per session that has no label yet — which is the same reason `--describe` is
+  /// opt-in, and why turning this on without `[describe].url` is refused at
+  /// startup rather than discovered once per afternoon.
+  pub name: bool,
 }
 
 impl Default for Occasions {
@@ -303,6 +318,7 @@ impl Default for Occasions {
     Self {
       gap_hours: 4.0,
       min_photos: 5,
+      name: false,
     }
   }
 }
@@ -554,6 +570,12 @@ mod tests {
     // photos stops being worth a line in a listing.
     assert_eq!(c.occasions.gap_hours, 4.0);
     assert_eq!(c.occasions.min_photos, 5);
+    // Naming costs a request, so it is not on until it is asked for — the same
+    // bargain `--describe` strikes.
+    assert!(
+      !c.occasions.name,
+      "a default run asks the writing model about nothing"
+    );
   }
 
   #[test]
@@ -578,6 +600,7 @@ mod tests {
             [occasions]
             gap_hours = 1.5
             min_photos = 12
+            name = true
             [describe]
             url = "http://host:8081"
             name = "lfm2-vl-1p6b"
@@ -600,6 +623,7 @@ mod tests {
     assert_eq!(c.workers.count, Some(4));
     assert_eq!(c.occasions.gap_hours, 1.5);
     assert_eq!(c.occasions.min_photos, 12);
+    assert!(c.occasions.name);
     assert_eq!(c.describe.url.unwrap(), "http://host:8081");
     assert_eq!(c.describe.name, "lfm2-vl-1p6b");
     assert_eq!(c.describe.workers, 2);
