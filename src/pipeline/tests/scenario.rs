@@ -5,7 +5,7 @@
 //!
 //! Every other test in this crate changes one thing and asks what moved. These drive
 //! a whole library the way an operator does — ingest a mixed tree, correct the tool
-//! three times in a file manager, ingest again, `check`, lose the manifest,
+//! three times in a file manager, ingest again, report, lose the manifest,
 //! `rebuild` — and ask whether the library that comes back is the library that was
 //! lost.
 //!
@@ -161,10 +161,18 @@ impl Library {
     self.sc.judged(&self.cfg, opts, writer)
   }
 
-  /// What `photo-collect check` prints: the folders, the rows and the packets,
-  /// compared.
-  fn check(&self) -> Report {
-    check(&self.cfg, &self.sc.fx.db).unwrap()
+  /// What `photo-collect rebuild --dry-run` prints: the folders, the rows and the
+  /// packets compared, and nothing written.
+  fn report(&self) -> rebuild::Report {
+    rebuild::run(
+      &self.cfg,
+      &self.sc.fx.db,
+      rebuild::Options {
+        dry_run: true,
+        ..Default::default()
+      },
+    )
+    .unwrap()
   }
 
   /// Where every photo in the box is, as the folders spell it.
@@ -182,6 +190,27 @@ impl Library {
       self.sc.row(name).out_path.expect("a photo with a file");
     let dirs = Dirs::resolve(&self.cfg).unwrap();
     move_to(&from, dirs.dir_of(into));
+  }
+
+  /// What a person hiding a photo actually does, which is not what [`Library::move_file`]
+  /// does: the file changes *name* as well as folder, because the destination already
+  /// holds one of that name. `photo-frame`'s × is a rename into a hidden folder, and a
+  /// file manager numbers a collision (`IMG_1 (1).jpg`); either way the basename stops
+  /// identifying the photo while the file goes on doing so.
+  fn hide(&self, name: &str, into: Folder) {
+    let from =
+      self.sc.row(name).out_path.expect("a photo with a file");
+    let dirs = Dirs::resolve(&self.cfg).unwrap();
+    let dest = dirs.dir_of(into);
+    let original = Path::new(&from)
+      .file_name()
+      .unwrap()
+      .to_string_lossy()
+      .into_owned();
+    let stem = original.strip_suffix(".jpg").unwrap_or(&original);
+    let numbered = format!("{stem} (1).jpg");
+    let _ = std::fs::copy(&from, dest.join(&numbered)).unwrap();
+    std::fs::remove_file(&from).unwrap();
   }
 
   /// Every JPEG in the two folders, bytes and all: the thing a run must not touch
@@ -337,7 +366,15 @@ impl Library {
 
   /// `photo-collect rebuild`, over the configured folders.
   fn rebuild(&self, salt: &str) -> rebuild::Report {
-    rebuild::run(&self.cfg, &self.sc.fx.db, None, Some(salt)).unwrap()
+    rebuild::run(
+      &self.cfg,
+      &self.sc.fx.db,
+      rebuild::Options {
+        salt: Some(salt),
+        ..Default::default()
+      },
+    )
+    .unwrap()
   }
 
   /// How the description pass stands: keepers, how many have alt text, how many
@@ -457,7 +494,7 @@ fn cell<'a>(
     .1
 }
 
-/// The JPEGs a folder holds — the same set `audit` and `rebuild` read.
+/// The JPEGs a folder holds — the same set a run's read and a `rebuild` read.
 fn jpeg_files(dir: &Path) -> Vec<PathBuf> {
   let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
     .unwrap()
@@ -498,7 +535,7 @@ fn measured(value: i64) -> String {
 /// get the same library.
 ///
 /// The sequence is an operator's, which is the only way it catches anything: ingest,
-/// correct the tool three times in a file manager, ingest again, `check`, then delete
+/// correct the tool three times in a file manager, ingest again, report, then delete
 /// the database and rebuild.
 #[test]
 fn a_library_survives_losing_its_manifest() {
@@ -672,19 +709,22 @@ fn a_library_survives_losing_its_manifest() {
   // the categories and captions, which is what has just stopped being a lie.
   let session = lib.name_the_session("zoo, june");
 
-  // ── `check`: folders, rows and packets in agreement. ─────────────────────
-  let report = lib.check();
+  // ── The read: folders, rows and packets in agreement. ───────────────────
+  //
+  // And this is the same read step 4 made one: `rebuild --dry-run` reports what the
+  // cheap pass and the packets say, and an ordinary `ingest` reconciles the same way
+  // before it queues a photo. `a_dry_run_and_a_run_report_the_same_drift` is the run
+  // twice over; what is asserted here is that after a run settled the three drags
+  // there is nothing left to report, and that the sweep read the files rather than
+  // skipping past them.
+  let report = lib.report();
   assert!(
-    report.is_empty(),
-    "moves {:?} · swaps {:?} · unstamped {:?} · unreadable {:?}",
-    report.audit.moves,
-    report.origins.swaps,
-    report.origins.unstamped,
-    report.origins.unreadable
+    report.is_settled(),
+    "the folders and the rows agree after a run: {:?}",
+    report.findings
   );
   assert_eq!(
-    report.origins.agreed,
-    6,
+    report.agreed, 6,
     "every file a row claims was asked — three in each folder, and the refused \
      photo is not among them because it has no file to ask"
   );
@@ -699,8 +739,7 @@ fn a_library_survives_losing_its_manifest() {
       rebuilt.keepers,
       rebuilt.excluded,
       rebuilt.duplicates,
-      rebuilt.absent,
-      rebuilt.unreadable,
+      rebuilt.unresolved().len(),
       rebuilt.unnamed
     ),
     // Three keepers because the veto moved `portrait.jpg` out of `final/`. No
@@ -708,7 +747,12 @@ fn a_library_survives_losing_its_manifest() {
     // file, so the photo the model refused is simply not in what comes back — which
     // is the free retry, not a hole. The RAW is the same story in exactly the builds
     // that cannot decode one; with the feature it is an ordinary error row too.
-    (3, 3, 2, 0, 0, 0),
+    //
+    // And nothing left to fix, which is a different claim from the six orphan findings
+    // this pass *started* from: with the manifest gone, every file in the library was a
+    // photo no row stood behind, and a recovery that reported each one as a finding
+    // after writing its row would print six lines to say it had done its job.
+    (3, 3, 2, 0, 0),
     "{}",
     rebuilt.line()
   );
@@ -782,21 +826,20 @@ fn a_library_survives_losing_its_manifest() {
 
   // ── And the rebuilt library agrees with its own files. ───────────────────
   //
-  // `check` is the next command an operator runs after a rebuild, and the rebuilt
+  // The read is the next command an operator runs after a rebuild, and the rebuilt
   // rows are new claims about files this tool did not just write: a keeper whose
   // packet contradicts the row recovered from it means the reader and the writer of
   // the packet disagree. The refused photo is not asked at all, in either sense: it
-  // has no file, and a row with no file is `audit.missing`'s question or nobody's,
-  // never a swap.
-  let report = lib.check();
+  // has no file, and a row with no file is a missing target or nobody's, never a
+  // disagreement about a photo.
+  let report = lib.report();
   assert!(
-    report.is_empty(),
-    "the recovered library reports against itself: moves {:?} · swaps {:?}",
-    report.audit.moves,
-    report.origins.swaps
+    report.is_settled(),
+    "the recovered library reports against itself: {:?}",
+    report.unresolved()
   );
   assert_eq!(
-    report.origins.agreed, 6,
+    report.agreed, 6,
     "the six files the two folders hold, and nothing else"
   );
 
@@ -876,7 +919,7 @@ fn a_library_survives_losing_its_manifest() {
 /// re-asked one photo" becomes "it re-asked the four hundred I rescued", and where each
 /// of those four shows what it does.
 ///
-/// Note what is *not* reopened. `--re-ask` revisits placed photos, and the audit has
+/// Note what is *not* reopened. `--re-ask` revisits placed photos, and the read has
 /// already turned a rescued photo into a placed one — but a photo that is in `exclude/`
 /// stays there, because re-asking is about the questions and a veto is not an answer to
 /// one. So one of the three gestures below survives a re-ask and two do not, and that
@@ -989,23 +1032,22 @@ fn re_asking_a_library_hands_the_last_word_back_to_the_model() {
 /// `review/` meant "where the model left it" to one reader and "a look that is owed" to
 /// the other, so an ordinary run re-derived an undecided row out of a folder the photo
 /// had never left, called that unfinished work, re-encoded the photo, re-asked the model,
-/// and printed the whole pile to `check` as a gesture nobody had made. Every day the pile
-/// waited, and forever. One folder and one word leave nothing to re-derive.
+/// and printed the whole pile to the report as a gesture nobody had made. Every day
+/// the pile waited, and forever. One folder and one word leave nothing to re-derive.
 #[test]
 fn a_wobble_is_an_answer_and_nobody_asks_again() {
   let lib = Library::new();
   lib.run(OFF, None).unwrap();
   assert_eq!(lib.sc.landed_in("wobbly.jpg"), "exclude");
 
-  // `check` is the command that tells an operator what to look at, so it is the
-  // one that must not report a placement as a gesture: `ingest` applies the very
-  // same audit, and a move reported here is a model call spent there.
-  let report = lib.check();
+  // `rebuild --dry-run` is the command that tells an operator what to look at, so
+  // it is the one that must not report a placement as a gesture: `ingest` applies
+  // the very same read, and a move reported here is a model call spent there.
+  let report = lib.report();
   assert!(
-    report.is_empty(),
-    "an untouched library has nothing to report: moves {:?} · swaps {:?}",
-    report.audit.moves,
-    report.origins.swaps
+    report.is_settled(),
+    "an untouched library has nothing to report: {:?}",
+    report.unresolved()
   );
 
   let asked = lib.sc.asked();
@@ -1126,7 +1168,7 @@ fn stale_sizes(db: &Path) -> Vec<String> {
     .unwrap()
     .into_iter()
     .filter_map(|r| {
-      // A row whose file has gone is `audit`'s finding, not this one.
+      // A row whose file has gone is the read's finding, not this one.
       let out = r.out_path.as_deref()?;
       let on_disk = std::fs::metadata(out).ok()?.len();
       (r.out_bytes != on_disk as i64).then(|| {
@@ -1196,5 +1238,156 @@ fn a_renamed_source_retitles_its_keeper_and_its_size() {
     stale_sizes(&sc.fx.db),
     Vec::<String>::new(),
     "and it recorded the size of the file it just rewrote"
+  );
+}
+
+/// Step 4: one reader of the library, at two costs, reporting the same thing.
+///
+/// `rebuild --dry-run` opens every JPEG and reports; `ingest` stats the rows, opens
+/// only the files whose name no row claims, and applies. Two costs, not two opinions —
+/// and "three readings of the same packet block with three vocabularies for what
+/// disagreed" is the thing this step deletes, so it is asserted rather than trusted:
+///
+/// - Every finding the report makes that is not about a packet's contents is one the
+///   run sees too. A report naming a gesture no run will act on sends somebody to a
+///   file manager for nothing.
+/// - Every finding the run has is one the report made. A run quietly settling what the
+///   report never mentioned is a report that hides a gesture — and after it, a hide
+///   nobody can explain.
+/// - What the report has and the run does not is exactly the half a packet has to
+///   answer for itself: a file that disagrees with its row, a file with no packet, a
+///   file that would not open. The cheap pass does not read the files its rows already
+///   account for, so it has no opinion about them — a price, not a disagreement.
+///
+/// The drift is the whole set a folder can produce, chosen so no bullet here is
+/// vacuous: three drags, a hide that renumbers the name, a JPEG gone, a foreign photo
+/// put in by hand, and one photo whose packet lies about its bytes while its name goes
+/// on matching its row — the one claim a filename cannot make, and so the one finding
+/// the cheap pass cannot see at all.
+#[test]
+fn one_reader_reports_the_same_drift_at_both_costs() {
+  let lib = Library::new();
+  lib.run(OFF, None).unwrap();
+
+  // One photo whose packet claims bytes that are not its own: the one claim a name can
+  // never make, and the only finding here the cheap pass cannot see at all, because
+  // its file goes on standing under exactly the name its row claims. Rewritten first,
+  // since the drag below is what moves it out from under the path the row names.
+  let lied = PathBuf::from(
+    lib.sc.row("receipt.jpg").out_path.expect("a JPEG"),
+  );
+  let (rewritten, _) =
+    provenance::restamp(&std::fs::read(&lied).unwrap(), |p| {
+      p.sha256 = Some("0".repeat(64))
+    })
+    .unwrap();
+  std::fs::write(&lied, &rewritten).unwrap();
+
+  lib.move_file("wobbly.jpg", Folder::Final);
+  lib.move_file("receipt.jpg", Folder::Final);
+  lib.move_file("portrait.jpg", Folder::Exclude);
+  lib.hide("sunset.jpg", Folder::Exclude);
+  std::fs::remove_file(
+    lib.sc.row("blur.jpg").out_path.expect("a JPEG"),
+  )
+  .unwrap();
+  // Somebody else's photo, under a name of ours: a file the folders hold and no row
+  // stands behind, with nothing inside it saying otherwise. The one drift here a
+  // cheap pass has to open a packet for — which is why it sees it too.
+  make_jpeg(
+    &lib
+      .cfg
+      .paths
+      .final_dir
+      .as_ref()
+      .unwrap()
+      .join("somebody-elses.jpg"),
+    3,
+  );
+
+  let reported = lib.report();
+  let run = lib.run(OFF, None).unwrap();
+
+  // The report is not empty, and it saw the packet-side shapes: without this the
+  // comparison below could pass on two empty lists.
+  let packet_only = |finding: &Finding| {
+    matches!(
+      finding,
+      Finding::Disagrees { .. }
+        | Finding::Unstamped { .. }
+        | Finding::Unreadable { .. }
+    )
+  };
+  assert!(
+    reported.findings.iter().any(packet_only),
+    "the full read saw the lying packet and the foreign JPEG: {:?}",
+    reported.findings
+  );
+
+  // The two lists, minus what only a packet can show, are the same list.
+  let lines = |findings: &[Finding]| -> Vec<String> {
+    findings
+      .iter()
+      .filter(|f| !packet_only(f))
+      .map(Finding::line)
+      .collect()
+  };
+  assert_eq!(
+    lines(&run.folders.findings),
+    lines(&reported.findings),
+    "the run and the report disagree about what the drift is"
+  );
+  assert!(
+    !lines(&reported.findings).is_empty(),
+    "and there was drift for them to agree about"
+  );
+
+  // The far side of the same claim: after the run applied what it found, the only
+  // thing left to report is what no run can reach.
+  let after = lib.report();
+  assert!(
+    after.findings.iter().all(packet_only),
+    "every folder finding is gone: {:?}",
+    after.findings
+  );
+  assert_eq!(
+    after.findings.len(),
+    2,
+    "the packet that lies about its bytes, and the photo that is not ours — neither \
+     is a thing a run may guess at: {:?}",
+    after.findings
+  );
+
+  // The hide stuck, which is the `photo-frame` promise and the case where the name no
+  // longer identifies the photo: had the cheap pass read only names, that file would
+  // have been an orphan and the keeper would have been re-written into `final/`
+  // beside it — a veto undone by a run that never said it decided anything.
+  let vetoed = lib.sc.row("sunset.jpg");
+  assert_eq!(vetoed.status, Status::Excluded);
+  assert_eq!(
+    lib.sc.landed_in("sunset.jpg"),
+    "exclude",
+    "in the folder the person dragged it to, which its name no longer mentions"
+  );
+  let kept = base(&vetoed.out_path.expect("a JPEG"));
+  assert!(
+    kept.ends_with(" (1).jpg"),
+    "and under the numbered name a file manager makes on a collision: {kept}"
+  );
+  assert_eq!(
+    vetoed.decision.as_deref(),
+    Some("keep"),
+    "with the model's own word still on the row: a folder says where a photo is, \
+     never who decided"
+  );
+  assert_eq!(
+    run.placed, 1,
+    "the one JPEG that was owed, re-rendered out of its row"
+  );
+  assert_eq!(
+    lib.sc.asked(),
+    6,
+    "and none of it reached the model: three drags, a hide, a hole, a foreign file \
+     and a lying packet, all answered out of the rows and the packets"
   );
 }

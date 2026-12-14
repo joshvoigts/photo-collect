@@ -6,7 +6,7 @@ The rule for this directory: **a module header says what the module is in two or
 
 One invariant is repeated across several modules in the old headers and is stated once here instead:
 
-> **Nothing outside the folders and the decision model decides where a photo lives.** `occasion`, `describe`, `provenance` and the read half of `audit` all annotate; none of them moves a file, changes a `decision`, or reclassifies a category. That is what makes each of them cheap to undo and safe to get wrong.
+> **Nothing outside the folders and the decision model decides where a photo lives.** `occasion`, `describe`, `provenance` and the read inside `rebuild` all annotate or report; none of them moves a file, changes a `decision`, or reclassifies a category. That is what makes each of them cheap to undo and safe to get wrong.
 
 ## provenance
 
@@ -20,7 +20,7 @@ Two rules the whole module is built around.
 
 ## pipeline
 
-Three questions live elsewhere now. Where the folders are is `dirs`; what the folders say is `audit`; what a model is allowed to see is `model`. What is left here is the only thing with a side effect: read the sources, decode, dedupe, ask, place — and then the passes that follow, which stay in this file because their whole content is the *order* (see the end of `ingest`) and splitting them across a module boundary would hide exactly the thing that matters about them.
+Three questions live elsewhere now. Where the folders are is `dirs`; what the folders say is `rebuild`; what a model is allowed to see is `model`. What is left here is the only thing with a side effect: read the sources, decode, dedupe, ask, place — and then the passes that follow, which stay in this file because their whole content is the *order* (see the end of `ingest`) and splitting them across a module boundary would hide exactly the thing that matters about them.
 
 `run` is what a CLI calls: it turns config and flags into the two models a run may speak to. `ingest` is the seam those models come in through, and therefore where a photo *lands* is testable.
 
@@ -42,20 +42,22 @@ The derivation is total — it reads the manifest and rewrites `occasion_id` fro
 
 Naming a session is the other half, and it is the one thing here that cannot be derived. A label is worth having because `Sample wedding` beats a timestamp, and it is worth *deriving a guess of* because the categories and the captions are already in the database — but a guess is all it ever is until a human says otherwise, which is why `suggested` and `name` are two columns rather than one, and why nothing but `occasions --name` writes the second.
 
-## audit
-
-Two questions get answered here, at two costs:
-
-- `audit` stats every claimed output file to find the gestures a person makes with a file manager — a keeper dragged into `final/`, an exclusion dragged out of `exclude/`. Cheap enough for the front of every run, because it is one `stat` per row.
-- `verify` opens each one and asks the packet inside where it came from. Only `check` pays for that; see `Origins` for what it costs and why a run may not.
-
-**Two findings a run does not settle.** Both folders are records, so a row naming one with no file in either is owed a target and reported as `missing` — an exclusion exactly as much as a keeper. And a row whose status names no folder while its own JPEG is standing in one is reported as `unfiled`: `mark_error` records a failure and moves nothing else, so a `--re-ask` that could not reach the model leaves the keeper's file where the keeper was, under a row calling the photo unfinished. Merging either is not the audit's to do — a run that failed to ask must not re-decide the photo, and `--retry-errors` is the flag that means *ask again* — but a `check` that printed nothing would be claiming a read it never made. `gone` is kept out of `unfiled` on purpose: a retired row's JPEG is a keeper whose source walked off a share, which is a pair that adds up, and reporting it would print one line per photo the next time a drive is asleep.
-
-**The folders' meaning lives in that file once.** What a photo's folder says its `decision` is — the part that drifted — is one function, `decision_in`, called by both readers: the audit, which also has the row, and `rebuild`, which has nothing but the file. It used to be spelled twice, in two matches three modules apart, and the gap between them was a bug: re-deriving a decision from a folder re-opens a photo that never moved. What a folder plainly *is* — the row state behind it — has no second reading at all, and sits on `Folder` itself. With the queue gone the two readers have nothing left to disagree about, so the parameter that used to say which one was asking has gone too: a folder says one thing.
-
-`audit` never writes. `pipeline::ingest` applies what it returns, and `photo-collect check` is the same read with the applying left out, which is why the two live together rather than a hundred lines apart in a file named for the run.
-
 ## rebuild
+
+Two questions get answered here, at two costs, by one reader:
+
+- The cheap pass stats every claimed output file to find the gestures a person makes with a file manager — a keeper dragged into `final/`, an exclusion dragged out of `exclude/` — and then opens the packet of every file *no row claims by name*. That is where a photo hidden into `exclude/` under a numbered name (`IMG_1 (1).jpg`) lives, and one `stat` per row plus one read per gesture is cheap enough for the front of every run. Having opened one, it asks it everything a named file is asked: the `sha=` is what finds the row the rename hid the file from, and `phash=` and the source identity are still open claims in the same bytes. Skipping that left the one photo the pass went looking for as the one photo nothing was asked of, and left `agreed` under-counting every gesture a file manager renumbered — `a_renamed_file_is_still_asked_where_it_came_from`.
+- The whole read opens every packet and asks each JPEG where *it* came from. A `rebuild` pays that anyway, because a packet is what its rows are written from; `rebuild --dry-run` is the same pass with the writing left out — the report, and nothing else.
+
+**Why one reader rather than three.** Listing the folders, turning them into rows, and comparing a packet against a row used to be three passes over the same block of bytes with three vocabularies for what disagreed, and the drift was invisible: the same library answered a different question depending on which command had been asked. So there is one `Finding`, one packet reader, and one place that prints them, and `ingest` cannot disagree with `rebuild --dry-run` because they are one function at two prices. `one_reader_reports_the_same_drift_at_both_costs` drives the box's whole set of drifts twice and compares the two lists.
+
+**What a cheap pass does not claim.** It says nothing about a file it did not open, so the packet-side findings — a file that disagrees with its row, a file with no packet, a file that would not open — are the ones only the whole read is *complete* on. A cheap pass can and does make one about the gestures it opened; what it never makes is one about the thirty thousand files it walked past. Those three are also the only ones a `rebuild` leaves for a hand, which is what makes `--dry-run` worth scripting on.
+
+**Two findings a run does not settle.** Both folders are records, so a row naming one with no file in either is owed a target and reported as `missing` — an exclusion exactly as much as a keeper. And a row whose status names no folder while its own JPEG is standing in one is reported as `unfiled`: `mark_error` records a failure and moves nothing else, so a `--re-ask` that could not reach the model leaves the keeper's file where the keeper was, under a row calling the photo unfinished. Merging either is not the read's to do — a run that failed to ask must not re-decide the photo, and `--retry-errors` is the flag that means *ask again* — but a report that printed nothing would be claiming a read it never made. `gone` is kept out of `unfiled` on purpose: a retired row's JPEG is a keeper whose source walked off a share, which is a pair that adds up, and reporting it would print one line per photo the next time a drive is asleep.
+
+**The folders' meaning lives in one place.** What a photo's folder says its `decision` is — the part that drifted — is one method, `Folder::decision`, called by every reader: the reconcile, which also has the row, and `rebuild`, which has nothing but the file. It used to be spelled twice, in two matches three modules apart, and the gap between them was a bug: re-deriving a decision from a folder re-opens a photo that never moved. What a folder plainly *is* — the row state behind it — has no second reading at all, and sits beside it on `Folder`, with `of_status` as its exact inverse. With the queue gone the readers have nothing left to disagree about, so the parameter that used to say which one was asking has gone too: a folder says one thing.
+
+The read itself never writes. `pipeline::ingest` applies what it returns, and `photo-collect rebuild --dry-run` is the same read with the applying left out, which is why the two live together rather than a hundred lines apart in a file named for the run.
 
 The claim that the files are the record, made testable. The write side puts every fact about a photo inside that photo's own JPEG. This module is the proof: read a library back out of the two folders, write a fresh manifest, print what was found. Where a rebuilt library is not the library that was lost, the difference is not a limitation of the design — it is a bug in the write side, and the printed counts are what make it visible.
 
@@ -69,8 +71,8 @@ The claim that the files are the record, made testable. The write side puts ever
 
 **A failure is the one row a rebuild cannot see, and it does not pretend otherwise.** A photo the model refused, or a file this build cannot decode, wrote nothing — so after a rebuild the library simply has no row for it, and the next ingest walks the source, asks again from the beginning, and files it. That is the retry rather than a gap: an error is a to-do item, and a recovery that quietly filled one in would be a decision nobody made. It is also why a failure keeps no content hash on its row. A row with one enters the dedup index at the next `load_hashes`, and a photo that was never placed must not start answering for other people's bytes — `process_file` gives back its index claim for exactly that reason, and a rebuild that invented one would hand it back one database swap later, under a library that now files a burst's remaining frames `dup_exact` of a failure.
 
-**The salt is inherited, never minted.** `Manifest::inherit` says why: a rebuild that minted a second salt would orphan every `dir=` digest in the library, turning one recovery into the 120 GB read pass this design refuses to schedule. A `--from` rebuild with no prior database therefore refuses to run until the salt is handed to it.
+**The salt is inherited, never minted.** `Manifest::inherit` says why: a rebuild that minted a second salt would orphan every `dir=` digest in the library, turning one recovery into the 120 GB read pass this design refuses to schedule. A `--at` rebuild with no prior database therefore refuses to run until the salt is handed to it. A `--dry-run` is not asked for it: the value only ever answers a *row's* identity back to a `dir=`, and a report with no database has no rows to answer, so refusing it would withhold the one answer an operator with a lost manifest came for.
 
 ## manifest
 
-The schema is this build's. There are no migrations: `SCHEMA` is the whole of it, and a database this build cannot read is a finding for `check` and a job for `rebuild`, not something to repair column by column. The `status` column is TEXT and `Status::ALL` is its vocabulary, so a `sqlite3` query a reader has bookmarked keeps working across a build.
+The schema is this build's. There are no migrations: `SCHEMA` is the whole of it, and a database this build cannot read is a finding for `rebuild --dry-run` and a job for `rebuild`, not something to repair column by column. The `status` column is TEXT and `Status::ALL` is its vocabulary, so a `sqlite3` query a reader has bookmarked keeps working across a build.

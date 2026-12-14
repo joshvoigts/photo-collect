@@ -26,7 +26,7 @@ use std::sync::{Mutex, MutexGuard};
 /// One value in the wild is spelled none of these ways: `rejected`, what
 /// `excluded` was called while only a human could reach it. There is no migration
 /// for it: `Manifest::open` runs this build's schema and nothing else, so a library
-/// holding it is a `check` finding and a `rebuild`, not a row to repair in place.
+/// holding it is a `rebuild` finding, not a row to repair in place.
 /// A library holding any *other* such value is reported, by
 /// [`Manifest::unreadable_rows`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -221,7 +221,7 @@ pub struct Failure {
 
 /// A row this build cannot read, and what its `status` column actually says.
 ///
-/// Reported rather than defaulted: the same instinct that keeps `check` from
+/// Reported rather than defaulted: the same instinct that keeps the report from
 /// calling an unreadable file an unstamped one. Such a row is left out of every
 /// listing and every write, and is not retired by `mark_gone` either — the only
 /// thing that happens to it is this finding.
@@ -625,7 +625,7 @@ impl Manifest {
   /// Open (creating if needed) the manifest database. `:memory:` works for tests.
   ///
   /// The schema is this build's and there are no migrations: `SCHEMA` is the whole
-  /// of it. A database this build cannot read is a finding for `check` and a job
+  /// of it. A database this build cannot read is a finding for `rebuild` and a job
   /// for `rebuild`, not something to guess column by column.
   pub fn open(path: &Path) -> Result<Self> {
     if let Some(parent) = path.parent() {
@@ -669,7 +669,7 @@ impl Manifest {
   /// that still carried the timestamp of the ingest that placed it would date the
   /// hand's gesture to the wrong day, and that column is the only date a hand's
   /// move has. Only reached on a real change: the
-  /// audit that calls this has already compared status, decision and path and
+  /// read that calls this has already compared status, decision and path and
   /// left rows that agree alone.
   pub fn set_state(
     &self,
@@ -1171,7 +1171,7 @@ impl Manifest {
       &[],
     )?;
     // Every guard from here on asks the type first: a row nobody can read is
-    // reported by `check`, not weighed here as a photo. `by_decision` spans the
+    // reported by a rebuild, not weighed here as a photo. `by_decision` spans the
     // whole library — keepers, exclusions and retired rows all had one — so it is
     // bounded by the seven rather than by [`Status::in_library`]. A row outside
     // the seven is a decision this build cannot name, so it belongs in no count
@@ -1965,7 +1965,7 @@ mod tests {
   ///
   /// Every one of these is the alternative to the one bad default: counting it
   /// as a photo, grouping it, retiring it, or handing it to a run
-  /// that would then overwrite it. `check` is where such a row surfaces, and
+  /// that would then overwrite it. A rebuild is where such a row surfaces, and
   /// `get` — the read that every write is guarded by — refuses to answer rather
   /// than guess, which is why the row cannot be requeued either.
   #[test]
@@ -2093,7 +2093,7 @@ mod tests {
       Some("/out/final/20240714-143023_bbbbbbbb.jpg".into());
     m.upsert(&keep).unwrap();
     m.upsert(&answered).unwrap();
-    // Placed with nothing deciding it: a row `check` reports, and one no
+    // Placed with nothing deciding it: a row a rebuild reports, and one no
     // breakdown of the decisions can name.
     let mut undecided = rec("/d.jpg", Status::Placed);
     undecided.out_path =
@@ -2166,7 +2166,7 @@ mod tests {
     keeper.decision = Some(Decision::Keep.as_str().into());
     keeper.out_path =
       Some("/out/final/20240615-180000_aaaaaaaa.jpg".into());
-    // Placed with no decision: a row `check` reports, and one nobody has
+    // Placed with no decision: a row a rebuild reports, and one nobody has
     // declared worth a caption.
     let mut undecided = rec("/u.jpg", Status::Placed);
     undecided.out_path =
@@ -2515,7 +2515,7 @@ mod tests {
       )
       .unwrap();
 
-    // Exactly what the folder audit does when a JPEG turns up in `exclude/`.
+    // Exactly what the folder read does when a JPEG turns up in `exclude/`.
     m.set_state(
       "/a.jpg",
       Status::Excluded,
@@ -2775,7 +2775,7 @@ mod tests {
   /// just been shown to exist.
   ///
   /// This is the outcome the cascade exists to erase. Left `gone`, the keeper stays out
-  /// of `stats`, `occasions` and `grep`, shows in `check` as a file no live row claims,
+  /// of `stats`, `occasions` and `grep`, shows in a rebuild as a file no live row claims,
   /// and is not recovered by `--re-ask` either, because the row it was filed against
   /// was terminal.
   #[test]

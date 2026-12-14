@@ -52,8 +52,7 @@ A failure gets no folder, and that is deliberate: "the model did not answer" is 
 | `init` | write a starter config file |
 | `ingest` | the whole pipeline: reconcile your hand moves, convert, dedupe, decide, place, regroup occasions |
 | `stats` | manifest counts — statuses, decisions, categories, sizes, what's excluded |
-| `check` | audit: manifest vs files, and each JPEG vs its own provenance. Read-only |
-| `rebuild` | write a fresh manifest out of the JPEGs in the two output folders |
+| `rebuild` | write a fresh manifest out of the JPEGs in the two output folders; `--dry-run` reports what the folders say and writes nothing, `--at DIR` reads a copy instead of the configured library |
 | `occasions` | list the sessions the capture times spell; `--name`, `--suggest` |
 | `grep WORDS…` | find keepers by the words in their captions |
 
@@ -65,7 +64,6 @@ A failure gets no folder, and that is deliberate: "the model did not answer" is 
 | `--retry-errors` | re-attempt files that errored on a previous run |
 | `--re-ask` | ask the model again about photos it already decided, and overwrite what it said. This is how a new question set or a retuned threshold reaches a library ingested under the old one |
 | `--describe` | write alt text for keepers afterwards, with the `[describe]` model. `--re-describe` includes ones already described |
-| `--from-files` | build the dedup index by reading the output folders instead of the manifest — the flag for a manifest you have stopped trusting |
 | `--workers N` | worker threads (default: one per CPU) |
 | `--source`, `--final`, `--exclude`, `--server`, `--model`, `--identity` | override the matching config value for this run |
 
@@ -101,21 +99,26 @@ identity: name (what the next run writes; files already stamped keep their own f
 library: payload 1 · path salt hidden (stats --show-salt) — neither is ever regenerated…
 ```
 
-Nothing lists photos waiting on you, because nothing is: the pile you would work through is `exclude/`, and every file in it carries the probabilities that put it there. A failure is the one thing with no file to look at, so `stats` prints it with the reason the row recorded — and the original is always one `open` away. (The exception is a `--re-ask` that could not reach the model: the photo keeps the JPEG an earlier run placed, so `check` reports it as `unfiled` — the file says keeper, the row says unfinished — and `ingest --retry-errors` is what squares them.)
+Nothing lists photos waiting on you, because nothing is: the pile you would work through is `exclude/`, and every file in it carries the probabilities that put it there. A failure is the one thing with no file to look at, so `stats` prints it with the reason the row recorded — and the original is always one `open` away. (The exception is a `--re-ask` that could not reach the model: the photo keeps the JPEG an earlier run placed, so `rebuild --dry-run` reports it as `unfiled` — the file says keeper, the row says unfinished — and `ingest --retry-errors` is what squares them.)
 
 ## Auditing
 
-`photo-collect check` compares the folders and the manifest without changing anything, and exits non-zero if they disagree, so it works from a script. `ingest` applies the same reconciliation itself and prints `folders: accept 4 · exclude 11` when it does.
+`photo-collect rebuild --dry-run` says what the folders and the manifest disagree about, writes nothing, and exits non-zero while a person still has something to look at — so it works from a script. `ingest` reconciles the same way before it queues a single photo, printing `folders: into final 4 · into exclude 11`, and ends by naming what it left standing: `2 in the folders are not what a row says they are`.
 
-`check` also reads the first 64 KiB of every output — no pixel decode — and asks each JPEG whether the provenance inside it agrees with the row pointing at it. A filename can carry a hash, but only the packet says where the file came from:
+The two reads differ in cost and not in vocabulary, because they are the same read. `ingest` stats every row that claims a file and then opens the packet of every file *no row claims by name* — one read per gesture rather than one per photo, which is the only way a hide survives a file manager numbering a name on a collision (`IMG_1 (1).jpg`). A `rebuild` reads every packet, which is what writing the manifest costs anyway, and so is the one pass that can ask a JPEG whether the provenance inside it agrees with the row pointing at it. A filename can carry a hash, but only the packet says where the file came from.
 
 | finding | what it means |
 |---|---|
-| `swapped` | the file's `sha=`, `phash=` or source identity disagrees with the row pointing at it |
+| `moved` | a JPEG is standing in the folder its row does not name |
+| `missing` | a row that names a folder holds no file, under any name |
+| `orphan` | a stamped JPEG names a source no row stands behind |
+| `disagrees` | the file's `sha=`, `phash=` or source identity contradicts its row |
 | `unstamped` | the file holds no packet, so nothing in it vouches for it |
 | `unreadable` | it could not tell, and says why |
+| `unfiled` | a failed row's JPEG is still standing in a folder; `--retry-errors` is what asks again |
+| `unread row` | the row's `status` holds something this build has no name for |
 
-"No packet" is evidence about a photo; "I could not read it" is evidence about the read — a share that timed out is not a folder of unprovenanced files. A disagreement is settled by your hand, or by `ingest --re-ask`, which re-encodes from the source and writes a fresh packet. The audit never fixes anything.
+Everything but `disagrees`, `unstamped` and `unreadable` is settled by `ingest` — which files the photo where it stands, or re-creates the JPEG it owes — or by a `rebuild`, which writes the rows the folders imply. Those three are left to a hand on purpose: a file whose own bytes contradict the manifest is not a thing to guess at. "No packet" is evidence about a photo; "I could not read it" is evidence about the read — a share that timed out is not a folder of unprovenanced files. A disagreement is settled by your hand, or by `ingest --re-ask`, which re-encodes from the source and writes a fresh packet.
 
 ## Configure
 
@@ -229,10 +232,11 @@ A file keeps whichever form it was written in until it is rewritten for a reason
 
 ```sh
 photo-collect rebuild                    # over the configured folders
-photo-collect rebuild --from /mnt/backup # out of a copy, nothing configured
+photo-collect rebuild --at /mnt/backup   # out of a copy, nothing configured
+photo-collect rebuild --dry-run          # the report only, and nothing written
 ```
 
-It inherits the library's salt rather than minting one, and refuses without `--salt` when there is nothing to inherit from. The database it replaces is kept beside the new one under a timestamped name. [What does and doesn't come back](docs/design.md#what-does-not-come-back).
+It inherits the library's salt rather than minting one, and a `rebuild` that writes refuses without `--salt` when there is nothing to inherit from. `--dry-run` never asks for it — with no database there are no rows for a salt to answer about, and the report is exactly what you want when the database is the thing that has gone. The database it replaces is kept beside the new one under a timestamped name. [What does and doesn't come back](docs/design.md#what-does-not-come-back).
 
 ## Occasions
 

@@ -387,7 +387,7 @@ struct Names {
 /// `form` is the form the *keeper* is written in rather than `[output] identity`, so
 /// one file never carries two spellings of where things came from. A packet that
 /// says `src=` about itself and `dir=` about its duplicates is a packet that
-/// disagrees with itself, and a `check` that reads the one against a cluster written
+/// disagrees with itself, and a read that compares the one against a cluster written
 /// in the other is a finding nobody can act on.
 fn names_for(
   members: &[&ClusterRow],

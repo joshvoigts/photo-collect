@@ -2,25 +2,25 @@
 //!
 //! `final/` and `exclude/` *are* the library: a photo's folder is the human's answer
 //! about it. This module resolves `[paths]` to those folders, creates them, proves
-//! they can be written, clears what a killed run left in them, and says where a given
-//! filename stands. It reads nothing about a photo: [`crate::audit`] asks the folders
-//! what they say, [`crate::pipeline`] puts files in them, [`crate::rebuild`] reads
-//! them back whole.
+//! they can be written, clears what a killed run left in them, says where a given
+//! filename stands, and lists the JPEGs each one holds. It reads nothing about a
+//! photo — [`crate::rebuild`] asks the folders what they say, which needs both halves
+//! of [`Folder`]'s meaning and does it in one place now that only `rebuild` reports.
 //!
 //! **Two folders, because there are two answers and nothing in between.** A failure
 //! is not one of them: it is not an answer about the photo, so it gets no folder —
-//! the source is untouched, the reason is in the row, and the next run's audit finds
+//! the source is untouched, the reason is in the row, and the next run's read finds
 //! no file for it and re-attempts, which is the retry for free.
 //!
-//! **The tangle this module unties.** `pipeline::ingest` asks
-//! [`crate::rebuild::index`] for a dedup index built out of the files
-//! (`--from-files`), and `rebuild` needs the folders — which lived with the ingest.
-//! The compiler is unbothered by two modules reaching into each other; the thing
-//! that actually hurt was that *two places owned the library's layout*, each
-//! canonicalizing `[paths]` its own way. Here one does, and `rebuild` never has to
-//! agree with `pipeline` about where the photos are.
+//! **The tangle this module unties.** `pipeline::ingest` reconciles the folders
+//! before it queues anything, and `rebuild` reads them back whole — which lived with
+//! the ingest. The compiler is unbothered by two modules reaching into each other;
+//! the thing that actually hurt was that *two places owned the library's layout*,
+//! each canonicalizing `[paths]` its own way. Here one does, and `rebuild` never has
+//! to agree with `pipeline` about where the photos are.
 
 use crate::config::Config;
+use crate::decide::Decision;
 use crate::manifest::Status;
 use anyhow::{Context, Result};
 use std::fs::File;
@@ -30,9 +30,9 @@ use std::path::{Path, PathBuf};
 /// it, so these two double as the whole set of gestures a person can make with a
 /// file manager: in the library, or out.
 ///
-/// What a folder is worth to a row has two halves. The `status` behind it is
-/// mechanical and lives here ([`Folder::status`]); the `decision` it turns back
-/// into needs the photo's own history and lives in [`crate::audit::decision_in`].
+/// What a folder is worth to a row has two halves, and both are methods here. The
+/// `status` behind it is mechanical ([`Folder::status`]); the `decision` it turns
+/// back into needs the photo's own history ([`Folder::decision`]).
 ///
 /// There is no third folder, and a failure is the reason there is no third folder: a
 /// photo that could not be asked about has no answer to file, so it has no place to
@@ -47,11 +47,40 @@ impl Folder {
   /// The row state this folder implies, with no second reading anywhere: with the
   /// queue gone, a photo still in the library is in `final/` and there is no other
   /// folder one can be standing in. The `decision` half is less mechanical, and is
-  /// the audit's.
+  /// [`Folder::decision`].
   pub(crate) fn status(self) -> Status {
     match self {
       Folder::Final => Status::Placed,
       Folder::Exclude => Status::Excluded,
+    }
+  }
+
+  /// What the folder a photo is standing in says its `decision` is, given what the
+  /// last answer about the photo called it.
+  ///
+  /// `last` is whatever the caller has in place of a decision: a reconciliation reads
+  /// the row's `decision` column. It is not what the folder says *now* — the folder
+  /// is the record, and this is the rule that turns it back into a word for the
+  /// database.
+  ///
+  /// There is one reading of it, which is what let the parameter that used to say
+  /// *which reader* was asking go away. The queue was the only place the two parted:
+  /// a `review` standing in `review/` meant "where the model left it" to a recovery
+  /// and "a look that is owed" to the reader, and the bug that difference hid is on
+  /// record in the retired plan — re-deriving a decision from a folder re-opened a
+  /// photo that had never moved, and every ordinary run re-asked the whole pile.
+  pub(crate) fn decision(self, last: Option<&str>) -> Option<String> {
+    let word =
+      |decision: Decision| Some(decision.as_str().to_string());
+    match self {
+      // In `final/` is somebody's yes, whatever the model said about it.
+      Folder::Final => word(Decision::Keep),
+      // Out of the library — and the last answer is kept verbatim here, because a
+      // model's exclusion and a person's veto are one folder and two facts, and
+      // `decision` is the only thing that tells them apart. It also means a hand
+      // move never rewrites who decided: `decision` keeps saying `exclude` for the
+      // model and `keep` for you.
+      Folder::Exclude => last.map(str::to_string),
     }
   }
 
@@ -61,10 +90,10 @@ impl Folder {
   /// The one spelling of "this row is a folder's row" — the pair of statuses here
   /// is exactly what [`Folder::status`] produces and nothing else, and the test
   /// [`crate::dirs::tests`] holds that down. It answers two questions that have to
-  /// agree by construction: whether `check` may show a row to be wrong about its
-  /// file, and where a JPEG goes when a run is re-rendering a decision rather than
-  /// making one. A duplicate, a failure and a retired row have no folder, so they
-  /// have no placement to be told about and no file to be missing.
+  /// agree by construction: whether a reconciliation may show a row to be wrong
+  /// about its file, and where a JPEG goes when a run is re-rendering a decision
+  /// rather than making one. A duplicate, a failure and a retired row have no
+  /// folder, so they have no placement to be told about and no file to be missing.
   pub(crate) fn of_status(status: Status) -> Option<Folder> {
     match status {
       Status::Placed => Some(Folder::Final),
@@ -87,7 +116,7 @@ pub struct Dirs {
 }
 
 impl Dirs {
-  /// Resolve without creating, so an audit can run against a library whose
+  /// Resolve without creating, so a rebuild can run against a library whose
   /// folders are missing. A path that cannot be canonicalized is used as
   /// given; that only happens when it does not exist yet.
   pub fn resolve(cfg: &Config) -> Result<Self> {
@@ -107,7 +136,7 @@ impl Dirs {
   ///
   /// The folder *names* still come from config where config has them, so a
   /// library whose keeper folder is called `keepers` rebuilds from a backup the
-  /// way it ingests normally. What `--from` changes is the prefix, not the layout.
+  /// way it ingests normally. What `--at` changes is the prefix, not the layout.
   pub fn from_root(root: &Path, cfg: &Config) -> Self {
     let pick = |configured: Option<&Path>, default: &str| {
       let name = configured
@@ -138,7 +167,7 @@ impl Dirs {
     })
   }
 
-  /// Every folder the library has. What a run creates, sweeps, and audits for
+  /// Every folder the library has. What a run creates, sweeps, and reads for
   /// orphans.
   pub fn present(&self) -> impl Iterator<Item = &Path> {
     self.answers().map(|(_, dir)| dir)
@@ -164,7 +193,7 @@ impl Dirs {
   /// succeed — which is the truth — instead of one reporting a folder it can write
   /// as a folder it cannot. The probe is deleted again; a leftover dotfile is noise
   /// in a folder nobody reads, and nothing here mistakes it for an output: both the
-  /// audit and a rebuild only look at files ending `.jpg`. It is named for the tool
+  /// read and a rebuild only look at files ending `.jpg`. It is named for the tool
   /// rather than for either folder, because it belongs to neither.
   pub(crate) fn probe_writable(&self) -> Result<()> {
     for dir in self.present() {
@@ -180,15 +209,36 @@ impl Dirs {
     Ok(())
   }
 
-  /// Where `name` lives now, if anywhere.
-  pub(crate) fn locate(
-    &self,
-    name: &str,
-  ) -> Option<(Folder, PathBuf)> {
-    self
+  /// Every JPEG the two folders hold, with the folder each one is in, in path order.
+  ///
+  /// The one list of "which files are the library's outputs", shared by the read, by
+  /// a rebuild and by the probe that proves a folder is writable. It is a *suffix*
+  /// test rather than a content one, which is what keeps a dotfile or a `.part` out of
+  /// it — and what makes a JPEG the folders hold but that no row claims a thing to
+  /// report rather than a thing to re-create: the folders hold what they hold, and
+  /// [`crate::rebuild`] then asks each file what it says about itself.
+  pub(crate) fn jpegs(&self) -> Vec<(Folder, PathBuf)> {
+    let mut out: Vec<(Folder, PathBuf)> = self
       .answers()
-      .map(|(folder, dir)| (folder, dir.join(name)))
-      .find(|(_, path)| path.exists())
+      .flat_map(|(folder, dir)| {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+          return Vec::new();
+        };
+        entries
+          .flatten()
+          .map(|entry| entry.path())
+          .filter(|path| {
+            path.is_file()
+              && path.extension().is_some_and(|e| e == "jpg")
+          })
+          .map(|path| (folder, path))
+          .collect::<Vec<_>>()
+      })
+      .collect();
+    // Path order, so two runs over one library list the same files the same way and
+    // a finding list can be diffed against last run's.
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
   }
 
   /// The two folders that hold an answer about a photo, in the order a search
@@ -198,7 +248,8 @@ impl Dirs {
   /// stale copy survives where the run left it — and then the answer is the
   /// exclusion, because a veto is the deliberate act of the two and the file left in
   /// `final/` is the one that did not move. That is a rule, so it is written here
-  /// once, for [`Dirs::locate`] and [`Dirs::present`]. See [`Folder`].
+  /// once, for [`Dirs::jpegs`] and for [`crate::rebuild::claimed`], which is what
+  /// reconciles a row against the name it claims. See [`Folder`].
   pub fn answers(&self) -> impl Iterator<Item = (Folder, &Path)> {
     [Folder::Exclude, Folder::Final]
       .into_iter()
@@ -318,7 +369,7 @@ mod tests {
   }
 
   /// Files a listing would call an output, which is what "nothing left behind"
-  /// has to mean here: both the audit and a rebuild read `.jpg` files.
+  /// has to mean here: both the read and a rebuild read `.jpg` files.
   fn jpegs_in(dir: &Path) -> usize {
     std::fs::read_dir(dir)
       .unwrap()
@@ -327,7 +378,7 @@ mod tests {
       .count()
   }
 
-  /// `--from` re-roots the two folders and nothing else: the names stay the
+  /// `--at` re-roots the two folders and nothing else: the names stay the
   /// operator's.
   #[test]
   fn a_rooted_library_keeps_the_configured_names() {
@@ -350,14 +401,18 @@ mod tests {
     assert_eq!(dirs.present().count(), 2);
   }
 
-  /// The order [`Dirs::answers`] asks the folders in *is* the audit's precedence
-  /// rule, so it is asserted rather than left to the shape of a list: a photo
-  /// dragged into `exclude/` while a copy of it survives in `final/` is an
-  /// exclusion, and reading it the other way round files a veto back into the
-  /// library.
+  /// What each folder holds, tagged with the folder that holds it — the one listing
+  /// a read, a rebuild and the probe all read, and the reason a photo is *in* a
+  /// folder rather than merely named by one.
+  ///
+  /// The precedence a doubled name gets is not here — [`crate::rebuild::claimed`]
+  /// owns it, because that is where two folders' claims on one row are settled. What
+  /// has to hold here is that nothing is missed and nothing is invented: a `.jpg` in
+  /// either folder appears once and with the folder it is standing in, and a file that
+  /// is not a `.jpg` (a `.part`, a probe, a `.CR2`) is nobody's photo.
   #[test]
-  fn a_photo_in_two_folders_is_in_the_one_that_outranks_it() {
-    let tmp = TempDir::new("order");
+  fn a_folder_holds_the_jpegs_standing_in_it() {
+    let tmp = TempDir::new("listing");
     let dirs = Dirs {
       final_dir: tmp.0.join("final"),
       exclude_dir: tmp.0.join("exclude"),
@@ -365,37 +420,99 @@ mod tests {
     for dir in dirs.present() {
       std::fs::create_dir_all(dir).unwrap();
     }
-    let name = "20240714-143022_a1b2c3d4.jpg";
-    let where_is = || dirs.locate(name).map(|(folder, _)| folder);
-    std::fs::write(dirs.dir_of(Folder::Final).join(name), b"x")
+    let keep = "20240714-143022_a1b2c3d4.jpg";
+    let out = "20240714-143022_deadbeef.jpg";
+    std::fs::write(dirs.dir_of(Folder::Final).join(keep), b"x")
       .unwrap();
-    assert_eq!(where_is(), Some(Folder::Final));
-
-    // The same name appears in `exclude/`, and the veto wins. Which of the two
-    // files the row then points at is the audit's problem; this only has to say
-    // that a folder holding a photo says the photo is excluded.
-    std::fs::write(dirs.dir_of(Folder::Exclude).join(name), b"x")
+    std::fs::write(dirs.dir_of(Folder::Exclude).join(out), b"x")
       .unwrap();
-    assert_eq!(where_is(), Some(Folder::Exclude));
+    // Neither an output nor a photo: the two shapes a folder acquires that no
+    // listing may mistake for one.
+    std::fs::write(
+      dirs.dir_of(Folder::Final).join("killed.jpg.part"),
+      b"x",
+    )
+    .unwrap();
+    std::fs::write(dirs.dir_of(Folder::Final).join("raw.CR2"), b"x")
+      .unwrap();
 
+    let listed: Vec<(Folder, String)> = dirs
+      .jpegs()
+      .into_iter()
+      .map(|(folder, path)| {
+        (
+          folder,
+          path.file_name().unwrap().to_string_lossy().into_owned(),
+        )
+      })
+      .collect();
     assert_eq!(
-      dirs.locate("absent.jpg"),
-      None,
-      "a name in no folder is nothing to report"
+      listed,
+      vec![
+        (Folder::Exclude, out.to_string()),
+        (Folder::Final, keep.to_string()),
+      ],
+      "one entry per JPEG, tagged with the folder it is standing in, in path order \
+       (`exclude/` before `final/`, which is the same order for every library)"
     );
+  }
 
-    // `present` walks in `answers`' order and nothing depends on that — what has
-    // to hold is that it covers exactly those folders and nothing else, so a
-    // third folder added to one list cannot go missing from the other.
+  /// `present` and `answers` name the same folders: what a run creates, probes and
+  /// sweeps has to be exactly what a read asks, or a folder added to one list goes
+  /// missing from the other and its photos are nobody's.
+  #[test]
+  fn both_folders_are_every_folder() {
+    let tmp = TempDir::new("order");
+    let dirs = Dirs {
+      final_dir: tmp.0.join("final"),
+      exclude_dir: tmp.0.join("exclude"),
+    };
     let mut listed: Vec<&Path> = dirs.present().collect();
     let mut named: Vec<&Path> =
       dirs.answers().map(|(_, dir)| dir).collect();
     listed.sort();
     named.sort();
+    assert_eq!(listed, named);
+    // The exclusion is asked first, which is the order the precedence rule is spelled
+    // from: a veto outranks a copy left behind in the other folder.
     assert_eq!(
-      listed, named,
-      "`present` is exactly the folders `answers` names"
+      dirs.answers().next().map(|(folder, _)| folder),
+      Some(Folder::Exclude),
     );
+  }
+
+  /// The whole of what a folder says about a `decision`, once, for every reader.
+  ///
+  /// The function used to take a parameter naming *which* of them was asking, and
+  /// the queue was the only place their answers parted: a `review` standing in
+  /// `review/` was the model's own banding to a recovery and a look still owed to
+  /// the reader. With the folder gone there is one answer to one question, and this
+  /// is it.
+  #[test]
+  fn a_folder_says_the_same_thing_to_every_reader() {
+    // The three words the column can hold: `keep`, `exclude`, and nothing for a
+    // photo the size floor excluded without ever asking.
+    let words = [Some("keep"), Some("exclude"), None];
+
+    // In `final/` is somebody's yes, whoever said so last.
+    for last in words {
+      assert_eq!(
+        Folder::Final.decision(last).as_deref(),
+        Some("keep"),
+        "final/, last = {last:?}"
+      );
+    }
+
+    // `exclude/` keeps whatever word was already there rather than deriving one:
+    // a model's `exclude` and a hand's `keep` are one folder and two facts, and
+    // `decision` is the only column that tells them apart.
+    for last in words {
+      assert_eq!(
+        Folder::Exclude.decision(last),
+        last.map(str::to_string),
+        "exclude/, last = {last:?}"
+      );
+    }
   }
 
   /// A folder's row state, which unlike its `decision` has no second reading, and
@@ -408,11 +525,11 @@ mod tests {
   }
 
   /// `of_status` is the exact inverse of `status`, and that is the whole rule the
-  /// audit and the re-render both rest on: **two statuses name a folder, and a row
+  /// read and the re-render both rest on: **two statuses name a folder, and a row
   /// that names one owes it a file.**
   ///
   /// Worth a test of its own because the two directions are asked different
-  /// questions by different modules — `check` only ever asks whether a row may be
+  /// questions by different modules — the report only ever asks whether a row may be
   /// shown to be wrong about its file, and `process_one` only ever asks where a
   /// refilled JPEG goes — and an answer that drifted between them would either
   /// invent a placement for a duplicate or leave an exclusion unreported.

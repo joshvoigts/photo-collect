@@ -2,7 +2,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
-mod audit;
 mod cluster;
 mod config;
 mod decide;
@@ -19,7 +18,7 @@ mod provenance;
 mod rebuild;
 mod walk;
 
-use manifest::{Manifest, Status};
+use manifest::Manifest;
 use model::Http;
 use occasion::Sweep;
 use pipeline::Captions;
@@ -81,7 +80,7 @@ enum Cmd {
     #[arg(long)]
     re_ask: bool,
     /// Write alt text for the keepers afterwards, with the description model
-    /// (`[describe].url`). Keepers only, and only the ones never described: the
+    /// (`[describe].url`). Keepers only, and only the ones never asked: the
     /// `alt` column is its own resume marker, so this is both the first pass over
     /// a library and the one that continues it after a kill.
     #[arg(long)]
@@ -91,16 +90,6 @@ enum Cmd {
     /// for every caption, so it wants a reason.
     #[arg(long)]
     re_describe: bool,
-    /// Build the dedup index from the output folders instead of the manifest.
-    ///
-    /// The flag for a manifest you have stopped trusting: every entry is a source
-    /// path a JPEG named about itself, so the run cannot be steered by a database
-    /// that has gone wrong. Files whose packets cannot name a source — a `none`
-    /// library, or a `dir=` digest with nothing mounted to resolve it — are still
-    /// indexed, under the placeholder key they resolve to, and the printed number
-    /// says how many stand in for themselves.
-    #[arg(long)]
-    from_files: bool,
     /// Report what would be processed without touching anything. The one run
     /// that gets by without `[model].url`: it asks nothing of anybody
     #[arg(long)]
@@ -115,10 +104,8 @@ enum Cmd {
     #[arg(long)]
     show_salt: bool,
   },
-  /// Audit the manifest against the files on disk, and ask each JPEG whether it
-  /// agrees about where it came from
-  Check,
-  /// Write a fresh manifest out of the JPEGs in the two output folders
+  /// Read the two folders, report where they and the rows disagree, and write the
+  /// manifest to agree with them
   ///
   /// The claim the library is built on, made testable: whatever a photo's row knows is
   /// inside the photo's file, so deleting the manifest costs a read pass rather than a
@@ -126,12 +113,15 @@ enum Cmd {
   /// rows — the path salt above all — are carried into the new one. Minting a second
   /// salt is what would orphan every `dir=` digest in the library, which is the one
   /// outcome this command is forbidden.
+  ///
+  /// `--dry-run` is the report with the writing left out: the folders, the rows and
+  /// the packets compared, nothing written, and a non-zero exit when they disagree.
   Rebuild {
     /// Rebuild the library at this folder instead of at `[paths]`: a restored backup,
-    /// or a drive mounted somewhere else. Reads `final/` and `exclude/`
-    /// beneath it, under the names `[paths]` gives them.
+    /// or a drive mounted somewhere else. Reads `final/` and `exclude/` beneath it,
+    /// under the names `[paths]` gives them.
     #[arg(long)]
-    from: Option<PathBuf>,
+    at: Option<PathBuf>,
     /// The library's path salt: required for a rebuild with no existing manifest to
     /// inherit it from, and an override when there is one and it disagrees. Refused
     /// without it in the first case rather than minting one — a fresh salt turns every
@@ -139,6 +129,9 @@ enum Cmd {
     /// that is one read pass over every source.
     #[arg(long)]
     salt: Option<String>,
+    /// Report what the folders say and write nothing
+    #[arg(long)]
+    dry_run: bool,
   },
   /// List the occasions: runs of photos that came off one camera in one
   /// afternoon, grouped from capture times rather than asked of the model
@@ -221,7 +214,6 @@ fn main() -> Result<()> {
       describe,
       re_describe,
       dry_run,
-      from_files,
     } => {
       let mut cfg = load_cfg(cli.config.as_deref())?;
       if !source.is_empty() {
@@ -277,7 +269,6 @@ fn main() -> Result<()> {
           re_ask,
           captions,
           dry_run,
-          from_files,
         },
         &state,
       )?;
@@ -290,166 +281,58 @@ fn main() -> Result<()> {
         if !note.is_empty() {
           println!("cascade: {note}");
         }
+        // What the folders said that the run could not settle. Every move was applied
+        // and every missing JPEG re-made on the way past, so what is left is the set no
+        // write driven by the rows reaches: a file no row stands behind, one with no
+        // packet, one that would not open, a failed row whose JPEG outlived the run.
+        // (A row whose status this build cannot read is not counted here: the run
+        // already said so before the walk, with the SQL that lists them.) A run's read
+        // is the cheap one — it opens a packet only when no row claims the name — so
+        // this names the count and hands off to the command that opens them all, rather
+        // than printing a list that is incomplete by construction.
+        let left = s.folders.left();
+        if !left.is_empty() {
+          println!(
+            "{} in the folders are not what a row says they are — `photo-collect \
+             rebuild --dry-run` reads every packet and lists them",
+            left.len()
+          );
+        }
       }
     }
-    Cmd::Check => {
-      let cfg = load_cfg(cli.config.as_deref())?;
-      let report = audit::check(&cfg, &config::state_path()?)?;
-      for mv in &report.audit.moves {
-        println!("{:<11} {}", mv.kind.verb(), mv.out_path);
-      }
-      for src in &report.audit.missing {
-        println!("{:<11} {}", "missing", src);
-      }
-      for path in &report.audit.orphans {
-        println!("{:<11} {}", "orphan", path.display());
-      }
-      for (src, folder) in &report.audit.unfiled {
-        println!(
-          "{:<11} {} (the file says {}, the row calls it unfinished)",
-          "unfiled",
-          src,
-          folder.status().as_str()
-        );
-      }
-      for swap in &report.origins.swaps {
-        let fields = swap
-          .fields
-          .iter()
-          .map(|f| f.as_str())
-          .collect::<Vec<_>>()
-          .join(" ");
-        println!(
-          "{:<11} {} {fields} (the row says {})",
-          "swapped",
-          swap.out_path.display(),
-          swap.src_path
-        );
-      }
-      for path in &report.origins.unstamped {
-        println!("{:<11} {}", "unstamped", path.display());
-      }
-      for miss in &report.origins.unreadable {
-        println!(
-          "{:<11} {}: {}",
-          "unreadable",
-          miss.out_path.display(),
-          miss.why
-        );
-      }
-      for row in &report.unreadable_rows {
-        println!(
-          "{:<11} {}: status = {}",
-          "unread row", row.src_path, row.status
-        );
-      }
-      if report.is_empty() {
-        println!("manifest and folders agree");
-      } else {
-        println!(
-          "\n{} moves to apply · {} files to re-create · {} orphans · {} \
-           unfiled · {} swapped · {} unstamped · {} unreadable · {} unread rows",
-          report.audit.moves.len(),
-          report.audit.missing.len(),
-          report.audit.orphans.len(),
-          report.audit.unfiled.len(),
-          report.origins.swaps.len(),
-          report.origins.unstamped.len(),
-          report.origins.unreadable.len(),
-          report.unreadable_rows.len(),
-        );
-        // A run fixes what the *folders* disagree about. It fixes nothing the
-        // files disagree about — that is the sentence below, and printing both
-        // remedies for a provenance-only finding would send the operator to the
-        // wrong one.
-        if !report.audit.is_empty() {
-          // `--retry-errors` is named here because of `unfiled` in particular: an
-          // ordinary run prints `nothing to do` about a photo whose row already
-          // records a failure, so the one finding on this list that a bare `ingest`
-          // walks past is the one the operator would otherwise chase by hand.
-          println!(
-            "run `photo-collect ingest` to apply the moves and re-create the \
-             files; add --retry-errors to ask again about the ones whose rows \
-             call them unfinished"
-          );
-        }
-        if !report.origins.swaps.is_empty()
-          || !report.origins.unstamped.is_empty()
-        {
-          println!(
-            "a keeper that disagrees about its own source is not fixed by a \
-             run: `exiftool -UserComment <file>` prints what the JPEG claims, \
-             and `ingest --re-ask` is what writes a fresh packet from the source"
-          );
-        }
-        if !report.unreadable_rows.is_empty() {
-          // The vocabulary spelled by the type rather than here: this is the
-          // same list a row is parsed against, and a remedy naming statuses
-          // this build does not have would send a reader off to fix the wrong
-          // thing.
-          let known = Status::ALL
-            .iter()
-            .map(|s| format!("'{}'", s.as_str()))
-            .collect::<Vec<_>>()
-            .join(", ");
-          println!(
-            "a row with a status this build has no name for is left alone on \
-             purpose — not read, not weighed, not grouped, not retired — so \
-             an ordinary run neither fixes it nor spreads it: `sqlite3 \
-             <manifest>` and `select src_path, status from photos where \
-             status not in ({known})` lists them all, and `rebuild` writes \
-             the database again from the files beside it"
-          );
-        }
-      }
-      // The number that says the sweep read the library rather than skipping
-      // past it: 0 agreed out of a 33000-photo folder is its own finding.
-      if report.origins.agreed > 0 {
-        println!(
-          "{} files' provenance agrees with its row",
-          report.origins.agreed
-        );
-      }
-      // Non-zero so a cron job or a script can tell without parsing.
-      if !report.is_empty() {
-        std::process::exit(1);
-      }
-    }
-    Cmd::Rebuild { from, salt } => {
+    Cmd::Rebuild { at, salt, dry_run } => {
       let cfg = load_cfg(cli.config.as_deref())?;
       let report = rebuild::run(
         &cfg,
         &config::state_path()?,
-        from.as_deref(),
-        salt.as_deref(),
+        rebuild::Options {
+          at: at.as_deref(),
+          salt: salt.as_deref(),
+          dry_run,
+        },
       )?;
+      // Every finding the pass left standing, one line each, in the one order the read
+      // put them — file or source first, so everything said about one photo is
+      // together. A report that wrote nothing shows all of it; a rebuild that wrote the
+      // rows the folders describe shows only what a row cannot settle.
+      for line in report.unresolved() {
+        println!("{line}");
+      }
       println!("{}", report.line());
-      // What the rebuild could not do, each with the move that fixes it: an empty
-      // `unnamed` is the ordinary case and prints nothing, and the preserved database
-      // is printed because a recovery that silently moved the old manifest is a
-      // recovery nobody trusts the second time.
       for note in report.pending() {
         println!("{note}");
       }
-      if report.absent > 0 {
-        println!(
-          "{} files carry no provenance and have no row: they were written by a \
-           build that stamped nothing, or they are not this tool's photos — \
-           `ingest --re-ask` stamps the first kind",
-          report.absent
-        );
+      if let Some(line) = report.agreed_line() {
+        println!("{line}");
       }
-      if report.unreadable > 0 {
-        println!(
-          "{} files could not be read at all and are not counted as absent: a \
-           share that timed out is not a folder of unprovenanced photos. Check \
-           the lines above and run this again before trusting the counts.",
-          report.unreadable
-        );
+      if report.is_settled() {
+        println!("manifest and folders agree");
       }
-      // The rebuild is only a proof if the thing it rebuilt agrees with the files,
-      // which is what `check` costs one more pass to confirm.
-      println!("`photo-collect check` to confirm the rebuilt rows against the files");
+      // Non-zero so a cron job or a script can tell without parsing: a dry run that
+      // found anything at all, and a run that found something no write can settle.
+      if !report.is_settled() {
+        std::process::exit(1);
+      }
     }
     Cmd::Stats { show_salt } => {
       let cfg = load_cfg(cli.config.as_deref())?;

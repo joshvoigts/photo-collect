@@ -173,7 +173,7 @@ pub struct Model {
 }
 
 /// The excluded ids and the threshold a decision is made from. Built here rather
-/// than at each call site so the run that places a photo, the audit that reads the
+/// than at each call site so the run that places a photo, the read that settles the
 /// folders, and the recovery that reads the JPEGs cannot disagree about what the
 /// same answers mean.
 impl Model {
@@ -369,8 +369,9 @@ fn one_or_many<'de, D: Deserializer<'de>>(
 impl Config {
   /// How many threads a pass gets: `[workers].count`, or one per CPU. The same
   /// number for the ingest workers and for every sweep that reads one 64 KiB
-  /// prefix per file (`check`, `rebuild`), because what all three are bound by is
-  /// how fast the shares answer.
+  /// prefix per file (a run settling its folders, a `rebuild` and its
+  /// `--dry-run`), because what all three are bound by is how fast the shares
+  /// answer.
   pub fn worker_count(&self) -> usize {
     self.workers.count.filter(|n| *n > 0).unwrap_or_else(|| {
       std::thread::available_parallelism()

@@ -2,14 +2,13 @@
 //!
 //! The only module here with a side effect: read the sources, decode, dedupe, ask,
 //! place. Where the folders are is [`crate::dirs`]; what the folders say is
-//! [`crate::audit`]; what a model is allowed to see is [`crate::model`]. [`run`]
+//! [`crate::rebuild`]; what a model is allowed to see is [`crate::model`]. [`run`]
 //! turns config and flags into the two models a run may speak to, and [`ingest`] is
 //! the seam they come in through — so where a photo lands is testable.
 //!
 //! Why the after-run passes stay in this file rather than each getting a module:
 //! [docs/internals.md](../docs/internals.md#pipeline).
 
-use crate::audit::{audit, Move, MoveKind};
 use crate::cluster;
 use crate::config::{Config, NearPolicy};
 use crate::decide::{self, Answers, Criteria, Decision};
@@ -25,7 +24,7 @@ use crate::naming;
 use crate::occasion;
 use crate::phash;
 use crate::provenance;
-use crate::rebuild;
+use crate::rebuild::{Move, Recon};
 use crate::walk::{self, Found};
 use anyhow::{anyhow, bail, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
@@ -47,14 +46,6 @@ pub struct Options {
   pub re_ask: bool,
   /// Whether to write alt text over the keepers after placement.
   pub captions: Captions,
-  /// Build the dedup index by reading the output folders instead of the manifest.
-  ///
-  /// The manifest is a cache, and this is the switch for the week you have reason to
-  /// doubt it: every entry then comes from a JPEG's own packet rather than from a row
-  /// somebody or some bug has written. It changes only the *index* — the rows are
-  /// still read and written as usual, because they hold the decisions and the captions
-  /// and there is no cheaper place for them.
-  pub from_files: bool,
 }
 
 /// Which keepers a run describes, if any.
@@ -125,6 +116,18 @@ pub struct Summary {
   /// that has already been stamped: one full read and one full write each, which is
   /// why a renamed share is worth knowing about even when nothing was re-encoded.
   pub restamped: usize,
+  /// What the folders said that the rows did not, as this run read them at the front:
+  /// the same list `rebuild --dry-run` prints, from the same function, at the run's
+  /// cheaper cost — one `stat` per row and one packet per file whose name no row
+  /// claims.
+  ///
+  /// It rides on the summary rather than being printed and dropped because it is the
+  /// only way to hold the two readers to one reading of the library, which is what
+  /// `rebuild` absorbing `check` promised: a run that settled a drift the report never
+  /// mentioned, or a report that named one no run would act on, are both invisible
+  /// without it. The moves among it are applied before this run queues anything, so
+  /// what is here is what it found, not what it left.
+  pub folders: Recon,
 }
 
 impl Summary {
@@ -307,6 +310,9 @@ impl Counters {
       renamed: read(&self.renamed),
       retouched: read(&self.touched),
       restamped: read(&self.restamped),
+      // The run's own read of the folders, folded in by `ingest`: nothing a worker
+      // does belongs in it, and nothing in it belongs to the workers' half.
+      folders: Recon::default(),
     }
   }
 }
@@ -525,39 +531,52 @@ pub(crate) fn ingest(
   // worker that minted its own would write digests no later run can reproduce,
   // which is the one thing a salt is not allowed to do.
   let salt = manifest.library()?.salt;
-  // Settle what the folders say before working out what needs doing.
-  // Otherwise a photo moved into `final/` still looks like a placed row whose
-  // file is missing, and gets written a second time into the folder the row
-  // still names.
-  let report = audit(&dirs, &manifest)?;
-  let planned: HashMap<&str, &Move> = report
-    .moves
-    .iter()
-    .map(|m| (m.src_path.as_str(), m))
-    .collect();
+  // Settle what the folders say before working out what needs doing. Otherwise a
+  // photo moved into `final/` still looks like a placed row whose file is missing,
+  // and gets written a second time into the folder the row still names.
+  //
+  // The cheap pass, at one `stat` per row and one packet per *unclaimed name*: a run
+  // that read every keeper on its way to deciding that nothing had changed would
+  // trade the `(path, size, mtime)` skip for the scan that skip exists to avoid. What
+  // it does open is the files no row claims by name, because that is where a photo
+  // dragged into `exclude/` under a numbered name (`IMG_1 (1).jpg`) hides — and a run
+  // that cannot read it writes the photo back into the folder its row named.
+  let recon = Recon::reconcile(
+    &dirs,
+    &manifest,
+    Some(&salt),
+    cfg.worker_count(),
+  )?;
+  // Copied, because a row's move is looked up through the whole walk while the read
+  // itself rides out the run on the summary. A `Move` is three strings and a folder,
+  // and there is one per gesture, not one per photo.
+  let planned: HashMap<String, Move> = recon.moves.clone();
+  let into = |folder: Folder| {
+    recon.moves.values().filter(|m| m.folder == folder).count()
+  };
   if opts.dry_run {
-    if !report.moves.is_empty() {
+    if !recon.moves.is_empty() {
       println!(
-        "would apply {} folder moves (accept {} · exclude {})",
-        report.moves.len(),
-        report.count(MoveKind::Accept),
-        report.count(MoveKind::Exclude),
+        "would apply {} folder moves (into final {} · into exclude {})",
+        recon.moves.len(),
+        into(Folder::Final),
+        into(Folder::Exclude),
       );
     }
   } else {
-    for mv in &report.moves {
+    for mv in recon.moves.values() {
       manifest.set_state(
         &mv.src_path,
-        mv.status,
+        mv.folder.status(),
         mv.decision.as_deref(),
         &mv.out_path,
       )?;
     }
-    if !report.moves.is_empty() {
+    if !recon.moves.is_empty() {
       println!(
-        "folders: accept {} · exclude {}",
-        report.count(MoveKind::Accept),
-        report.count(MoveKind::Exclude),
+        "folders: into final {} · into exclude {}",
+        into(Folder::Final),
+        into(Folder::Exclude),
       );
     }
   }
@@ -624,7 +643,8 @@ pub(crate) fn ingest(
   // status a build since retired wrote, or a hand typed. So the file is counted as
   // seen — the walk must not mistake a row nobody can parse for a source that
   // vanished — and is never queued, so nothing overwrites a value nobody can
-  // name. `photo-collect check` is where such a row gets reported.
+  // name. `photo-collect rebuild --dry-run` is where such a row gets
+  // reported.
   let unreadable: HashSet<String> = manifest
     .unreadable_rows()?
     .into_iter()
@@ -633,8 +653,8 @@ pub(crate) fn ingest(
   if !unreadable.is_empty() {
     eprintln!(
       "warning: {} rows hold a status this build has no name for; they are \
-       left alone, not read, not moved, not retired — `photo-collect check` \
-       lists them",
+       left alone, not read, not moved, not retired — \
+       `photo-collect rebuild --dry-run` lists them",
       unreadable.len()
     );
   }
@@ -695,6 +715,7 @@ pub(crate) fn ingest(
     scanned: seen.len(),
     todo: todo.len(),
     skipped_roots: missing.len() + roots.len() - populated.len(),
+    folders: recon,
     ..Default::default()
   };
 
@@ -752,30 +773,12 @@ pub(crate) fn ingest(
 
   let dirs = dirs.prepare()?;
 
-  // The dedup index, from the manifest or from the folders — see
-  // [`Options::from_files`]. Reading it off the files is the same 64 KiB-per-keeper
-  // sweep `check` pays for and `rebuild` pays for, so it is a flag rather than a
-  // default: an ordinary run answers the question from one indexed column, and asks
-  // the files only when the operator has said the column is the thing in doubt.
-  let index = if opts.from_files {
-    let (index, unnamed) =
-      rebuild::index(cfg, &dirs, &salt, cfg.worker_count())?;
-    // The second number is not subtracted from the first: an unnamed keeper is
-    // still in the index, keyed by the placeholder its packet resolves to, because
-    // leaving it out would re-encode the library the flag was meant to fall back
-    // on. It says how much of what was read stands in for a source under a name
-    // nothing has mounted yet.
-    println!(
-      "index: {} sources read out of the output folders · {} files could not \
-       name their source and stand in for themselves under a placeholder key \
-       (a `none` library, or a `dir=` digest with nothing mounted to resolve it)",
-      index.sha.len(),
-      unnamed
-    );
-    index
-  } else {
-    manifest.load_hashes()?
-  };
+  // The dedup index, out of the manifest's own hash column: one indexed read, which
+  // is the whole reason the cache exists. Reading it off the files instead is what
+  // `rebuild` is for — it walks every packet anyway to write the rows, and a run that
+  // did the same on the way to deciding that nothing had changed would trade the
+  // `(path, size, mtime)` skip for the scan that skip exists to avoid.
+  let index = manifest.load_hashes()?;
   let index = Arc::new(Mutex::new(index));
   let manifest = Arc::new(manifest);
   let counters = Arc::new(Counters::default());
@@ -1144,7 +1147,7 @@ fn cause(row: Option<&Record>, f: &Found, opts: Options) -> Cause {
 /// Whether a row's `decision` disagrees with the `answers` sitting behind it.
 ///
 /// Two things leave that mark, and a row alone cannot tell them apart: a hand
-/// moved the JPEG and the audit settled the folder it landed in (`decision`
+/// moved the JPEG and the read settled the folder it landed in (`decision`
 /// follows the folder, the model's probabilities never move), and answers
 /// recorded under `[model]` settings that have since moved. Both readings are
 /// honest here, because this counts a thing about to be *overwritten* rather than
@@ -1343,8 +1346,7 @@ fn relocate(
           // claim about the size of this exact file — handed over by the writer
           // rather than statted back, as in every other pass that rewrites one.
           if let Some(bytes) = renamed.bytes {
-            if let Err(error) =
-              ctx.manifest.set_out_bytes(key, bytes)
+            if let Err(error) = ctx.manifest.set_out_bytes(key, bytes)
             {
               eprintln!(
                 "restamped {} for {key} but could not record its \
@@ -1366,9 +1368,9 @@ fn relocate(
         }
       }
       Err(error) => eprintln!(
-        "renamed {from} to {key} but could not rewrite what {} says about \
-         it: {error:#}; `check` will report it as disagreeing until it is \
-         re-encoded",
+        "renamed {from} to {key} but could not rewrite what {} says \
+         about it: {error:#}; `rebuild --dry-run` will report it as \
+         disagreeing until it is re-encoded",
         out.display()
       ),
     }
@@ -1681,7 +1683,8 @@ fn process_one(
     sha256: Some(sha.clone()),
     // An undersized photo says nothing about its perceptual hash for the same
     // reason its row does not: it is not in the dedup index, and a file claiming
-    // a hash the manifest denies is a `check` finding waiting to happen.
+    // a hash the manifest denies is a `rebuild --dry-run` finding waiting to
+    // happen.
     phash: if too_small {
       None
     } else {
@@ -1936,12 +1939,12 @@ mod tests {
   mod scenario;
 
   use super::*;
-  use crate::audit::{check, Field, Report};
   use crate::config::{Paths, Workers};
   use crate::dirs::{Dirs, Folder};
   use crate::manifest::{Listing, Session, UnreadableRow};
   use crate::model::{FakeJudge, FakeWriter};
   use crate::provenance::{dir_digest, Identity, IdentityForm};
+  use crate::rebuild::{self, Finding};
   use std::fs::{FileTimes, OpenOptions};
   use std::time::{Duration, UNIX_EPOCH};
 
@@ -1960,7 +1963,6 @@ mod tests {
     dry_run: false,
     re_ask: false,
     captions: Captions::Off,
-    from_files: false,
   };
   const RETRYING: Options = Options {
     retry_errors: true,
@@ -1982,11 +1984,103 @@ mod tests {
     dry_run: true,
     ..DESCRIBING
   };
-  /// The dedup index read off the output folders instead of the manifest.
-  const FROM_FILES: Options = Options {
-    from_files: true,
-    ..OFF
-  };
+
+  /// `photo-collect rebuild --dry-run`: the folders, the rows and the packets
+  /// compared, and nothing written. What the `check` command was, now that one
+  /// command reads the library and reports it.
+  fn reported(cfg: &Config, db: &Path) -> rebuild::Report {
+    rebuild::run(
+      cfg,
+      db,
+      rebuild::Options {
+        dry_run: true,
+        ..Default::default()
+      },
+    )
+    .unwrap()
+  }
+
+  /// The findings a report made, narrowed to the ones a test is about. Each named
+  /// helper below is that one function with a pattern on it: a dry run reports a single
+  /// mixed list, and a test about one kind of disagreement wants one kind out of it.
+  fn of<T>(
+    report: &rebuild::Report,
+    pick: impl Fn(&Finding) -> Option<T>,
+  ) -> Vec<T> {
+    report.findings.iter().filter_map(pick).collect()
+  }
+
+  fn moved_of(report: &rebuild::Report) -> Vec<(String, Folder)> {
+    of(report, |f| match f {
+      Finding::Moved { src, folder, .. } => {
+        Some((src.clone(), *folder))
+      }
+      _ => None,
+    })
+  }
+
+  fn missing_of(report: &rebuild::Report) -> Vec<String> {
+    of(report, |f| match f {
+      Finding::Missing { src } => Some(src.clone()),
+      _ => None,
+    })
+  }
+
+  fn orphans_of(report: &rebuild::Report) -> Vec<PathBuf> {
+    of(report, |f| match f {
+      Finding::Orphan { out } => Some(out.clone()),
+      _ => None,
+    })
+  }
+
+  fn disagrees_of(
+    report: &rebuild::Report,
+  ) -> Vec<(PathBuf, String, Vec<&'static str>)> {
+    of(report, |f| match f {
+      Finding::Disagrees { out, src, claims } => {
+        Some((out.clone(), src.clone(), claims.clone()))
+      }
+      _ => None,
+    })
+  }
+
+  fn unstamped_of(report: &rebuild::Report) -> Vec<PathBuf> {
+    of(report, |f| match f {
+      Finding::Unstamped { out } => Some(out.clone()),
+      _ => None,
+    })
+  }
+
+  fn unreadable_of(
+    report: &rebuild::Report,
+  ) -> Vec<(PathBuf, String)> {
+    of(report, |f| match f {
+      Finding::Unreadable { out, why } => {
+        Some((out.clone(), why.clone()))
+      }
+      _ => None,
+    })
+  }
+
+  fn unfiled_of(report: &rebuild::Report) -> Vec<(String, Folder)> {
+    of(report, |f| match f {
+      Finding::Unfiled { src, folder } => {
+        Some((src.clone(), *folder))
+      }
+      _ => None,
+    })
+  }
+
+  fn unread_rows_of(
+    report: &rebuild::Report,
+  ) -> Vec<(String, String)> {
+    of(report, |f| match f {
+      Finding::UnreadRow { src, status } => {
+        Some((src.clone(), status.clone()))
+      }
+      _ => None,
+    })
+  }
 
   /// A run whose model finds every photo worth keeping — [`keep_everything`] with no
   /// flags. The tests below are about the walk, the dedup index and the encoder, and
@@ -2257,7 +2351,7 @@ mod tests {
       &decided("exclude", "{\"blur\":0.95}"),
       &criteria
     ));
-    // Somebody dragged that same photo out of `exclude/`, the audit settled
+    // Somebody dragged that same photo out of `exclude/`, the read settled
     // `final/`, and the row is the only place the disagreement still exists.
     assert!(overruled_by_a_hand(
       &decided("keep", "{\"blur\":0.95}"),
@@ -2289,7 +2383,7 @@ mod tests {
       "a rule that placed a photo is not a decision a person could overrule"
     );
     // A reply that cannot be read says something about the read, which is the
-    // same rule that keeps `check` from calling an unreadable file an unstamped
+    // same rule that keeps the report from calling an unreadable file an unstamped
     // one: it warns about nothing rather than about the wrong thing.
     assert!(!overruled_by_a_hand(
       &decided("keep", "{not json"),
@@ -3346,7 +3440,7 @@ mod tests {
   /// What `--re-ask` does to that same overrule, written down because the plan
   /// claimed the opposite and the code says otherwise.
   ///
-  /// A re-ask revisits every *placed* photo, and the audit has already made an
+  /// A re-ask revisits every *placed* photo, and the read has already made an
   /// accepted photo a placed one, so the model gets the last word and the photo
   /// goes back to `exclude/`. Kept, not fixed: the flag's own reason to exist is a
   /// library whose stored answers were recorded under settings that have changed,
@@ -4154,7 +4248,7 @@ mod tests {
   /// the same bytes, the dedup index answered to the row under the *old* path, the
   /// photo was filed `dup_exact` of it, `mark_gone` then retired that row — and the
   /// JPEG in the output folder was left owned by a `gone` row: missing from `stats`,
-  /// `occasions` and `grep`, visible in `check` only as a file nobody claims, and
+  /// `occasions` and `grep`, visible in a rebuild only as a file nobody claims, and
   /// unrecoverable with `--re-ask` because a duplicate row is terminal.
   #[test]
   fn a_renamed_parent_directory_renames_the_row() {
@@ -4252,9 +4346,9 @@ mod tests {
     assert_eq!(pass.orphaned, 0, "{}", pass.line());
 
     // The sentence the operator gets for free: after the run that renamed everything,
-    // the audit has nothing to complain about.
-    let report = check(&fx.config(), &fx.db).unwrap();
-    assert!(report.is_empty(), "{report:#?}");
+    // the read has nothing to complain about.
+    let report = reported(&fx.config(), &fx.db);
+    assert!(report.is_settled(), "{report:#?}");
   }
 
   /// A moved photo that owes a JPEG still follows its source, and then gets the
@@ -4356,11 +4450,11 @@ mod tests {
     );
     let written = moved.out_path.expect("a JPEG at last");
     assert!(Path::new(&written).exists(), "{written}");
-    // The `check` the operator would run next has nothing to say: the row is under
-    // the source's new path, the JPEG it owns is on disk, and the packet inside it
-    // was written from that source.
-    let report = check(&fx.config(), &fx.db).unwrap();
-    assert!(report.is_empty(), "{report:#?}");
+    // The `rebuild --dry-run` the operator would run next has nothing to say: the
+    // row is under the source's new path, and the JPEG it owns is on disk with a
+    // packet inside it written from that source.
+    let report = reported(&fx.config(), &fx.db);
+    assert!(report.is_settled(), "{report:#?}");
   }
 
   /// A rename is not a re-decision, even when the row that moved has no JPEG and the
@@ -4436,7 +4530,7 @@ mod tests {
        instead of reading the row would have filed this in `final/`"
     );
     assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 0);
-    assert!(check(&fx.config(), &fx.db).unwrap().is_empty());
+    assert!(reported(&fx.config(), &fx.db).is_settled());
   }
 
   /// The other direction on the same rule: a path the run cannot vouch for is not
@@ -4687,23 +4781,23 @@ mod tests {
     );
   }
 
-  /// `check` reads only: it reports the moves `ingest` would apply, the files it
-  /// would re-create, and files with no row behind them.
+  /// A read reports what the folders say: the moves `ingest` would apply, the files it
+  /// would re-create, and the files with no row behind them. And it writes nothing.
   ///
   /// The re-create list holds one file from each folder, because that is the claim
   /// step 2 is built on: both folders are records, so a hole in either is owed a
   /// target, and an exclusion is not "somebody emptied the folder on purpose".
   #[test]
-  fn check_reports_what_the_folders_say() {
-    let fx = Fixture::new("check");
+  fn a_read_reports_what_the_folders_say() {
+    let fx = Fixture::new("read");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     make_jpeg(&fx.s.join("b.jpg"), 1);
     make_jpeg(&fx.s.join("c.jpg"), 2);
     kept(&fx.config(), &fx.db).unwrap();
 
-    let clean = check(&fx.config(), &fx.db).unwrap();
+    let clean = reported(&fx.config(), &fx.db);
     assert!(
-      clean.is_empty(),
+      clean.is_settled(),
       "a fresh library has nothing to report"
     );
 
@@ -4712,28 +4806,33 @@ mod tests {
     kept(&fx.config(), &fx.db).unwrap();
 
     // A file put in by hand that no row stands behind, one JPEG gone from each of the
-    // two folders, and a third drag this `check` must report rather than settle.
+    // two folders, and a third drag this read must report rather than settle.
     make_jpeg(&fx.f.join("stray.jpg"), 1); // no row: hand-copied in
     std::fs::remove_file(out_path_of(&fx, "a.jpg")).unwrap();
     std::fs::remove_file(out_path_of(&fx, "b.jpg")).unwrap();
     move_to(&out_path_of(&fx, "c.jpg"), &fx.x);
 
-    let report = check(&fx.config(), &fx.db).unwrap();
-    let mut missing = report.audit.missing.clone();
+    let report = reported(&fx.config(), &fx.db);
+    let mut missing = missing_of(&report);
     missing.sort();
     assert_eq!(
       missing,
       vec![key(&fx, "a.jpg"), key(&fx, "b.jpg")],
-      "one hole in each folder, and `check` is owed one finding apiece"
+      "one hole in each folder, and the read is owed one finding apiece"
     );
     assert_eq!(
-      report.audit.count(MoveKind::Exclude),
-      1,
+      moved_of(&report),
+      vec![(key(&fx, "c.jpg"), Folder::Exclude)],
       "and the gesture that is still waiting is the third photo, not the \
        settled veto"
     );
-    assert_eq!(report.audit.orphans, vec![fx.f.join("stray.jpg")]);
-    // Reading the audit must not have changed any row.
+    // The hand-copied JPEG is not an orphan: it was read, and what it said was *no
+    // packet*. `orphan` is the word for a file that named a source no row stands
+    // behind, and this one named nothing — so the finding says what the file said
+    // rather than what the listing could only guess.
+    assert_eq!(unstamped_of(&report), vec![fx.f.join("stray.jpg")]);
+    assert!(orphans_of(&report).is_empty(), "{:#?}", report.findings);
+    // Reading the folders must not have changed any row.
     let a = Manifest::open(&fx.db)
       .unwrap()
       .get(&key(&fx, "a.jpg"))
@@ -4742,7 +4841,7 @@ mod tests {
     assert_eq!(
       a.decision.as_deref(),
       Some("keep"),
-      "check applies nothing: the folder is vetoed, the row is untouched"
+      "a report applies nothing: the folder is vetoed, the row is untouched"
     );
   }
 
@@ -4752,18 +4851,18 @@ mod tests {
   /// given; `sha=` is what says whether it came from the source the row hashed,
   /// and that is a claim the name can never carry.
   #[test]
-  fn check_flags_a_file_that_disagrees_with_its_row() {
-    let fx = Fixture::new("check-sha");
+  fn a_read_flags_a_file_that_disagrees_with_its_row() {
+    let fx = Fixture::new("read-sha");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     make_jpeg(&fx.s.join("b.jpg"), 1);
     kept(&fx.config(), &fx.db).unwrap();
 
-    let clean = check(&fx.config(), &fx.db).unwrap();
+    let clean = reported(&fx.config(), &fx.db);
     assert_eq!(
-      clean.origins.agreed, 2,
+      clean.agreed, 2,
       "both keepers say what their rows say"
     );
-    assert!(clean.origins.swaps.is_empty());
+    assert!(disagrees_of(&clean).is_empty());
     let recorded = row_sha(&fx, "a.jpg");
 
     // One packet rewritten to claim somebody else's bytes: the same name and the
@@ -4776,29 +4875,82 @@ mod tests {
       .unwrap();
     std::fs::write(&a, &lied).unwrap();
 
-    let report = check(&fx.config(), &fx.db).unwrap();
-    assert_eq!(
-      report.origins.swaps.len(),
-      1,
-      "{:?}",
-      report.origins.swaps
-    );
-    let swap = &report.origins.swaps[0];
-    assert_eq!(swap.out_path, a);
-    assert_eq!(swap.src_path, key(&fx, "a.jpg"));
-    assert_eq!(swap.fields, vec![Field::Sha]);
-    assert_eq!(
-      report.origins.agreed, 1,
-      "the other keeper still agrees"
-    );
+    let report = reported(&fx.config(), &fx.db);
+    let against = disagrees_of(&report);
+    assert_eq!(against.len(), 1, "{:?}", against);
+    assert_eq!(against[0].0, a);
+    assert_eq!(against[0].1, key(&fx, "a.jpg"));
+    assert_eq!(against[0].2, vec!["sha"]);
+    assert_eq!(report.agreed, 1, "the other keeper still agrees");
     assert!(
-      report.audit.is_empty(),
+      moved_of(&report).is_empty() && missing_of(&report).is_empty(),
       "the folders themselves have nothing to complain about"
     );
     assert_eq!(
       row_sha(&fx, "a.jpg"),
       recorded,
-      "`check` reports and never corrects"
+      "a read reports and never corrects"
+    );
+  }
+
+  /// A gesture a file manager renumbered is a photo the report still asks about.
+  ///
+  /// The cheap pass opens a file whose name no row claims for one reason: to find the
+  /// row it belongs to, by `sha=`. Having bought that read it has to *use* it. Skipping
+  /// the comparison left a hidden photo — the one photo the pass went looking for — as
+  /// the one photo nothing was asked of, and quietly under-counted `agreed`, which is
+  /// the number that claims the sweep read the library rather than skipping past it.
+  ///
+  /// `sha=` is left truthful here on purpose: it is what finds the row. `phash=` is the
+  /// lie, and it is the other claim the *old name* used to vouch for, which is exactly
+  /// what a rename takes away.
+  #[test]
+  fn a_renamed_file_is_still_asked_where_it_came_from() {
+    let fx = Fixture::new("read-renamed");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    kept(&fx.config(), &fx.db).unwrap();
+
+    let a = PathBuf::from(out_path_of(&fx, "a.jpg"));
+    let (lied, _) =
+      provenance::restamp(&std::fs::read(&a).unwrap(), |p| {
+        p.phash = Some("f".repeat(16))
+      })
+      .unwrap();
+    std::fs::write(&a, &lied).unwrap();
+
+    // Both moved into `exclude/` under a *new* name, which is what a file manager
+    // makes of a collision and what `photo-frame`'s hide is: the photo moves, and the
+    // basename stops being how anyone finds its row.
+    std::fs::rename(&a, fx.x.join("a (1).jpg")).unwrap();
+    std::fs::rename(
+      PathBuf::from(out_path_of(&fx, "b.jpg")),
+      fx.x.join("b (1).jpg"),
+    )
+    .unwrap();
+
+    let report = reported(&fx.config(), &fx.db);
+    assert_eq!(
+      moved_of(&report),
+      vec![
+        (key(&fx, "a.jpg"), Folder::Exclude),
+        (key(&fx, "b.jpg"), Folder::Exclude),
+      ],
+      "both found by content rather than by name: {:?}",
+      report.findings
+    );
+    let against = disagrees_of(&report);
+    assert_eq!(against.len(), 1, "{:?}", against);
+    assert_eq!(against[0].0, fx.x.join("a (1).jpg"));
+    assert_eq!(
+      against[0].2,
+      vec!["phash"],
+      "the renamed file was asked the same question a named one is"
+    );
+    assert_eq!(
+      report.agreed, 1,
+      "and the honest renamed file counts as read: a gesture found by content \
+       is not a file the sweep skipped"
     );
   }
 
@@ -4814,24 +4966,24 @@ mod tests {
   }
 
   /// Which form a file is written in is told by the keys inside it and never by
-  /// what config says now, so `check` reads a `name`-mode keeper against the row
+  /// what config says now, so a read takes a `name`-mode keeper against the row
   /// in `name` form even in a library whose config has since moved to `plain`.
   /// Reading the file under the form it does not use would report every file in
   /// the library as swapped.
   #[test]
-  fn check_reads_a_file_in_the_form_the_file_is_in() {
-    let fx = Fixture::new("check-identity");
+  fn a_read_takes_a_file_in_the_form_the_file_is_in() {
+    let fx = Fixture::new("read-identity");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     kept(&fx.config(), &fx.db).unwrap();
 
     let mut cfg = fx.config();
     cfg.output.identity = IdentityForm::Plain;
-    let report = check(&cfg, &fx.db).unwrap();
+    let report = reported(&cfg, &fx.db);
     assert!(
-      report.origins.swaps.is_empty(),
+      disagrees_of(&report).is_empty(),
       "the config moved on and the file did not, which is the design"
     );
-    assert_eq!(report.origins.agreed, 1);
+    assert_eq!(report.agreed, 1);
 
     // And the same file *is* a finding when its identity really is someone
     // else's: a caption pass merges a packet, so this is what a merged-in claim
@@ -4843,17 +4995,18 @@ mod tests {
       })
       .unwrap();
     std::fs::write(&a, &lied).unwrap();
-    let report = check(&cfg, &fx.db).unwrap();
-    assert_eq!(report.origins.swaps.len(), 1);
-    assert_eq!(report.origins.swaps[0].fields, vec![Field::Source]);
+    let report = reported(&cfg, &fx.db);
+    let against = disagrees_of(&report);
+    assert_eq!(against.len(), 1);
+    assert_eq!(against[0].2, vec!["source"]);
   }
 
   /// A file with no packet and a file that could not be read are different
   /// findings, and neither is the other: `Absent` is evidence about a photo, and
   /// `Unreadable` is evidence about the read.
   #[test]
-  fn check_tells_an_unstamped_file_from_one_it_could_not_read() {
-    let fx = Fixture::new("check-states");
+  fn a_read_tells_an_unstamped_file_from_one_it_could_not_read() {
+    let fx = Fixture::new("read-states");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     make_jpeg(&fx.s.join("b.jpg"), 1);
     kept(&fx.config(), &fx.db).unwrap();
@@ -4866,34 +5019,35 @@ mod tests {
     std::fs::write(&b, b"a text file wearing a photo's name")
       .unwrap();
 
-    let report = check(&fx.config(), &fx.db).unwrap();
+    let report = reported(&fx.config(), &fx.db);
     assert_eq!(
-      report.origins.unstamped,
+      unstamped_of(&report),
       vec![a],
       "no packet, and the file said so"
     );
-    assert_eq!(report.origins.unreadable.len(), 1);
-    assert_eq!(report.origins.unreadable[0].out_path, b);
+    let unread = unreadable_of(&report);
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].0, b);
     assert!(
-      !report.origins.unreadable[0].why.is_empty(),
+      !unread[0].1.is_empty(),
       "the reason is what the operator acts on"
     );
-    assert!(report.origins.swaps.is_empty());
-    assert_eq!(report.origins.agreed, 0);
+    assert!(disagrees_of(&report).is_empty());
+    assert_eq!(report.agreed, 0);
   }
 
-  /// A failure that wrote nothing gives `check` nothing to compare. The source is
+  /// A failure that wrote nothing gives a rebuild nothing to compare. The source is
   /// untouched, the reason is on the row, and an error is a to-do item rather than a
   /// status a folder can hold — so the photo is absent from the report for the same
   /// reason it is absent from the library.
   #[test]
   fn a_failed_photo_with_no_file_gives_check_nothing_to_compare() {
-    let fx = Fixture::new("check-error");
+    let fx = Fixture::new("read-error");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let mut cfg = fx.config();
     // A server that is not there: the conversion succeeds and only the decision
     // fails, which used to be the case that left both a bare row and a stamped
-    // JPEG in a third folder for `check` to have to make excuses about.
+    // JPEG in a third folder for a rebuild to have to make excuses about.
     cfg.model.url = Some("http://127.0.0.1:1".into());
 
     let summary = run(&cfg, OFF, &fx.db).unwrap();
@@ -4909,10 +5063,10 @@ mod tests {
       "the row knows the failure and nothing else a file could also claim"
     );
 
-    let report = check(&cfg, &fx.db).unwrap();
-    assert!(report.is_empty(), "{report:#?}");
+    let report = reported(&cfg, &fx.db);
+    assert!(report.is_settled(), "{report:#?}");
     assert_eq!(
-      report.origins.agreed, 0,
+      report.agreed, 0,
       "and nothing was asked, because there was no file to ask"
     );
   }
@@ -4922,13 +5076,13 @@ mod tests {
   /// standing in `final/` under a row that calls the photo unfinished.
   ///
   /// Both halves are the design — a transient failure must not cost a photo, and a
-  /// run that failed to ask must not re-decide one — so the audit settles nothing
+  /// run that failed to ask must not re-decide one — so the read settles nothing
   /// here. What it may not do is report *agreement*: `ls final/` says keeper, the row
-  /// says failure, and that pair is exactly the sentence `check` exists to read out.
-  /// An ordinary run walks past it, which is why the remedy names the flag.
+  /// says failure, and that pair is exactly the sentence the report exists to read
+  /// out. An ordinary run walks past it, which is why the remedy names the flag.
   #[test]
   fn a_failed_re_ask_reports_the_file_its_row_left_behind() {
-    let fx = Fixture::new("check-unfiled");
+    let fx = Fixture::new("read-unfiled");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let mut cfg = fx.config();
     kept(&cfg, &fx.db).unwrap();
@@ -4950,21 +5104,21 @@ mod tests {
       "and the row still owns it, which is what lets a later success clear it"
     );
 
-    let report = check(&cfg, &fx.db).unwrap();
+    let report = reported(&cfg, &fx.db);
     assert_eq!(
-      report.audit.unfiled,
+      unfiled_of(&report),
       vec![(key(&fx, "a.jpg"), Folder::Final)],
       "the file says keeper and the row does not"
     );
     assert!(
-      report.audit.moves.is_empty() && report.audit.missing.is_empty(),
+      moved_of(&report).is_empty() && missing_of(&report).is_empty(),
       "and it is neither a gesture to apply nor a target to re-create: \
        {:#?}",
-      report.audit
+      report.findings
     );
     assert!(
-      report.origins.swaps.is_empty(),
-      "and not a swap either — the file and the row agree about the photo"
+      disagrees_of(&report).is_empty(),
+      "and not a disagreement either — the file and the row agree about the photo"
     );
 
     // The remedy the printed line names, and the only one: asking again settles the
@@ -4972,15 +5126,15 @@ mod tests {
     let settled =
       keep_everything(&fx.config(), RETRYING, &fx.db).unwrap();
     assert_eq!(settled.placed, 1);
-    assert!(check(&fx.config(), &fx.db).unwrap().is_empty());
+    assert!(reported(&fx.config(), &fx.db).is_settled());
   }
 
   /// A `gone` row's JPEG, if it outlived the source, is a keeper no live row is
-  /// standing behind: `audit` already calls it what it is, and the sweep neither
-  /// asks it nor counts it as looked at.
+  /// standing behind: the read already calls it what it is, and neither asks the
+  /// file nor counts it as looked at.
   #[test]
-  fn a_retired_rows_jpeg_is_left_out_of_the_sweep() {
-    let fx = Fixture::new("check-gone");
+  fn a_retired_rows_jpeg_is_left_out_of_the_read() {
+    let fx = Fixture::new("read-gone");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     kept(&fx.config(), &fx.db).unwrap();
     let a = PathBuf::from(out_path_of(&fx, "a.jpg"));
@@ -4995,30 +5149,30 @@ mod tests {
     );
     assert!(a.exists(), "retiring a row never deletes its JPEG");
 
-    let report = check(&fx.config(), &fx.db).unwrap();
-    assert!(report.origins.swaps.is_empty());
-    assert!(report.origins.unstamped.is_empty());
-    assert!(report.origins.unreadable.is_empty());
+    let report = reported(&fx.config(), &fx.db);
+    assert!(disagrees_of(&report).is_empty());
+    assert!(unstamped_of(&report).is_empty());
+    assert!(unreadable_of(&report).is_empty());
     assert!(
-      report.audit.unfiled.is_empty(),
+      unfiled_of(&report).is_empty(),
       "a retired row's JPEG is a keeper whose source left, which adds up; \
        calling it a finding would print one line per photo on an unmounted \
        share: {:?}",
-      report.audit.unfiled
+      report.findings
     );
     assert_eq!(
-      report.origins.agreed, 0,
+      report.agreed, 0,
       "nothing was asked, and `agreed` says how many files were"
     );
   }
 
-  /// The sweep pulls rows off one cursor, so what the threads hand back comes
-  /// back ordered by timing; the sort at the end is what makes the same library
-  /// print the same findings twice, which is the only way a `check` in a cron job
-  /// is worth diffing against yesterday's.
+  /// The read pulls files off one cursor, so what the threads hand back comes back
+  /// ordered by timing; the sort at the end is what makes the same library print the
+  /// same findings twice, which is the only way a report in a cron job is worth
+  /// diffing against yesterday's.
   #[test]
   fn the_findings_come_back_in_one_order_whatever_the_threads_did() {
-    let fx = Fixture::new("check-order");
+    let fx = Fixture::new("read-order");
     // Three keepers to put in an order. The generator only draws two distinct
     // pictures, so `[dedup].near = "keep"` is what lets a third source be placed
     // rather than filed as a burst member: this wants rows claiming files, not a
@@ -5040,29 +5194,38 @@ mod tests {
     }
 
     cfg.workers.count = Some(8);
-    let paths: Vec<PathBuf> = check(&cfg, &fx.db)
-      .unwrap()
-      .origins
-      .swaps
-      .into_iter()
-      .map(|s| s.out_path)
-      .collect();
-    let mut sorted = paths.clone();
+    let once = reported(&cfg, &fx.db);
+    let lines: Vec<String> =
+      once.findings.iter().map(Finding::line).collect();
+    let mut sorted = lines.clone();
     sorted.sort();
-    assert_eq!(paths.len(), 3);
-    assert_eq!(paths, sorted);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(
+      lines, sorted,
+      "the same three findings, in an order that does not depend on the threads"
+    );
+    // And the same twice over: a list that changed order between runs is a list
+    // nobody diffs.
+    assert_eq!(
+      reported(&cfg, &fx.db)
+        .findings
+        .iter()
+        .map(Finding::line)
+        .collect::<Vec<_>>(),
+      lines
+    );
   }
 
-  /// `check` names a row whose `status` this build cannot read, and reads the
+  /// A read names a row whose `status` this build cannot read, and reads the
   /// library as though it were not there.
   ///
   /// That second half is the finding's whole point, and it is what a defaulted
   /// status would have thrown away: an unreadable row read as `placed` would be
   /// weighed by `stats`, grouped by `occasions`, and — because the folders would
   /// then have an opinion to reconcile — *moved*. A row nobody can read is left
-  /// for a human, and the one place a human looks is `check`.
+  /// for a human, and the one place a human looks is the report.
   #[test]
-  fn check_names_a_row_whose_status_it_cannot_read() {
+  fn a_read_names_a_row_whose_status_it_cannot_read() {
     let fx = Fixture::new("unreadable-row");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     make_jpeg(&fx.s.join("b.jpg"), 1);
@@ -5073,18 +5236,20 @@ mod tests {
     m.set_raw_status(&unreadable, "shelved");
     drop(m);
 
-    let report = check(&cfg, &fx.db).unwrap();
-    assert_eq!(report.unreadable_rows.len(), 1);
-    assert_eq!(report.unreadable_rows[0].src_path, unreadable);
-    assert_eq!(report.unreadable_rows[0].status, "shelved");
-    assert!(!report.is_empty(), "a finding is a finding");
-    // Nothing was moved, and nothing was claimed: the audit has no row to hang
+    let report = reported(&cfg, &fx.db);
+    let rows = unread_rows_of(&report);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, unreadable);
+    assert_eq!(rows[0].1, "shelved");
+    assert!(!report.is_settled(), "a finding is a finding");
+    // Nothing was moved, and nothing was claimed: the read has no row to hang
     // either answer on.
-    assert!(report.audit.moves.is_empty());
-    assert!(report.audit.missing.is_empty());
+    assert!(moved_of(&report).is_empty());
+    assert!(missing_of(&report).is_empty());
     // The row's own file is reported as unclaimed, which is the same truth seen
-    // from the folders. `check` prints both, in that order.
-    assert_eq!(report.audit.orphans.len(), 1);
+    // from the folders — and it is a true orphan here: the packet *did* name a
+    // source, and the row that named it is the one nobody could read.
+    assert_eq!(orphans_of(&report).len(), 1);
   }
 
   /// The other half of leaving such a row alone: the run still runs.
@@ -5347,7 +5512,7 @@ mod tests {
     hasher.update(&std::fs::read(fx.s.join("a.jpg")).unwrap());
     let source = provenance::hex(&hasher.finalize());
     assert_eq!(prov_after.sha256.as_deref(), Some(source.as_str()));
-    assert!(check(&cfg, &fx.db).unwrap().is_empty());
+    assert!(reported(&cfg, &fx.db).is_settled());
   }
 
   /// The two rows a source and a byte-identical copy produce, in whichever order
@@ -5464,41 +5629,6 @@ mod tests {
       names[0].starts_with(&sha) && names[0].ends_with("name=a.jpg"),
       "the keeper names the copy folded into it: {}",
       names[0]
-    );
-  }
-
-  /// The two dedup indexes agree, which is what makes `--from-files` usable as a check
-  /// on a manifest rather than only a way of working around one.
-  ///
-  /// A run that reads its index out of the JPEGs instead of the manifest has to pick
-  /// the same work — here, none at all — because every entry the files hold is a fact
-  /// the ingest itself wrote into them. Getting this wrong in either direction is loud:
-  /// an index too small re-encodes the library, an index that names a source nobody
-  /// stands behind files keepers as duplicates of nothing.
-  #[test]
-  fn the_index_read_from_the_files_picks_the_same_work() {
-    let fx = Fixture::new("from-files");
-    make_jpeg(&fx.s.join("a.jpg"), 0);
-    std::fs::copy(fx.s.join("a.jpg"), fx.s.join("b.jpg")).unwrap();
-    make_jpeg(&fx.s.join("c.jpg"), 1);
-    kept(&fx.config(), &fx.db).unwrap();
-
-    // The same library twice: once with the manifest's index, once with the index
-    // read out of the JPEGs. Both answer "nothing to do", because every entry the
-    // files hold is a fact the ingest wrote into them — and an index built from the
-    // folders that came up short would re-encode keepers that are sitting right there.
-    let normal = kept(&fx.config(), &fx.db).unwrap();
-    let from_files =
-      keep_everything(&fx.config(), FROM_FILES, &fx.db).unwrap();
-    assert_eq!(
-      (from_files.scanned, from_files.todo),
-      (normal.scanned, normal.todo),
-      "both indexes see the same library"
-    );
-    assert_eq!(
-      (from_files.placed, from_files.dup_exact, from_files.errors),
-      (0, 0, 0),
-      "and not one keeper was re-encoded or filed against a row that is not there"
     );
   }
 

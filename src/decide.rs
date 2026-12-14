@@ -348,8 +348,8 @@ pub(crate) fn brief(value: &Value) -> String {
 /// A row's `decision` column is a TEXT history rather than this type, and the two
 /// vocabularies part company on purpose: the column also holds *nothing* for a
 /// photo the size floor excluded without asking, and
-/// [`crate::audit::decision_in`] keeps whatever word a row already carried instead
-/// of rewriting it into this one.
+/// [`crate::dirs::Folder::decision`] keeps whatever word a row already carried
+/// instead of rewriting it into this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
   Keep,

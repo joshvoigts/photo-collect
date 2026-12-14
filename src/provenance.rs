@@ -1298,7 +1298,8 @@ pub struct Retitled {
   pub bytes: Option<i64>,
   /// Fields that no longer fit once the new identity went in. Written rather than
   /// hidden: the photo still exists and still routes the same, but the packet is
-  /// shorter than the manifest, and `check` is the only other thing that could say so.
+  /// shorter than the manifest, and a rebuild is the only other thing that could
+  /// say so.
   pub dropped: Vec<(&'static str, Dropped)>,
 }
 
@@ -1306,7 +1307,7 @@ pub struct Retitled {
 ///
 /// A real path starts with `/` (or a drive letter), so this prefix cannot collide
 /// with one, cannot match the root prefixes `mark_gone` compares against, and is
-/// obvious in a `check` listing or a `sqlite3` prompt as the thing it is:
+/// obvious in a `rebuild` listing or a `sqlite3` prompt as the thing it is:
 /// a photo whose source this tool has not been able to name *yet*.
 pub const PENDING: char = '#';
 
