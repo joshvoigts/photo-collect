@@ -36,7 +36,7 @@ A queue is a decision deferred, and a deferred decision is one nobody is obliged
 
 What makes this safe rather than merely tidier is that an exclusion keeps its JPEG and carries those probabilities inside it: the appeal is a drag into `final/`, no conversation with a model, and the row goes on showing what the model said next to what you did with it. A wrong threshold is therefore a config edit and a re-run — see [why re-running is cheap](#why-re-running-is-cheap-the-cache-key-and-the-cascade).
 
-What is *not* an answer about a photo is a run that could not ask one. A refused connection or a reply that will not parse is recorded as `error`, retried by `--retry-errors`, and never routed to `exclude/`: without that line, one bad afternoon with `llama-server` would file a few thousand photos into the folder the operator is told is out of the library.
+What is *not* an answer about a photo is a run that could not ask one. A refused connection or a reply that will not parse is recorded as `error` and never routed to `exclude/`: without that line, one bad afternoon with `llama-server` would file a few thousand photos into the folder the operator is told is out of the library. And it gets no folder of its own either, because there is nothing in it to file — the source is untouched, the reason is on the row, and the next run asks again.
 
 ### Why the categories are descriptive only
 
@@ -44,29 +44,36 @@ Nothing routes a photo on the strength of being `food` or `urban`, so a wrong ca
 
 ## Why the folders are the interface
 
-You never need SQL, or this tool, to correct a decision: move a JPEG and the folder it ends up in *is* the answer. That is what makes the library auditable with `ls`, and it is why the tool writes only two of the three folders.
+You never need SQL, or this tool, to correct a decision: move a JPEG and the folder it ends up in *is* the answer. That is what makes the library auditable with `ls`, and it is why there are exactly two folders and no third.
 
 The split between `status` and `decision` is what makes the gesture expressive enough. The folder says who acted on the photo and the row keeps both:
 
 - A model exclusion goes to `exclude/` with `decision=exclude`.
 - A photo you drag there also goes to `exclude/`, and keeps whatever `decision` it had — which is how `decisions.tsv` can print `keep by hand` beside the model's opinion, rather than overwriting it.
-- `errors/` is deliberately *not* one of the two folders a file can answer with: a photo in it is not a decision about the photo, it is a failure awaiting a retry. `audit` must not read a gesture into it. `rebuild` still reads that folder, because an errored photo's JPEG is stamped, so its identity and hashes are recoverable even when its decision is not.
+
+A failure is deliberately *not* one of the two things a file can answer with, and it therefore has no folder: a photo the model was not asked about is not a decision about the photo. Putting one in `exclude/` would let a stalled server clear a library out; giving it a folder of its own made a file that said more than its row did, a folder a hand must not answer with, and a page of prose in three documents explaining why it was not an answer. It is a to-do item, and a to-do item is a row.
 
 So `status=placed` means exactly one folder now: a photo still in the library is in `final/`, and there is no second place one can be standing.
 
-### Why deleting means "lost" outside `exclude/`
+### Why a missing file is made, in either folder
 
-A deleted output anywhere but `exclude/` is re-created on the next run, because the manifest cannot tell a mistake from a tidy-up. In `exclude/` it stays deleted, which is what makes emptying that folder the way to confirm an exclusion and reclaim the space.
+A row that names a folder and has no JPEG in it is owed one, and owed it in the folder it names. That is one rule covering both folders, and it replaced two: a deleted keeper was re-created because the manifest could not tell a mistake from a tidy-up, and a deleted exclusion was left deleted because emptying `exclude/` was supposed to mean "confirmed, and I want the space back".
 
-### Why an exclusion outlives its file
+Two placement rules is what that asymmetry cost — plus the exception in the audit that had to know it, plus a record beside the photos whose only job was to survive the deletion of the thing it recorded. One rule is: **a target that is not there is made.** Re-creating one is a decode and an encode and no model call at all, because the folder, the word and the probabilities are all in the row. Space is reclaimed by deleting the *original*, which this tool never touches.
 
-An exclusion is a decision about the *contents*, not about a JPEG. So `exclude/` can be emptied, and deleting the original does not undo it either. It outlives the manifest too, because every exclusion is also written to `decisions.tsv` beside the folder — the only place an exclusion whose JPEG has since been deleted still exists once the database is gone.
+The content hash is what makes the reuse honest. A source whose bytes moved is a different photo, and the stored answers describe the old one, so a row is only re-rendered when its `sha256` still matches the file it is being written from. `--re-ask` is the one flag whose meaning is that the record itself is in doubt, and it is the only one that goes back to the model instead of to the row.
+
+### Why the word in the row is copied rather than recomputed
+
+A photo a person dragged into `exclude/` carries `decision=keep` under an `excluded` status, and that disagreement is the only evidence in the library that a hand spoke. So a refill copies the word out of the row rather than running the stored probabilities through the classifier again — which would read the person straight back out of the record and put the photo in `final/`. The same rule is why `audit::decision_in` settles a folder from the folder, and is why `rebuild` does too.
+
+Which makes one thing load-bearing: *which* row a refill reads. A renamed folder leaves two — the path the source turned up under, which the manifest has never seen and so has nothing to say, and the row that holds the answer, which only becomes that path's partway through the run. Reading the first is silent and looks like success: the photo gets its JPEG back, in the other folder, on the strength of a model call the run never mentioned. That is why [`crate::pipeline::Moved::Renamed`] carries the row it moved rather than letting the one read at the top of the pass stand.
 
 ### Why the disk outranks the manifest
 
 A row that says `placed` is only skipped while its JPEG is actually there. Files you move or delete by hand are re-created on the next run instead of being quietly missing forever. What a run prints follows the folders for the same reason: `folders: accept 4 · exclude 11` counts files that are not where their rows point, never decisions the database happens to hold.
 
-Failing never costs you work already done either: a photo placed on an earlier run keeps its JPEG and its row even if a later attempt on it fails, and it gives back its slot in the dedup index so its burst-mates are not filed as duplicates of a photo that was never placed.
+Failing never costs you work already done either: a photo placed on an earlier run keeps its JPEG and keeps its row — the run overwrites the failure and the reason onto the row it already had, and gives back its slot in the dedup index so its burst-mates are not filed as duplicates of a photo that was never placed. What it does change is the row's status, and that is a real disagreement for as long as it lasts: the file is standing in `final/` and the row calls the photo unfinished. Nothing merges the two behind your back, which is why `check` prints the pair as `unfiled` and names `--retry-errors` as the way to settle it.
 
 ## Why re-running is cheap: the cache key and the cascade
 
@@ -88,7 +95,7 @@ A folder rename changes every directory and nobody's file name, and a keeper sha
 
 ### Why a provable move is always taken
 
-An earlier rule insisted the row be finished — that it own a JPEG — before it could follow its source. That left the same loss open by a third door: a photo whose only row was a failure with no JPEG (the ordinary case, since `[paths].errors` is optional) declined the move for want of a file to show, and the index answered for its bytes with that very row a moment before it was retired.
+An earlier rule insisted the row be finished — that it own a JPEG — before it could follow its source. That left the same loss open by a third door: a photo whose only row was a failure declined the move for want of a file to show (which is every failure, since a failure writes nothing at all), and the index answered for its bytes with that very row a moment before it was retired.
 
 Now a move is always taken when it can be proved, and the row's state decides only what happens next — a keeper is done, a row still owed a photo gets it written in the same run, keeping its hashes, its caption and its session instead of trading them for a duplicate row.
 
@@ -118,7 +125,7 @@ And the count of what is waiting lives in the rows, not in the run that noticed 
 
 ## Why `status` is a type
 
-Seven values are the whole vocabulary — `placed`, `dup_exact`, `dup_near`, `unsupported`, `error`, `gone`, `excluded` — and they are `manifest::Status`, with `is_terminal`, `claims_file` and `is_groupable`, rather than seven strings each caller was supposed to remember. The terminal rules (the two duplicates and `excluded` are never requeued, never reopened by `--re-ask`) are enforced by the compiler instead of by prose. The column is unchanged: still the same TEXT `sqlite3` has always answered to.
+Seven values are the whole vocabulary — `placed`, `dup_exact`, `dup_near`, `unsupported`, `error`, `gone`, `excluded` — and they are `manifest::Status`, with `is_terminal` and `is_groupable`, rather than seven strings each caller was supposed to remember. The terminal rules (the two duplicates and `excluded` are never requeued, never reopened by `--re-ask`) are enforced by the compiler instead of by prose. Which two of them name a folder is the other half, and it lives on the folder side instead — `dirs::Folder::of_status`, the exact inverse of `Folder::status` — because "this row is a folder's row" is what decides both whether `check` may report a missing file and where a refilled JPEG goes. The column is unchanged: still the same TEXT `sqlite3` has always answered to.
 
 A row whose `status` this build has no name for is reported as `unread row` and left exactly as it is — not weighed by `stats`, not grouped into an occasion, not retired as `gone`, not moved. Nor does one of them stop a run: reading such a row fails, so `ingest` asks which rows it cannot read once, up front, steps over those and finishes the rest of the library. A stale value a retired build left behind costs a run a photo, not the run.
 
@@ -316,7 +323,7 @@ Matching *meaning* wants an embedding of `alt` scanned by cosine distance — th
 
 ### Why the keeper is the row whose file exists, not the row `near_of` names
 
-`near_of` records who owned the bytes when the duplicate was filed, and chains are real: a third copy gets filed against the second, whose row never had a file. So the cluster pass follows the chain to the first row with a live output. A cluster whose chain ends with no live file writes nothing and is reported as such rather than guessed at — and a file in `errors/` is never a keeper, so a cluster whose keeper is currently a failure waits for the retry instead of being written into a JPEG nobody has decided anything about.
+`near_of` records who owned the bytes when the duplicate was filed, and chains are real: a third copy gets filed against the second, whose row never had a file. So the cluster pass follows the chain to the first row with a live output. A cluster whose chain ends with no live file writes nothing and is reported as such rather than guessed at — and a failure has no output to be live, so a cluster whose keeper is currently a failure waits for the retry instead of being written into a JPEG nobody has decided anything about.
 
 ### Why the `dup=` list is capped at sixteen
 

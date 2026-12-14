@@ -16,7 +16,7 @@ use crate::decide::{self, Answers, Criteria, Decision};
 use crate::decode;
 use crate::decode::Format;
 use crate::describe;
-use crate::dirs::{canonical, Dirs};
+use crate::dirs::{canonical, Dirs, Folder};
 use crate::export;
 use crate::manifest::{HashIndex, Manifest, Record, Status};
 #[cfg(test)]
@@ -88,7 +88,12 @@ pub struct Summary {
   pub placed: usize,
   pub dup_exact: usize,
   pub dup_near: usize,
+  /// Keepers: the photos this run filed in `final/`.
   pub keep: usize,
+  /// The photos this run filed in `exclude/`, less the ones counted under
+  /// [`Summary::too_small`]. Both are folder counts rather than `decision` counts:
+  /// a refill of a hand's veto carries `keep` and goes out, and the line has to
+  /// agree with the folders it is reporting on.
   pub exclude: usize,
   /// Photos excluded by the size floor, before the model was asked.
   pub too_small: usize,
@@ -106,8 +111,6 @@ pub struct Summary {
   /// most easily read as "all done".
   pub unsupported: usize,
   pub errors: usize,
-  /// Failures that left a JPEG behind in the errors folder.
-  pub error_jpegs: usize,
   /// Rows the cascade moved to a new path: the same photo, renamed parent,
   /// restored copy. A rename asks the model nothing and, for a row that already has
   /// its JPEG, encodes nothing either. A row that was still owed a photo keeps that
@@ -137,7 +140,7 @@ impl Summary {
   /// the walk's four are shared with [`Summary::preview`] and [`Summary::idle`].
   pub fn line(&self) -> String {
     format!(
-      "scanned {} · queued {} · placed {} (keep {} · exclude {}) · dup_exact {} · dup_near {} · small {} · unsupported {} · errors {} ({} jpegs kept) · gone {}{}",
+      "scanned {} · queued {} · placed {} (keep {} · exclude {}) · dup_exact {} · dup_near {} · small {} · unsupported {} · errors {} · gone {}{}",
       self.scanned,
       self.todo,
       self.placed,
@@ -148,7 +151,6 @@ impl Summary {
       self.too_small,
       self.unsupported,
       self.errors,
-      self.error_jpegs,
       self.gone,
       self.skipped()
     )
@@ -237,7 +239,6 @@ impl Summary {
     self.too_small += counts.too_small;
     self.unsupported += counts.unsupported;
     self.errors += counts.errors;
-    self.error_jpegs += counts.error_jpegs;
     self.renamed += counts.renamed;
     self.retouched += counts.retouched;
     self.restamped += counts.restamped;
@@ -266,7 +267,6 @@ struct Counters {
   /// failed, the decoder was simply never compiled in.
   unsupported: AtomicUsize,
   errors: AtomicUsize,
-  error_jpegs: AtomicUsize,
   /// Rows the cascade moved to a new source path.
   renamed: AtomicUsize,
   /// Rows whose cache key was refreshed and nothing else happened.
@@ -305,29 +305,10 @@ impl Counters {
       too_small: read(&self.too_small),
       unsupported: read(&self.unsupported),
       errors: read(&self.errors),
-      error_jpegs: read(&self.error_jpegs),
       renamed: read(&self.renamed),
       retouched: read(&self.touched),
       restamped: read(&self.restamped),
     }
-  }
-}
-
-/// A failed attempt. `kept` is set when the photo was already converted: its
-/// JPEG goes to the errors folder so a human can look at what the server choked
-/// on, and the manifest row points at it so the next good attempt clears it.
-///
-/// The row that follows says only the failure. The stamped copy in `errors/` knows
-/// far more about the photo — see [`crate::rebuild`]'s `Origin::Errors`, which reads
-/// that file and still declines to promote any of it into the row.
-struct AttemptFailed {
-  error: anyhow::Error,
-  kept: Option<PathBuf>,
-}
-
-impl From<anyhow::Error> for AttemptFailed {
-  fn from(error: anyhow::Error) -> Self {
-    Self { error, kept: None }
   }
 }
 
@@ -343,8 +324,6 @@ struct Ctx<'a> {
   counters: &'a Counters,
   final_dir: &'a Path,
   exclude_dir: &'a Path,
-  /// Absent when `[paths].errors` is unset; failures then leave no file.
-  errors_dir: Option<&'a Path>,
   /// Output names handed out this run, so two workers cannot both settle on
   /// the same name and overwrite each other.
   claimed: &'a Mutex<HashSet<String>>,
@@ -366,6 +345,16 @@ struct Ctx<'a> {
   /// is unmounted or bare. Empty is therefore "no source moved this run, as far as
   /// anything can be proved", and every file that needs work gets it.
   scanned: &'a [PathBuf],
+}
+
+impl Ctx<'_> {
+  /// Where this folder is in this run.
+  fn dir_of(&self, folder: Folder) -> &Path {
+    match folder {
+      Folder::Final => self.final_dir,
+      Folder::Exclude => self.exclude_dir,
+    }
+  }
 }
 
 /// The source roots, canonicalized, with any root nested inside another dropped:
@@ -838,7 +827,6 @@ pub(crate) fn ingest(
       let cfg = cfg.clone();
       let final_dir = dirs.final_dir.clone();
       let exclude_dir = dirs.exclude_dir.clone();
-      let errors_dir = dirs.errors_dir.clone();
       let salt = salt.clone();
       let scanned = Arc::clone(&scanned);
       handles.push(scope.spawn(move || {
@@ -850,7 +838,6 @@ pub(crate) fn ingest(
           counters: &counters,
           final_dir: &final_dir,
           exclude_dir: &exclude_dir,
-          errors_dir: errors_dir.as_deref(),
           claimed: &claimed,
           criteria,
           salt: &salt,
@@ -1038,8 +1025,14 @@ fn stamp_clusters(
 /// — `(size, mtime)`, a pair of numbers about the container rather than the photo —
 /// so the cheap question ("have these bytes been seen?") is worth asking before the
 /// expensive one. `Work` means an operator or a missing JPEG asked for something a
-/// matching hash cannot answer, and it is never talked out of it: a rule that fired
-/// for `--re-ask` too would make that flag do nothing at all.
+/// matching hash cannot answer, and it is never talked out of it.
+///
+/// `Reask` exists because one kind of work is not like the others. Every other
+/// reason a file is queued can be answered out of the row: its probabilities, its
+/// folder, the hash that says these are still the bytes it was written for. Only
+/// `--re-ask` says that record is the thing in doubt, so it is the one `Cause` that
+/// throws a stored answer away. Every other arm reaches the model only where there is
+/// no answer to keep — no row, no hash match, or a status that names no folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cause {
   /// Nothing to do: the row's cache key matches the file and its state is terminal.
@@ -1048,8 +1041,11 @@ enum Cause {
   /// container, and new content are indistinguishable from here — which is what
   /// the content hash is for.
   Cache,
-  /// A retry, a decision, a JPEG that is not there: real work.
+  /// A retry, or a JPEG that is not there: real work, none of it a new question.
   Work,
+  /// The operator asked the model again. The one reason a stored answer does not
+  /// settle the matter.
+  Reask,
 }
 
 /// Decide whether a found file needs (re)processing, given its manifest row, and
@@ -1114,15 +1110,31 @@ fn cause(row: Option<&Record>, f: &Found, opts: Options) -> Cause {
     // there is no converted-but-undecided photo for a later run to finish, and
     // `a_placed_row_with_no_decision_is_not_work` is what keeps that arm from
     // coming back to chase one that cannot exist.
-    Status::Placed => opts.re_ask || output_missing(r),
-    // Nothing left is owed anything: these are the terminal statuses, and
-    // `--re-ask` deliberately does not touch exclusions — an excluded photo's
-    // file may have been deleted on purpose, and re-creating it would undo
-    // that. The assertion is what keeps this arm from quietly becoming the new
-    // default the day an eighth status joins the type: it would land here, read
-    // as terminal, and never be processed again. `gone`, `unsupported` and
-    // `placed` each answer above and never reach it, which is the same thing
-    // the table below says by having a row apiece.
+    Status::Placed => {
+      // `--re-ask` leaves under a `Cause` of its own, because it is the one
+      // reason a row's stored answer is not the answer wanted. Every other way
+      // out of here re-renders what the row already decided; see
+      // [`crate::decide`] and the re-render in `process_one`.
+      if opts.re_ask {
+        return Cause::Reask;
+      }
+      output_missing(r)
+    }
+    // An exclusion is terminal — no flag reopens the decision — but it is still
+    // owed a JPEG. `exclude/` is the record of what is out, so a folder that has
+    // lost one has lost a target and not a to-do item, and the row holds
+    // everything needed to write it again: the probabilities, the word, and the
+    // hash that says these are still the bytes it was written for. Re-creating it
+    // therefore asks nobody anything, which is a claim about the *row* and needs
+    // `process_one` to be holding the right one — see `Moved::Renamed`.
+    Status::Excluded => output_missing(r),
+    // Nothing left is owed anything: these are the terminal statuses, and a
+    // duplicate has no file of its own to be missing. The assertion is what keeps
+    // this arm from quietly becoming the new default the day an eighth status
+    // joins the type: it would land here, read as terminal, and never be
+    // processed again. `gone`, `unsupported`, `placed` and `excluded` each answer
+    // above and never reach it, which is the same thing the table below says by
+    // having a row apiece.
     other => {
       debug_assert!(
         other.is_terminal(),
@@ -1229,13 +1241,13 @@ fn output_present(r: &Record) -> bool {
 /// What the row already owes is deliberately *not* one of the conditions. An earlier
 /// version of this rule only moved a row that was finished — one holding its JPEG, or
 /// one whose status never has a file — and that left a hole exactly as wide as the one
-/// this pass exists to close: a photo whose only row was an `error` with no JPEG (the
-/// default, since `[paths].errors` is optional) moved its folder, declined the rename
-/// for want of a file to show, fell through to the dedup index, and was filed
-/// `dup_exact` of that very row a moment before `mark_gone` retired it. So a provable
-/// move is always taken, and the row's state decides only what happens *next*: whether
-/// the rename is the whole answer ([`Moved::Done`]) or just the part that keeps the
-/// row from being lost while rule 3 writes the file it owes ([`Moved::Renamed`]).
+/// this pass exists to close: a photo whose only row was a failure with no file moved
+/// its folder, declined the rename for want of something to show, fell through to the
+/// dedup index, and was filed `dup_exact` of that very row a moment before
+/// `mark_gone` retired it. So a provable move is always taken, and the row's state
+/// decides only what happens *next*: whether the rename is the whole answer
+/// ([`Moved::Done`]) or just the part that keeps the row from being lost while rule 3
+/// writes the file it owes ([`Moved::Renamed`]).
 ///
 /// And when a row does move, only the row moves. Nothing is re-decided by this pass,
 /// and the row's hashes, caption and session travel with it — which is the other
@@ -1248,13 +1260,12 @@ fn relocate(
   sha: &str,
 ) -> Result<Moved> {
   /// A row that owns no JPEG by design, so its having none is not a hole to fill.
+  /// A folder's row — `placed`, `excluded` — is the opposite case: it lost a
+  /// target, and the pass carries on and writes it.
   fn owns_no_output(status: Status) -> bool {
     matches!(
       status,
-      Status::DupExact
-        | Status::DupNear
-        | Status::Excluded
-        | Status::Unsupported
+      Status::DupExact | Status::DupNear | Status::Unsupported
     )
   }
 
@@ -1380,7 +1391,7 @@ fn relocate(
   Ok(if settled(owner, &out) {
     Moved::Done(out)
   } else {
-    Moved::Renamed
+    Moved::Renamed(Box::new(owner.clone()))
   })
 }
 
@@ -1390,24 +1401,32 @@ enum Moved {
   No,
   /// A row followed the file here, and that is the whole answer. `Some` is the JPEG
   /// it owns, which must not be deleted; `None` is a row that owns no JPEG by
-  /// design — a duplicate's row that followed its folder, or an exclusion whose file
-  /// a human emptied out. Both are finished, which is why they need nothing written
-  /// and no model asked.
+  /// design — a duplicate's row that followed its folder. Both are finished, which
+  /// is why they need nothing written and no model asked.
   Done(Option<PathBuf>),
   /// A row followed the file here and still owes a JPEG: an errored photo whose
-  /// failure left no file behind, a keeper a hand deleted alongside its source. The
-  /// row is safe now — keyed by this path, answered for in the index, and still
-  /// holding its decision, its hashes and its caption — so the pass goes on and
-  /// rule 3 writes the photo against the row it belongs to rather than filing a
-  /// duplicate of a row about to be retired.
-  Renamed,
+  /// failure left no file behind, or a keeper or exclusion whose JPEG a hand deleted
+  /// alongside its source. The row is safe now — keyed by this path, answered for in
+  /// the index, and still holding its decision, its hashes and its caption — so the
+  /// pass goes on and rule 3 writes the photo against the row it belongs to rather
+  /// than filing a duplicate of a row about to be retired.
+  ///
+  /// Carries that row, because it is the answer to "what does this photo already
+  /// know about itself" and the row read before the rename is not it: the file
+  /// arrived under a path the manifest had never seen, so its own row was empty.
+  /// Re-rendering from the empty one instead asks the model about a photo whose
+  /// folder already settled — which, for a hand's veto, moves the photo out of the
+  /// folder the hand put it in. Only the folder, the word and the probabilities are
+  /// read back out of it, all of which `relocate` moved untouched; its `src_path`
+  /// still names the path the row has left. Boxed because a row is ten times the
+  /// size of the JPEG path the other arm carries.
+  Renamed(Box<Record>),
 }
 
 fn process_file(f: &Found, ctx: &Ctx<'_>, cause: Cause) {
   let key = f.path.to_string_lossy().into_owned();
-  if let Err(fail) = try_process(f, ctx, &key, cause) {
+  if let Err(error) = try_process(f, ctx, &key, cause) {
     ctx.counters.errors.fetch_add(1, Ordering::Relaxed);
-    let AttemptFailed { error, kept } = fail;
     // Give back the place this photo reserved in the dedup index. Leaving
     // it there means every later copy is recorded as a duplicate of a file
     // that was never placed — and "duplicate" is terminal, so one inference
@@ -1418,30 +1437,17 @@ fn process_file(f: &Found, ctx: &Ctx<'_>, cause: Cause) {
       idx.sha.retain(|_, path| *path != key);
       idx.near.retain(|(_, path)| *path != key);
     }
-    if kept.is_some() {
-      ctx.counters.error_jpegs.fetch_add(1, Ordering::Relaxed);
-    }
-    // The size of the copy this row is taking ownership of, read off the file
-    // rather than remembered from the encoder. Nothing else on the row changes:
-    // a failure records the failure, and an existing output — and its size —
-    // stay as the pass that made them left them.
-    let out_bytes = kept
-      .as_deref()
-      .and_then(|p| std::fs::metadata(p).ok())
-      .map(|md| md.len() as i64)
-      .unwrap_or_default();
+    // A failure writes no file, so the row moves nothing but its own state:
+    // `mark_error` keeps the output path an earlier success left, and with it
+    // the JPEG that is still standing and still owned.
     let rec = Record {
       src_path: key.clone(),
       size: f.size,
       mtime_ns: f.mtime_ns,
       status: Status::Error,
       error: Some(format!("{:#}", error)),
-      out_path: kept.map(|p| p.to_string_lossy().into_owned()),
-      out_bytes,
       ..Default::default()
     };
-    // This updates status and error: the hashes and output path from an
-    // earlier success still describe a file that exists on disk.
     if let Err(me) = ctx.manifest.mark_error(&rec) {
       eprintln!(
         "manifest write failed for {}: {me:#}",
@@ -1461,16 +1467,23 @@ fn try_process(
   ctx: &Ctx<'_>,
   key: &str,
   cause: Cause,
-) -> Result<Option<PathBuf>, AttemptFailed> {
+) -> Result<Option<PathBuf>> {
+  let row = ctx.manifest.get(key)?;
   // Take the row's output path only if the file is still there. A path whose
   // file is gone is why this photo is being processed again at all, and
   // treating it as a live output would leave the new JPEG unreachable.
-  let previous = ctx
-    .manifest
-    .get(key)?
-    .and_then(|r| r.out_path)
+  let previous = row
+    .as_ref()
+    .and_then(|r| r.out_path.clone())
     .filter(|p| Path::new(p).exists());
-  let placed = process_one(f, ctx, key, previous.as_deref(), cause)?;
+  let placed = process_one(
+    f,
+    ctx,
+    key,
+    previous.as_deref(),
+    row.as_ref(),
+    cause,
+  )?;
   if let Some(old) = &previous {
     if placed.as_deref() != Some(Path::new(old)) {
       let _ = std::fs::remove_file(old);
@@ -1486,13 +1499,18 @@ fn try_process(
 /// Returns the path written — or `previous`, for a format this build cannot read
 /// and a photo it already has — or `None` when the file produced no output at all
 /// (a duplicate, or a format this build cannot read and never could).
+///
+/// `row` is the manifest's row for this source, which is where a re-render takes
+/// its answer from rather than asking the model again — see the decision below. Rule 2
+/// can replace it mid-function, with the row it moved onto this path.
 fn process_one(
   f: &Found,
   ctx: &Ctx<'_>,
   key: &str,
   previous: Option<&str>,
+  row: Option<&Record>,
   cause: Cause,
-) -> Result<Option<PathBuf>, AttemptFailed> {
+) -> Result<Option<PathBuf>> {
   let format = decode::format_for_ext(&f.path)
     .context("unrecognized photo format")?;
 
@@ -1539,14 +1557,22 @@ fn process_one(
 
   // Rule 2 of the cascade, and the only thing allowed to answer a file without
   // decoding, encoding or asking anything. See [`relocate`].
-  if cause == Cause::Cache {
+  let renamed = if cause == Cause::Cache {
     match relocate(f, ctx, key, &sha)? {
       Moved::Done(out) => return Ok(out),
       // `Renamed` falls through on purpose: the row is no longer in danger, but
       // the photo it stands for still has no JPEG, and writing it is rule 3.
-      Moved::No | Moved::Renamed => {}
+      Moved::Renamed(r) => Some(r),
+      Moved::No => None,
     }
-  }
+  } else {
+    None
+  };
+  // The row this photo's answer lives on: the one keyed by this path, or — when rule
+  // 2 moved a row onto it — the row rule 2 moved. The two are different rows exactly
+  // when the file turned up somewhere the manifest had not seen it, which is when the
+  // first is empty, and the only time getting this wrong costs a hand its answer.
+  let answering = renamed.as_deref().or(row);
 
   // Exact-duplicate check. The hash is reserved under the lock so two
   // workers can never both claim the same bytes. The index has an entry for
@@ -1687,72 +1713,73 @@ fn process_one(
     ..Default::default()
   };
 
-  // The decision, and the note when the tool spoke instead of the model.
-  let (decision, answers, note) = if too_small {
-    (None, None, Some(format!("too small: {w}x{h_px}")))
+  // The answer for this photo: the folder its JPEG goes in, the word its
+  // `decision` column holds, the probabilities behind that word, and the note for
+  // the one case where a rule spoke instead of anybody.
+  //
+  // **A row that claims a folder and has no JPEG in it is owed one, and owed it in
+  // the folder it claims.** Such a run re-renders a decision rather than making
+  // one, and the row already holds every part of it: the folder its status names,
+  // the word, and the answers behind the word. That is what lets `exclude/` keep a
+  // JPEG for every exclusion for the price of a decode and an encode, and it is
+  // also what keeps a hand's answer where the hand left it — a veto's row carries
+  // `keep` under an `excluded` status, and re-deriving the word from the
+  // probabilities behind it would read the person back out of the record.
+  //
+  // The content hash is what makes the reuse honest: a source whose bytes moved is
+  // a different photo, and the old answers describe the old one. `--re-ask` is the
+  // other way out, and the only flag whose meaning is that the record is the thing
+  // in doubt.
+  let re_render: Option<(&Record, Folder)> = match cause {
+    Cause::Reask => None,
+    _ => answering
+      .filter(|r| r.sha256.as_deref() == Some(sha.as_str()))
+      .and_then(|r| Folder::of_status(r.status).map(|f| (r, f))),
+  };
+  let (folder, decision, answers, note) = if too_small {
+    // Out on a rule rather than on an answer, so there is no word, and the floor
+    // writes its own reason every time it speaks.
+    (
+      Folder::Exclude,
+      None,
+      None,
+      Some(format!("too small: {w}x{h_px}")),
+    )
+  } else if let Some((r, folder)) = re_render {
+    (
+      folder,
+      r.decision.clone(),
+      r.answers.as_deref().and_then(Answers::from_json),
+      None,
+    )
   } else if let Some(judge) = ctx.judge {
     // The one place a photo is handed to a model. `Prompt` takes the provenance
     // off in its constructor, so this is also the one place a source path could
     // have left the machine, and cannot.
     let prompt = Prompt::photo(&jpeg)
       .context("asking the model about a photo")?;
-    let a = match judge.ask(&prompt) {
-      Ok(a) => a,
-      Err(error) => {
-        // The conversion worked and only the decision failed, so keep
-        // what we have: a human can open the JPEG the server choked on
-        // instead of looking at an error string. A photo that already
-        // has an output has something to look at, so no second copy.
-        // It is stamped like any other file: an errored photo's identity and
-        // hashes come back out of it, and only the error text is lost — out of
-        // *it*, though, not onto the row. See [`crate::rebuild`]'s
-        // `Origin::Errors`.
-        let kept = match (ctx.errors_dir, previous) {
-          (Some(dir), None) => write_output(
-            dir,
-            None,
-            &stem,
-            &stamped(&jpeg, &prov, &f.path),
-            ctx.claimed,
-          )
-          .ok(),
-          _ => None,
-        };
-        return Err(AttemptFailed { error, kept });
-      }
-    };
+    let a = judge.ask(&prompt)?;
     let d = decide::classify(&a, ctx.criteria);
-    (Some(d), Some(a), None)
+    (place_for(d), Some(d.as_str().to_string()), Some(a), None)
   } else {
     // Nobody to ask. `run` builds a judge-less ingest for a `--dry-run` alone, and a
     // dry run returns before a photo is ever processed, so this arm is reached from
     // the seam only. The answer it gives is still worth pinning: a photo no model
     // vouched for is excluded, not kept on the strength of having been read.
-    (None, None, None)
+    (Folder::Exclude, None, None, None)
   };
   // The second of the two moments a payload is written: the answers did not exist
   // when the JPEG did.
   prov.answers = answers.as_ref().map(|a| a.to_json());
 
-  // A photo below the size floor is excluded by rule rather than by a
-  // decision, which is why `note` exists and `decision` stays empty. It is still
-  // an exclusion, and it still keeps a JPEG: `exclude/` is the record of what is
-  // out, not a to-do list.
-  let place = if too_small {
-    Place::Exclude
-  } else {
-    place_for(decision)
-  };
-  let (dir, status) = match place {
-    Place::Final => (ctx.final_dir, Status::Placed),
-    // Out of the library, so the row is terminal the moment it is written:
-    // an exclusion that comes back when its file is deleted is only half a
-    // decision.
-    Place::Exclude => (ctx.exclude_dir, Status::Excluded),
-  };
   let on_disk = stamped(&jpeg, &prov, &f.path);
-  let out_path =
-    write_output(dir, previous, &stem, &on_disk, ctx.claimed)?;
+  let out_path = write_output(
+    ctx.dir_of(folder),
+    previous,
+    &stem,
+    &on_disk,
+    ctx.claimed,
+  )?;
   let out_bytes = on_disk.len() as i64;
 
   let rec = Record {
@@ -1766,8 +1793,8 @@ fn process_one(
     phash: if too_small { None } else { Some(phash_hex) },
     format: Some(format.as_str().into()),
     taken_at: Some(taken_at),
-    status,
-    decision: decision.map(|d| d.as_str().to_string()),
+    status: folder.status(),
+    decision: decision.clone(),
     answers: answers.map(|a| a.to_json()),
     near_of: near.as_ref().map(|(_, s)| s.clone()),
     near_dist: near.as_ref().map(|(d, _)| *d as i64),
@@ -1784,40 +1811,36 @@ fn process_one(
   if too_small {
     ctx.counters.too_small.fetch_add(1, Ordering::Relaxed);
   }
-  match decision {
-    Some(Decision::Keep) => {
+  // Counted off the folder rather than the word. They are the same for everything a
+  // model decided, but a re-rendered veto carries `keep` under an `excluded` status,
+  // and a run printing `placed 1 (keep 1 · exclude 0)` about a photo it filed in
+  // `exclude/` would put the one number in the line that argues with the library it
+  // describes. `small` stays apart on purpose: a photo the floor threw out is counted
+  // by the rule that threw it out and not as an exclusion, because the two numbers
+  // answer different questions — what the model said, and what the operator's
+  // `[output].min_long_side` did.
+  match (folder, too_small) {
+    (Folder::Final, _) => {
       ctx.counters.keep.fetch_add(1, Ordering::Relaxed);
     }
-    // A photo the floor excluded before a request was built is `small` and not
-    // `exclude`: the run did not decide it, the rule did, and the two numbers
-    // count different things — one is what the model said, the other what the
-    // operator's `[output].min_long_side` did.
-    Some(Decision::Exclude) => {
+    (Folder::Exclude, false) => {
       ctx.counters.exclude.fetch_add(1, Ordering::Relaxed);
     }
-    None => {}
+    (Folder::Exclude, true) => {}
   }
   Ok(Some(out_path))
 }
 
-/// Which folder a photo's JPEG goes in. Two folders because there are two answers,
-/// and no third place a photo can wait: an unsure one goes out with the confident
-/// ones, carrying the probabilities that failed to clear the bar in its own packet,
-/// which is what lets a moved threshold re-decide it without asking the model again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
-  Final,
-  Exclude,
-}
-
-fn place_for(decision: Option<Decision>) -> Place {
+/// Which folder an answer puts a photo in.
+///
+/// Two folders because there are two answers, and no third place a photo can
+/// wait: an unsure one goes out with the confident ones, carrying the probabilities
+/// that failed to clear the bar in its own packet, which is what lets a moved
+/// threshold re-decide it without asking the model again.
+fn place_for(decision: Decision) -> Folder {
   match decision {
-    Some(Decision::Keep) => Place::Final,
-    // `None` is the size floor: a rule that spoke where the model might have, and
-    // excluded. The other way this is reachable is the seam's `None` judge, which
-    // `run` only builds for a `--dry-run` — and a dry run never places anything, so
-    // no photo of this kind ever reaches a folder.
-    Some(Decision::Exclude) | None => Place::Exclude,
+    Decision::Keep => Folder::Final,
+    Decision::Exclude => Folder::Exclude,
   }
 }
 
@@ -2019,6 +2042,11 @@ mod tests {
   /// column are exactly the terminal ones. That last sentence is the assertion
   /// at the bottom, read out of the table rather than written beside the enum,
   /// which is what makes the type and the machine argue instead of drift.
+  ///
+  /// Read `excluded` next to `placed` and the row this plan turns on is visible:
+  /// both have their JPEG, both are left alone; both have lost it, both are owed
+  /// one. The difference is only what the next pass does with the row it has —
+  /// `placed` under `--re-ask` asks again, and nothing asks about an exclusion.
   #[test]
   fn the_queue_table_answers_every_status_under_every_flag() {
     let dir = TempDir::new("cause");
@@ -2041,12 +2069,15 @@ mod tests {
       Cause::Skip
     };
     let on_retry = [Cause::Skip, Cause::Work, Cause::Skip];
-    let on_re_ask = [Cause::Skip, Cause::Skip, Cause::Work];
+    let on_re_ask = [Cause::Skip, Cause::Skip, Cause::Reask];
+    // A keeper whose JPEG is gone is re-rendered on an ordinary run and asked
+    // afresh under `--re-ask`; `--retry-errors` has nothing to do with it.
+    let keeper_gone = [Cause::Work, Cause::Work, Cause::Reask];
     let table: Vec<(Status, [Cause; 3], [Cause; 3])> = vec![
       // A keeper that has its JPEG is finished; one that has lost it is not,
       // because outputs get moved and deleted by hand and `placed` has no other
       // way to notice.
-      (Status::Placed, on_re_ask, always(Cause::Work)),
+      (Status::Placed, on_re_ask, keeper_gone),
       (Status::DupExact, always(Cause::Skip), always(Cause::Skip)),
       (Status::DupNear, always(Cause::Skip), always(Cause::Skip)),
       (Status::Unsupported, always(heic), always(heic)),
@@ -2055,7 +2086,9 @@ mod tests {
       // is re-keyed by a hash, and one that went missing with the source is owed
       // a re-encode whatever the cache key says.
       (Status::Gone, always(Cause::Cache), always(Cause::Work)),
-      (Status::Excluded, always(Cause::Skip), always(Cause::Skip)),
+      // Terminal in the sense that its answer stands, and live in the sense that
+      // its file is a target: `exclude/` is the record of what is out.
+      (Status::Excluded, always(Cause::Skip), always(Cause::Work)),
     ];
 
     let at = |status: Status, out: &Path| Record {
@@ -2115,21 +2148,9 @@ mod tests {
     );
   }
 
-  /// [`Status::claims_file`] against the rows that answer it: three statuses
-  /// name a JPEG, and a `gone` row's copy is a keeper nobody is standing behind
-  /// rather than a claim that can be tested.
+  /// Only keepers form sessions, and only two statuses name a folder.
   #[test]
-  fn only_three_statuses_claim_a_file() {
-    let claiming: Vec<&str> = Status::ALL
-      .iter()
-      .filter(|s| s.claims_file())
-      .map(|s| s.as_str())
-      .collect();
-    assert_eq!(claiming, ["placed", "error", "excluded"]);
-    // The one rule the predicate exists for: `check` reads the packet of every
-    // row in this list, so a status that is not in it must not be asked.
-    assert!(!Status::DupNear.claims_file());
-    assert!(!Status::Gone.claims_file());
+  fn only_placed_rows_are_groupable() {
     assert!(Status::Placed.is_groupable());
     assert_eq!(
       Status::ALL.iter().filter(|s| s.is_groupable()).count(),
@@ -2212,8 +2233,11 @@ mod tests {
     assert!(!needs_processing(Some(&placed), &found(1, 1), OFF));
     assert!(needs_processing(Some(&placed), &found(1, 1), RE_ASKING));
 
-    // An exclusion is terminal, and its JPEG may have been deleted on purpose:
-    // a re-ask that re-created it would undo a decision the folder records.
+    // An exclusion is not reopened: `--re-ask` changes what the model is asked,
+    // and a photo that is out was not put there by the model alone. What it *is*
+    // owed, like any folder row, is its JPEG — which is `cause`'s business and
+    // not this flag's, and is what `an_exclusion_is_re_written_but_never_re_decided`
+    // and the queue table below say together.
     for s in [Status::Excluded, Status::DupExact, Status::DupNear] {
       assert!(
         !needs_processing(
@@ -2303,7 +2327,6 @@ mod tests {
         sources: vec![s.clone()],
         final_dir: Some(s.join("f")),
         exclude: Some(s.join("x")),
-        errors: None,
       },
       ..Default::default()
     };
@@ -2520,26 +2543,45 @@ mod tests {
     assert!(!needs_processing(Some(&placed), &found(1, 1), OFF));
   }
 
-  /// An exclusion is terminal: no pass places the photo again, not a retry and
-  /// not a re-ask. That is what makes "no" mean no, and what makes deleting from
-  /// `exclude/` stick.
+  /// An exclusion is terminal as a *decision* and live as a *target*, and the two
+  /// halves need spelling out separately because only one of them is a flag's
+  /// business: nothing reopens the answer, and everything rewrites the file.
   #[test]
-  fn an_excluded_photo_is_never_processed_again() {
-    let excluded = row(Status::Excluded, 1, 1);
+  fn an_exclusion_is_re_written_but_never_re_decided() {
+    let dir = TempDir::new("excluded");
+    let present = dir.0.join("a.jpg");
+    std::fs::write(&present, b"a jpeg").unwrap();
+    let absent = dir.0.join("not-here.jpg");
+    let excluded = |out: &Path| Record {
+      src_path: "/x/a.jpg".into(),
+      size: 1,
+      mtime_ns: 1,
+      status: Status::Excluded,
+      decision: Some(Decision::Exclude.as_str().into()),
+      out_path: Some(out.to_string_lossy().into_owned()),
+      ..Default::default()
+    };
     for opts in [OFF, RETRYING, RE_ASKING] {
-      assert!(!needs_processing(Some(&excluded), &found(1, 1), opts));
+      assert_eq!(
+        cause(Some(&excluded(&present)), &found(1, 1), opts),
+        Cause::Skip,
+        "the folder still has the photo, so there is nothing to do"
+      );
+      assert_eq!(
+        cause(Some(&excluded(&absent)), &found(1, 1), opts),
+        Cause::Work,
+        "an exclusion with no JPEG is owed one under {opts:?}, and owed it \
+         without a question asked"
+      );
     }
   }
 
   /// The one routing rule the folders rest on: two folders, and every answer the
-  /// model gives has one to go to. `None` is the seam's — a run with nobody to ask
-  /// — which `run` refuses to build, so it is only ever reachable from a test.
-  /// It goes out rather than nowhere.
+  /// model gives has one to go to.
   #[test]
   fn decisions_route_to_two_folders() {
-    assert_eq!(place_for(Some(Decision::Keep)), Place::Final);
-    assert_eq!(place_for(Some(Decision::Exclude)), Place::Exclude);
-    assert_eq!(place_for(None), Place::Exclude);
+    assert_eq!(place_for(Decision::Keep), Folder::Final);
+    assert_eq!(place_for(Decision::Exclude), Folder::Exclude);
   }
 
   /// A row recorded as `unsupported` is retried once this build can read what
@@ -3009,7 +3051,7 @@ mod tests {
       *verdict = Verdict::Say(answers);
     }
 
-    /// The config this library is configured for: three folders, one worker, and
+    /// The config this library is configured for: two folders, one worker, and
     /// no size floor unless a test puts one back.
     fn config(&self) -> Config {
       self.fx.config()
@@ -3104,16 +3146,14 @@ mod tests {
         return "none";
       };
       let parent = Path::new(&out).parent().unwrap();
-      for (dir, folder) in [
-        (&self.fx.f, "final"),
-        (&self.fx.x, "exclude"),
-        (&self.fx.e, "errors"),
-      ] {
+      for (dir, folder) in
+        [(&self.fx.f, "final"), (&self.fx.x, "exclude")]
+      {
         if parent == dir.as_path() {
           return folder;
         }
       }
-      panic!("{} is in none of the three folders", out);
+      panic!("{} is in neither of the two folders", out);
     }
   }
 
@@ -3407,22 +3447,17 @@ mod tests {
       "the second was not filed as a duplicate of a photo that was never placed"
     );
     assert_eq!(summary.placed, 0);
-    assert_eq!(sc.landed_in("a.jpg"), "errors");
-    assert_eq!(sc.landed_in("b.jpg"), "errors");
     assert_eq!(
       (listing(&sc.fx.f).len(), listing(&sc.fx.x).len()),
       (0, 0),
-      "a failure leaves nothing in either answer folder"
+      "a failure writes nothing anywhere, which is what makes it retryable"
     );
-    // Both rows own the copy they left behind, which is what lets a later success
-    // clear it: an unowned JPEG in `errors/` is a file nobody can account for.
-    assert_eq!(summary.error_jpegs, 2);
     for name in ["a.jpg", "b.jpg"] {
       let row = sc.row(name);
       assert_eq!(row.status, Status::Error);
       assert!(
-        row.out_path.is_some(),
-        "{name} converted, so its JPEG is where a human can look at it"
+        row.out_path.is_none(),
+        "{name} has no half-written claim on a folder to leave behind"
       );
     }
     assert_eq!(
@@ -3433,8 +3468,8 @@ mod tests {
   }
 
   /// Retrying one of those is what the error row is for: `--retry-errors` gets the
-  /// photo placed for real once the model answers, and the copy it was holding
-  /// goes away.
+  /// photo placed for real once the model answers. Nothing had to be cleaned up
+  /// first, because the failed run left nothing to clean up.
   #[test]
   fn a_judge_that_starts_answering_finishes_the_job() {
     let mut sc = Scenario::new();
@@ -3447,9 +3482,48 @@ mod tests {
     assert_eq!(retried.placed, 1);
     assert_eq!(sc.landed_in("a.jpg"), "final");
     assert_eq!(
-      listing(&sc.fx.e).len(),
-      0,
-      "the copy held for a human is removed once the photo is placed"
+      (listing(&sc.fx.f).len(), listing(&sc.fx.x).len()),
+      (1, 0),
+      "the one photo, in the one folder, with nothing left over"
+    );
+  }
+
+  /// A photo the model refuses to answer about is retried on the next run, and
+  /// nothing is written for it meanwhile — the two halves of the same promise. A
+  /// failure used to leave a converted JPEG in a third folder, which gave the
+  /// library a file whose status could not be read off the folders, and meant a
+  /// person who deleted it to tidy up had destroyed the only evidence there was.
+  #[test]
+  fn a_refused_photo_writes_nothing_and_is_asked_again() {
+    let mut sc = Scenario::new();
+    sc.photo("a.jpg", Verdict::Dead);
+    sc.photo("b.jpg", Verdict::Say(KEEP));
+    let cfg = sc.config();
+
+    let first = sc.run(&cfg, OFF).unwrap();
+    assert_eq!((first.errors, first.placed), (1, 1));
+    assert_eq!(sc.landed_in("a.jpg"), "none");
+    assert_eq!(listing(&sc.fx.f).len(), 1);
+    assert_eq!(sc.asked(), 2, "the keeper and the refusal");
+
+    // The refusal is still a to-do item. `--retry-errors` is still the flag that
+    // says so — step 7 takes it away and makes an error row simply live — but
+    // either way the retry asks again and still writes nothing.
+    let again = sc.run(&cfg, RETRYING).unwrap();
+    assert_eq!(again.errors, 1, "asked again, and failed again");
+    assert_eq!(
+      again.todo, 1,
+      "the keeper is finished; the refusal is not"
+    );
+    assert_eq!(
+      listing(&sc.fx.f).len(),
+      1,
+      "and the second run wrote no file for it either"
+    );
+    assert_eq!(
+      sc.asked(),
+      3,
+      "only the refusal reached the model twice"
     );
   }
 
@@ -3620,7 +3694,6 @@ mod tests {
         sources: vec![s.clone()],
         final_dir: Some(f.clone()),
         exclude: Some(x.clone()),
-        errors: None,
       },
       ..Default::default()
     };
@@ -3703,10 +3776,9 @@ mod tests {
     s: PathBuf,
     f: PathBuf,
     x: PathBuf,
-    e: PathBuf,
     db: PathBuf,
     // Held so the folders survive the test body.
-    _dirs: (TempDir, TempDir, TempDir, TempDir, TempDir),
+    _dirs: (TempDir, TempDir, TempDir, TempDir),
   }
 
   impl Fixture {
@@ -3714,13 +3786,11 @@ mod tests {
       let src = TempDir::new(&format!("{tag}-src"));
       let fin = TempDir::new(&format!("{tag}-fin"));
       let exc = TempDir::new(&format!("{tag}-exc"));
-      let err = TempDir::new(&format!("{tag}-err"));
       let state = TempDir::new(&format!("{tag}-state"));
       let s = src.0.join("s");
       let f = fin.0.join("f");
       let x = exc.0.join("x");
-      let e = err.0.join("e");
-      for d in [&s, &f, &x, &e] {
+      for d in [&s, &f, &x] {
         std::fs::create_dir_all(d).unwrap();
       }
       Self {
@@ -3728,9 +3798,8 @@ mod tests {
         s: std::fs::canonicalize(&s).unwrap(),
         f,
         x: std::fs::canonicalize(&x).unwrap(),
-        e: std::fs::canonicalize(&e).unwrap(),
         db: state.0.join("db.sqlite3"),
-        _dirs: (src, fin, exc, err, state),
+        _dirs: (src, fin, exc, state),
       }
     }
 
@@ -3740,7 +3809,6 @@ mod tests {
           sources: vec![self.s.clone()],
           final_dir: Some(self.f.clone()),
           exclude: Some(self.x.clone()),
-          errors: Some(self.e.clone()),
         },
         // One worker: the order files are handled in stops depending on
         // thread timing.
@@ -3878,11 +3946,7 @@ mod tests {
     );
     assert_eq!(summary.placed, 0);
     assert!(std::fs::read_dir(&fx.f).unwrap().next().is_none());
-    assert!(std::fs::read_dir(&fx.x).unwrap().next().is_none());
-    assert!(
-            std::fs::read_dir(&fx.e).unwrap().next().is_none(),
-            "files that cannot be decoded were never converted, so there is nothing to keep"
-        );
+    assert!(std::fs::read_dir(&fx.x).unwrap().next().is_none(),);
   }
 
   /// A rerun that fails must not take away the JPEG the previous run placed.
@@ -3923,55 +3987,42 @@ mod tests {
       .unwrap();
     assert_eq!(row.status, Status::Error);
     assert_eq!(row.out_path.as_deref(), Some(out.as_str()));
-    assert!(
-            std::fs::read_dir(&fx.e).unwrap().next().is_none(),
-            "the photo already has an output to look at; do not keep a second copy"
-        );
   }
 
-  /// A photo that converts but cannot be decided keeps its JPEG in the errors
-  /// folder: a human can open the photo the server choked on instead of reading
-  /// an error string. The row points at that copy, so the next attempt that gets
-  /// further clears it away — and "further" here is the seam's run with nobody to
-  /// ask, because a second attempt at a dead server is the same error twice.
+  /// A photo the model refuses to answer about writes nothing, and the next run
+  /// asks it again. There is no third folder to hold the corpse.
   #[test]
-  fn a_failed_decision_keeps_the_jpeg_in_the_errors_folder() {
-    let fx = Fixture::new("keepjpeg");
+  fn a_photo_the_model_refuses_is_retried_and_writes_nothing() {
+    let fx = Fixture::new("refused");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let mut cfg = fx.config();
     cfg.model.url = Some("http://127.0.0.1:1".into()); // nothing listens there
 
     let failed = run(&cfg, OFF, &fx.db).unwrap();
     assert_eq!(failed.errors, 1);
-    assert_eq!(failed.error_jpegs, 1);
-
-    let kept: Vec<PathBuf> = std::fs::read_dir(&fx.e)
-      .unwrap()
-      .map(|e| e.unwrap().path())
-      .collect();
-    assert_eq!(kept.len(), 1, "the converted JPEG is kept, not lost");
-    image::load_from_memory(&std::fs::read(&kept[0]).unwrap())
-      .expect("the kept file is a readable JPEG");
-
     let m = Manifest::open(&fx.db).unwrap();
     let key = fx.s.join("a.jpg").to_string_lossy().into_owned();
     let row = m.get(&key).unwrap().expect("row for a.jpg");
     assert_eq!(row.status, Status::Error);
-    assert_eq!(
-      row.out_path.as_deref(),
-      kept[0].to_str(),
-      "the row owns the kept copy, otherwise nobody can clean it up"
+    assert!(
+      row.out_path.is_none(),
+      "nothing was written, so nothing is owned"
     );
-    assert!(std::fs::read_dir(&fx.f).unwrap().next().is_none());
+    for dir in [&fx.f, &fx.x] {
+      assert!(
+        std::fs::read_dir(dir).unwrap().next().is_none(),
+        "a refusal leaves no file in {}",
+        dir.display()
+      );
+    }
+    // The reason survives, because `stats` reads it off the row.
+    assert_eq!(m.failures().unwrap().len(), 1);
 
-    // The retry gets the photo placed, and the copy it was holding goes away.
+    // The next run asks again — under `--retry-errors`, which is still the flag
+    // that says so — and this time places it.
     let retried = keep_everything(&cfg, RETRYING, &fx.db).unwrap();
     assert_eq!(retried.placed, 1);
     assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 1);
-    assert!(
-      std::fs::read_dir(&fx.e).unwrap().next().is_none(),
-      "the kept copy should be removed once the photo is placed"
-    );
   }
 
   /// A placed photo whose JPEG was deleted or moved by hand is invisible to
@@ -4063,6 +4114,60 @@ mod tests {
       "and the row now matches the file, so the next run does not look again"
     );
     assert_eq!(kept(&fx.config(), &fx.db).unwrap().todo, 0);
+  }
+
+  /// A moved cache key *and* a missing JPEG: the ordinary shape of a tidied-up library
+  /// on a re-exported share, where every mtime moved and a few files were already
+  /// cleared out of `exclude/`.
+  ///
+  /// Worth pinning separately from a plain refill because the two halves could each be
+  /// right and still leave the library unable to finish: the missing file makes the run
+  /// queue the photo, the moved key makes it look like new bytes, and only the content
+  /// hash says otherwise — so the refill has to answer out of the row *and* write the
+  /// fresh `(size, mtime)` on its way past, or the next run queues the same photo again
+  /// forever. Hence the `todo: 0` at the end, which is the whole point of the test.
+  ///
+  /// Note it is `Work` that routes here, not `Cache`: a folder row that owes a JPEG is
+  /// queued for that reason alone, whatever its cache key says, and `cause` returns
+  /// before the key is ever consulted.
+  #[test]
+  fn a_touched_source_with_a_missing_jpeg_is_refilled_without_a_question(
+  ) {
+    let mut sc = Scenario::new();
+    sc.photo("blur.jpg", Verdict::Say(BLUR));
+    let cfg = sc.config();
+    sc.run(&cfg, OFF).unwrap();
+    assert_eq!(sc.landed_in("blur.jpg"), "exclude");
+    let asked = sc.asked();
+
+    touch(&sc.fx.s.join("blur.jpg"), 1_700_000_000);
+    std::fs::remove_file(
+      sc.row("blur.jpg").out_path.expect("its JPEG"),
+    )
+    .unwrap();
+    let again = sc.run(&cfg, OFF).unwrap();
+
+    assert_eq!(again.placed, 1, "the missing target was made");
+    assert_eq!(
+      (again.keep, again.exclude),
+      (0, 1),
+      "as the exclusion the row already said it was"
+    );
+    assert_eq!(
+      sc.asked() - asked,
+      0,
+      "and the answer came out of the row, not the model"
+    );
+    assert_eq!(sc.landed_in("blur.jpg"), "exclude");
+    let row = sc.row("blur.jpg");
+    assert_eq!(row.status, Status::Excluded);
+    assert_eq!(row.decision.as_deref(), Some("exclude"));
+    assert_eq!(
+      row.mtime_ns,
+      1_700_000_000 * 1_000_000_000,
+      "and the cache key was refreshed on the way, so the next run looks at nothing"
+    );
+    assert_eq!(sc.run(&cfg, OFF).unwrap().todo, 0);
   }
 
   /// Rule 2: a renamed parent directory is a rename, not a loss.
@@ -4174,16 +4279,21 @@ mod tests {
     assert!(report.is_empty(), "{report:#?}");
   }
 
-  /// A moved photo whose only row is a failure still follows its source, and then
-  /// gets the JPEG it owes.
+  /// A moved photo that owes a JPEG still follows its source, and then gets the
+  /// file it owes.
   ///
   /// This is the third route to the outcome rule 2 exists to remove, and the one an
   /// earlier version of the rule left open by insisting a row be *finished* before it
   /// could be moved: a row that owns no JPEG had nothing to show and stayed put, while
   /// the dedup index answered for its bytes with that very row — so the photo was filed
   /// `dup_exact` of a row `mark_gone` retired a moment later, and duplicate rows are
-  /// terminal. `[paths].errors` is optional and unset by default, so "a failure with no
-  /// JPEG" is the ordinary shape of a failure, not an exotic one.
+  /// terminal.
+  ///
+  /// Reaching that shape is now a matter of deleting a JPEG, which is what the
+  /// second half of this test is for as well: a folder's row with no file is a row
+  /// owed one, and the run that finds it re-renders it rather than asking anybody. The
+  /// `--re-ask` here is what turns it into a *failure* with no file, the other shape
+  /// of the same hole — and note that even that row follows its source.
   ///
   /// The rename is not the whole answer here: the photo has no file and must get one.
   /// So the row moves, keeps what it knows, and the pass carries on.
@@ -4197,8 +4307,6 @@ mod tests {
     // Placed once, so the row has a content hash — which is what the dedup index
     // would otherwise answer with, against the row under the old path.
     let mut cfg = fx.config();
-    // The default: a failure leaves no file behind, so the row ends up owning nothing.
-    cfg.paths.errors = None;
     kept(&cfg, &fx.db).unwrap();
     let out = out_path_of(&fx, "example-event-a/a.jpg");
     let sha = Manifest::open(&fx.db)
@@ -4209,11 +4317,13 @@ mod tests {
       .sha256
       .expect("a placed photo has a sha");
 
-    // A hand deletes the JPEG and the model is unreachable: the row is now an `error`
-    // with no file to show for itself.
+    // A hand deletes the JPEG and the model is unreachable *while being asked
+    // again*: an ordinary run would simply re-render the row's own answer and never
+    // reach the model at all. The row is now an `error` with no file to show for
+    // itself, which is the shape that used to be left where its source was.
     std::fs::remove_file(&out).unwrap();
     cfg.model.url = Some("http://127.0.0.1:1".into());
-    let failed = run(&cfg, OFF, &fx.db).unwrap();
+    let failed = run(&cfg, RE_ASKING, &fx.db).unwrap();
     assert_eq!(failed.errors, 1);
     let row = Manifest::open(&fx.db)
       .unwrap()
@@ -4233,8 +4343,7 @@ mod tests {
     // reason to leave it where its source is not.
     std::fs::rename(&before, fx.s.join("example-event-d"))
       .unwrap();
-    let mut fixed = fx.config();
-    fixed.paths.errors = None;
+    let fixed = fx.config();
     let again = kept(&fixed, &fx.db).unwrap();
 
     assert_eq!(
@@ -4274,6 +4383,82 @@ mod tests {
     // was written from that source.
     let report = check(&fx.config(), &fx.db).unwrap();
     assert!(report.is_empty(), "{report:#?}");
+  }
+
+  /// A rename is not a re-decision, even when the row that moved has no JPEG and the
+  /// path the file turned up under had no row at all.
+  ///
+  /// This is the one place the two rows a renamed folder leaves behind can be mixed
+  /// up: the file arrives under a path the manifest has never seen, so its own row is
+  /// empty, and the row that holds the answer only becomes that path's partway down
+  /// [`process_one`] — after the row to re-render from has already been read. Getting
+  /// it wrong asks the model about a photo whose folder settled months ago, and the
+  /// answer is a folder. A hand's veto therefore walks out of `exclude/` and into
+  /// `final/` on a run that never said it had decided anything.
+  #[test]
+  fn a_renamed_veto_is_refilled_in_the_folder_a_hand_left_it_in() {
+    let fx = Fixture::new("renamed-veto");
+    let before = fx.s.join("example-event-a");
+    std::fs::create_dir_all(&before).unwrap();
+    make_jpeg(&before.join("a.jpg"), 0);
+    let cfg = fx.config();
+
+    kept(&cfg, &fx.db).unwrap();
+    move_to(
+      &out_path_of(&fx, "example-event-a/a.jpg"),
+      &fx.x,
+    );
+    kept(&cfg, &fx.db).unwrap();
+    let a = key(&fx, "example-event-a/a.jpg");
+    let veto = Manifest::open(&fx.db)
+      .unwrap()
+      .get(&a)
+      .unwrap()
+      .expect("the veto, read off the folder");
+    assert_eq!(veto.status, Status::Excluded);
+    assert_eq!(
+      veto.decision.as_deref(),
+      Some("keep"),
+      "the disagreement that says a hand spoke"
+    );
+
+    // Reclaim the space, then rename the folder the source lives in. One run now
+    // owes this photo a JPEG *and* has to work out which row owes it.
+    std::fs::remove_file(veto.out_path.expect("the veto's JPEG"))
+      .unwrap();
+    std::fs::rename(&before, fx.s.join("example-event-d"))
+      .unwrap();
+    let again = kept(&fx.config(), &fx.db).unwrap();
+
+    assert_eq!(again.renamed, 1, "the row followed its source");
+    assert_eq!(again.placed, 1, "and the JPEG it owed was written");
+    assert_eq!(
+      (again.keep, again.exclude),
+      (0, 1),
+      "written as the exclusion it already was, not as a fresh answer"
+    );
+
+    let after = "example-event-d/a.jpg";
+    let m = Manifest::open(&fx.db).unwrap();
+    let moved =
+      m.get(&key(&fx, after)).unwrap().expect("the moved row");
+    assert_eq!(moved.status, Status::Excluded);
+    assert_eq!(
+      moved.decision.as_deref(),
+      Some("keep"),
+      "the hand's word travelled with the row"
+    );
+    let written = PathBuf::from(
+      moved.out_path.as_deref().expect("a JPEG at last"),
+    );
+    assert_eq!(
+      written.parent(),
+      Some(fx.x.as_path()),
+      "`exclude/`, where the hand left it — a run that asked the model \
+       instead of reading the row would have filed this in `final/`"
+    );
+    assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 0);
+    assert!(check(&fx.config(), &fx.db).unwrap().is_empty());
   }
 
   /// The other direction on the same rule: a path the run cannot vouch for is not
@@ -4415,15 +4600,77 @@ mod tests {
     assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 0);
   }
 
-  /// An exclusion is about the photo, not the file: `exclude/` can be emptied to
-  /// reclaim space and the no still stands. That is what makes deleting from that
-  /// folder mean "confirmed", not "lost".
+  /// Step 2's flip, in one folder: `exclude/` is the record of what is out, so
+  /// emptying it is not a decision anybody made — it is a library missing two
+  /// files. The next run writes them again, with the words and the probabilities
+  /// the rows already hold, and asks the model nothing at all.
+  ///
+  /// One of the two exclusions is a hand's, so the refill cannot be a re-decision:
+  /// a veto's row carries `keep` under an `excluded` status, and the only way to
+  /// tell the two exclusions apart afterwards is that neither word moved.
   #[test]
-  fn a_deleted_exclusion_keeps_its_exclusion() {
+  fn an_emptied_exclude_folder_comes_back_without_a_single_question()
+  {
+    let mut sc = Scenario::new();
+    sc.photo("blur.jpg", Verdict::Say(BLUR));
+    sc.photo("sharp.jpg", Verdict::Say(KEEP));
+    let cfg = sc.config();
+    sc.run(&cfg, OFF).unwrap();
+    // A hand vetoes the keeper, so both folders' rows are exclusions now.
+    let out = PathBuf::from(sc.row("sharp.jpg").out_path.unwrap());
+    move_to(&out.to_string_lossy(), &sc.fx.x);
+    sc.run(&cfg, OFF).unwrap();
+    assert_eq!(listing(&sc.fx.x).len(), 2);
+    assert_eq!(listing(&sc.fx.f).len(), 0);
+    let asked = sc.asked();
+    let names = listing(&sc.fx.x);
+
+    // What a person does to reclaim space, and the run that reads it back.
+    for name in &names {
+      std::fs::remove_file(sc.fx.x.join(name)).unwrap();
+    }
+    let again = sc.run(&cfg, OFF).unwrap();
+
+    assert_eq!(again.placed, 2, "both files are targets again");
+    assert_eq!(
+      sc.asked() - asked,
+      0,
+      "and the answers came out of the rows, which is the whole point"
+    );
+    assert_eq!(
+      listing(&sc.fx.x),
+      names,
+      "the same two photos, in the same folder"
+    );
+    assert_eq!(sc.landed_in("blur.jpg"), "exclude");
+    assert_eq!(sc.landed_in("sharp.jpg"), "exclude");
+    let veto = sc.row("sharp.jpg");
+    assert_eq!(
+      veto.decision.as_deref(),
+      Some("keep"),
+      "a hand's answer is not re-derived from the probabilities behind it"
+    );
+    assert_eq!(
+      sc.row("blur.jpg").decision.as_deref(),
+      Some("exclude")
+    );
+    assert_eq!(
+      sc.run(&cfg, OFF).unwrap().todo,
+      0,
+      "and the library is finished again, not waiting for another pass"
+    );
+  }
+
+  /// The same flip with no model in the room, and one folder emptied while the
+  /// other keeps its file: only what is missing is written, and the keeper is
+  /// neither touched nor re-asked.
+  #[test]
+  fn a_deleted_exclusion_is_written_and_its_neighbour_left_alone() {
     let fx = Fixture::new("exclude-gone");
     make_jpeg(&fx.s.join("a.jpg"), 0);
-    // A veto, and the run that reads it off the folder.
+    make_jpeg(&fx.s.join("b.jpg"), 1);
     kept(&fx.config(), &fx.db).unwrap();
+    // A veto, and the run that reads it off the folder.
     move_to(&out_path_of(&fx, "a.jpg"), &fx.x);
     kept(&fx.config(), &fx.db).unwrap();
     let a = key(&fx, "a.jpg");
@@ -4436,33 +4683,44 @@ mod tests {
         .status,
       Status::Excluded
     );
+    let b_out = out_path_of(&fx, "b.jpg");
+    let b_bytes = std::fs::read(&b_out).unwrap();
 
     std::fs::remove_file(out_path_of(&fx, "a.jpg")).unwrap();
     let again = kept(&fx.config(), &fx.db).unwrap();
 
     assert_eq!(
-      again.todo, 0,
-      "an exclusion is terminal, file or no file"
+      again.placed, 1,
+      "one file was missing, so one was made"
     );
+    let row =
+      Manifest::open(&fx.db).unwrap().get(&a).unwrap().unwrap();
+    assert_eq!(row.status, Status::Excluded);
+    assert_eq!(row.decision.as_deref(), Some("keep"));
+    assert!(
+      Path::new(&row.out_path.clone().unwrap()).exists(),
+      "the exclusion is a file again"
+    );
+    assert!(std::fs::read_dir(&fx.f).unwrap().next().is_some());
     assert_eq!(
-      Manifest::open(&fx.db)
-        .unwrap()
-        .get(&a)
-        .unwrap()
-        .unwrap()
-        .status,
-      Status::Excluded
+      std::fs::read(&b_out).unwrap(),
+      b_bytes,
+      "the keeper that was standing was not rewritten"
     );
-    assert!(std::fs::read_dir(&fx.f).unwrap().next().is_none());
   }
 
-  /// `check` reads only: it reports the moves `ingest` would apply, the files
-  /// it would re-create, and files with no row behind them.
+  /// `check` reads only: it reports the moves `ingest` would apply, the files it
+  /// would re-create, and files with no row behind them.
+  ///
+  /// The re-create list holds one file from each folder, because that is the claim
+  /// step 2 is built on: both folders are records, so a hole in either is owed a
+  /// target, and an exclusion is not "somebody emptied the folder on purpose".
   #[test]
   fn check_reports_what_the_folders_say() {
     let fx = Fixture::new("check");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     make_jpeg(&fx.s.join("b.jpg"), 1);
+    make_jpeg(&fx.s.join("c.jpg"), 2);
     kept(&fx.config(), &fx.db).unwrap();
 
     let clean = check(&fx.config(), &fx.db).unwrap();
@@ -4471,15 +4729,31 @@ mod tests {
       "a fresh library has nothing to report"
     );
 
-    // One keeper dragged out of the library, one output deleted, and a file put in
-    // by hand that no row stands behind.
+    // A veto, settled, so `a` is an exclusion with a file before the deleting starts.
     move_to(&out_path_of(&fx, "a.jpg"), &fx.x);
-    std::fs::remove_file(out_path_of(&fx, "b.jpg")).unwrap();
+    kept(&fx.config(), &fx.db).unwrap();
+
+    // A file put in by hand that no row stands behind, one JPEG gone from each of the
+    // two folders, and a third drag this `check` must report rather than settle.
     make_jpeg(&fx.f.join("stray.jpg"), 1); // no row: hand-copied in
+    std::fs::remove_file(out_path_of(&fx, "a.jpg")).unwrap();
+    std::fs::remove_file(out_path_of(&fx, "b.jpg")).unwrap();
+    move_to(&out_path_of(&fx, "c.jpg"), &fx.x);
 
     let report = check(&fx.config(), &fx.db).unwrap();
-    assert_eq!(report.audit.count(MoveKind::Exclude), 1);
-    assert_eq!(report.audit.missing, vec![key(&fx, "b.jpg")]);
+    let mut missing = report.audit.missing.clone();
+    missing.sort();
+    assert_eq!(
+      missing,
+      vec![key(&fx, "a.jpg"), key(&fx, "b.jpg")],
+      "one hole in each folder, and `check` is owed one finding apiece"
+    );
+    assert_eq!(
+      report.audit.count(MoveKind::Exclude),
+      1,
+      "and the gesture that is still waiting is the third photo, not the \
+       settled veto"
+    );
     assert_eq!(report.audit.orphans, vec![fx.f.join("stray.jpg")]);
     // Reading the audit must not have changed any row.
     let a = Manifest::open(&fx.db)
@@ -4630,24 +4904,22 @@ mod tests {
     assert_eq!(report.origins.agreed, 0);
   }
 
-  /// The row `mark_error` writes for a photo that has never been placed records
-  /// the failure and no hashes, while the JPEG it leaves in `errors/` is stamped
-  /// with both — deliberately, so a failed run's photos stay recognisable without
-  /// a source tree. One side making a claim the other does not is not a
-  /// disagreement, or every photo a model server was down for reads as a keeper
-  /// swapped out from under its row: the finding that teaches an operator to
-  /// ignore `check`.
+  /// A failure that wrote nothing gives `check` nothing to compare. The source is
+  /// untouched, the reason is on the row, and an error is a to-do item rather than a
+  /// status a folder can hold — so the photo is absent from the report for the same
+  /// reason it is absent from the library.
   #[test]
-  fn an_errored_photo_is_not_reported_as_a_swap() {
+  fn a_failed_photo_with_no_file_gives_check_nothing_to_compare() {
     let fx = Fixture::new("check-error");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let mut cfg = fx.config();
     // A server that is not there: the conversion succeeds and only the decision
-    // fails, which is the case that leaves both a bare row and a stamped JPEG.
+    // fails, which used to be the case that left both a bare row and a stamped
+    // JPEG in a third folder for `check` to have to make excuses about.
     cfg.model.url = Some("http://127.0.0.1:1".into());
 
     let summary = run(&cfg, OFF, &fx.db).unwrap();
-    assert_eq!((summary.errors, summary.error_jpegs), (1, 1));
+    assert_eq!(summary.errors, 1);
     let row = Manifest::open(&fx.db)
       .unwrap()
       .get(&key(&fx, "a.jpg"))
@@ -4655,21 +4927,74 @@ mod tests {
       .unwrap();
     assert_eq!(row.status, Status::Error);
     assert!(
-      row.sha256.is_none() && row.phash.is_none(),
-      "the row knows the failure and nothing else the file also claims"
+      row.sha256.is_none() && row.phash.is_none() && row.out_path.is_none(),
+      "the row knows the failure and nothing else a file could also claim"
     );
 
     let report = check(&cfg, &fx.db).unwrap();
+    assert!(report.is_empty(), "{report:#?}");
+    assert_eq!(
+      report.origins.agreed, 0,
+      "and nothing was asked, because there was no file to ask"
+    );
+  }
+
+  /// The other shape of a failure, and the one with a file to disagree with: a
+  /// `--re-ask` that could not reach the model leaves the JPEG a previous run placed
+  /// standing in `final/` under a row that calls the photo unfinished.
+  ///
+  /// Both halves are the design — a transient failure must not cost a photo, and a
+  /// run that failed to ask must not re-decide one — so the audit settles nothing
+  /// here. What it may not do is report *agreement*: `ls final/` says keeper, the row
+  /// says failure, and that pair is exactly the sentence `check` exists to read out.
+  /// An ordinary run walks past it, which is why the remedy names the flag.
+  #[test]
+  fn a_failed_re_ask_reports_the_file_its_row_left_behind() {
+    let fx = Fixture::new("check-unfiled");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let mut cfg = fx.config();
+    kept(&cfg, &fx.db).unwrap();
+    let out = PathBuf::from(out_path_of(&fx, "a.jpg"));
+
+    cfg.model.url = Some("http://127.0.0.1:1".into());
+    let failed = run(&cfg, RE_ASKING, &fx.db).unwrap();
+    assert_eq!(failed.errors, 1);
+    let row = Manifest::open(&fx.db)
+      .unwrap()
+      .get(&key(&fx, "a.jpg"))
+      .unwrap()
+      .unwrap();
+    assert_eq!(row.status, Status::Error);
+    assert!(out.exists(), "the photo an earlier run placed is kept");
+    assert_eq!(
+      row.out_path.as_deref(),
+      Some(out.to_string_lossy().as_ref()),
+      "and the row still owns it, which is what lets a later success clear it"
+    );
+
+    let report = check(&cfg, &fx.db).unwrap();
+    assert_eq!(
+      report.audit.unfiled,
+      vec![(key(&fx, "a.jpg"), Folder::Final)],
+      "the file says keeper and the row does not"
+    );
+    assert!(
+      report.audit.moves.is_empty() && report.audit.missing.is_empty(),
+      "and it is neither a gesture to apply nor a target to re-create: \
+       {:#?}",
+      report.audit
+    );
     assert!(
       report.origins.swaps.is_empty(),
-      "{:?}",
-      report.origins.swaps
+      "and not a swap either — the file and the row agree about the photo"
     );
-    assert_eq!(
-      report.origins.agreed, 1,
-      "the copy in errors/ is still asked, and still answers for itself"
-    );
-    assert!(report.is_empty(), "{:?}", report.audit);
+
+    // The remedy the printed line names, and the only one: asking again settles the
+    // row without moving the photo.
+    let settled =
+      keep_everything(&fx.config(), RETRYING, &fx.db).unwrap();
+    assert_eq!(settled.placed, 1);
+    assert!(check(&fx.config(), &fx.db).unwrap().is_empty());
   }
 
   /// A `gone` row's JPEG, if it outlived the source, is a keeper no live row is
@@ -4696,6 +5021,13 @@ mod tests {
     assert!(report.origins.swaps.is_empty());
     assert!(report.origins.unstamped.is_empty());
     assert!(report.origins.unreadable.is_empty());
+    assert!(
+      report.audit.unfiled.is_empty(),
+      "a retired row's JPEG is a keeper whose source left, which adds up; \
+       calling it a finding would print one line per photo on an unmounted \
+       share: {:?}",
+      report.audit.unfiled
+    );
     assert_eq!(
       report.origins.agreed, 0,
       "nothing was asked, and `agreed` says how many files were"
@@ -4985,48 +5317,59 @@ mod tests {
     );
   }
 
-  /// Both places a JPEG is written get stamped, including the copy left in the
-  /// errors folder. That one matters most: it is the file that still exists after a
-  /// failed run, so its identity and hashes have to come back out of it.
+  /// Both places a folder is written get stamped, and a re-rendered exclusion is
+  /// the case worth pinning: the packet comes back out of the row rather than out
+  /// of a model, so a refill has to leave a file no different from the one a hand
+  /// deleted — same identity, same hashes, same answers, and the same word.
   #[test]
-  fn the_errors_folder_copy_is_stamped_too() {
-    let fx = Fixture::new("stamped-errors");
+  fn a_refilled_exclusion_is_stamped_as_the_file_it_replaced() {
+    let fx = Fixture::new("stamped-refill");
     make_jpeg(&fx.s.join("a.jpg"), 0);
-    let mut cfg = fx.config();
-    // A server that is not there: the conversion succeeds and only the decision
-    // fails, which is the case that keeps a JPEG behind.
-    cfg.model.url = Some("http://127.0.0.1:1".into());
+    let cfg = fx.config();
+    kept(&cfg, &fx.db).unwrap();
+    // A veto read off the folder, so the row carries `keep` under `excluded` and
+    // a re-render that re-derived the word from the probabilities would be visible.
+    move_to(&out_path_of(&fx, "a.jpg"), &fx.x);
+    kept(&cfg, &fx.db).unwrap();
+    let before = std::fs::read(out_path_of(&fx, "a.jpg")).unwrap();
+    let prov_before = provenance::from_exif(&before)
+      .unwrap()
+      .expect("a vetoed photo keeps its packet");
 
-    let summary = run(&cfg, OFF, &fx.db).unwrap();
-    assert_eq!((summary.errors, summary.error_jpegs), (1, 1));
+    std::fs::remove_file(out_path_of(&fx, "a.jpg")).unwrap();
+    assert_eq!(kept(&cfg, &fx.db).unwrap().placed, 1);
 
     let row = Manifest::open(&fx.db)
       .unwrap()
       .get(&key(&fx, "a.jpg"))
       .unwrap()
       .unwrap();
-    assert_eq!(row.status, Status::Error);
-    let kept =
-      std::fs::read(row.out_path.expect("a JPEG of what failed"))
+    assert_eq!(row.status, Status::Excluded);
+    assert_eq!(row.decision.as_deref(), Some("keep"));
+    let after =
+      std::fs::read(row.out_path.expect("the folder was refilled"))
         .unwrap();
-    let prov = provenance::from_exif(&kept)
+    let prov_after = provenance::from_exif(&after)
       .unwrap()
-      .expect("stamped like any other file");
-    // The row records the failure and little else, so on this file the JPEG is
-    // the richer record: it still knows the source's sha256, which is what makes
-    // the next run recognise the photo without reading it again.
+      .expect("and stamped like any other file");
+    assert_eq!(
+      prov_after.identity, prov_before.identity,
+      "the same photo, from the same source"
+    );
+    assert_eq!(prov_after.sha256, prov_before.sha256);
+    assert_eq!(prov_after.phash, prov_before.phash);
+    assert_eq!(
+      prov_after.answers, prov_before.answers,
+      "and the model's probabilities are the ones it wrote the first time, \
+       not a fresh reading of them"
+    );
+    // The source's own hash is in the file, which is what makes the next run
+    // recognise the photo without reading it again.
     let mut hasher = Sha256::new();
     hasher.update(&std::fs::read(fx.s.join("a.jpg")).unwrap());
     let source = provenance::hex(&hasher.finalize());
-    assert_eq!(prov.sha256.as_deref(), Some(source.as_str()));
-    assert!(
-      prov.phash.is_some(),
-      "and the hash that catches the next copy"
-    );
-    assert_eq!(
-      prov.answers, None,
-      "nothing was decided, so nothing was said"
-    );
+    assert_eq!(prov_after.sha256.as_deref(), Some(source.as_str()));
+    assert!(check(&cfg, &fx.db).unwrap().is_empty());
   }
 
   /// The two rows a source and a byte-identical copy produce, in whichever order
@@ -5205,15 +5548,16 @@ mod tests {
   }
 
   /// Where the records live, spelled the way `export` spells it: the parent of
-  /// `exclude/`, and not inside a folder whose contents get deleted on purpose.
+  /// `exclude/`, so one file covers a library whose two folders sit on two mounts.
   fn record(fx: &Fixture, name: &str) -> PathBuf {
     fx.x.parent().unwrap().join(name)
   }
 
-  /// The three ways a photo can leave this run are three different outcomes in the
-  /// folders, and only two of them have a JPEG to carry the story afterwards. So the
-  /// record says one line for the exclusion and one for the failure, and nothing at
-  /// all for the keeper — whose own file already says everything the line would.
+  /// The three ways a photo can leave this run are three different outcomes, and only
+  /// two of them have a row that no JPEG can explain. So the record says one line for
+  /// the exclusion — whose *reason* is in no file — and one for the failure, which has
+  /// no file at all, and nothing for the keeper, whose own packet already says
+  /// everything the line would.
   #[test]
   fn a_run_writes_the_decisions_no_keeper_carries() {
     let fx = Fixture::new("records");
@@ -5265,13 +5609,15 @@ mod tests {
     assert!(record(&fx, "occasions.tsv").exists());
   }
 
-  /// The whole reason `decisions.tsv` exists: emptying `exclude/` is a gesture the
-  /// README promises, and an exclusion has to survive the JPEG it was made about.
-  /// The row stays put, and so does its line — byte for byte, because a record
-  /// rewritten on a run that learned nothing moves the mtime of a file sitting beside
-  /// the photos and pulls a backup across a library it had no reason to copy.
+  /// What step 2 changed about the record beside the folders. `decisions.tsv` used
+  /// to be the only place an exclusion whose JPEG had been deleted still existed,
+  /// which is why emptying `exclude/` was safe and why this file had to be there.
+  /// Now a run puts the file back, so the record is a *rendering* of a decision
+  /// rather than the last copy of one — and the test for that is that the reason
+  /// comes back unchanged out of a row that was rewritten, and the JPEG comes back
+  /// beside it.
   #[test]
-  fn an_exclusion_outlives_its_file_and_keeps_its_line() {
+  fn an_emptied_exclude_folder_rewrites_the_row_and_the_record() {
     let fx = Fixture::new("records-emptied");
     make_jpeg_sized(&fx.s.join("tiny.jpg"), 0, 40);
     let mut cfg = fx.config();
@@ -5279,14 +5625,23 @@ mod tests {
     kept(&cfg, &fx.db).unwrap();
 
     let path = record(&fx, "decisions.tsv");
-    let first = std::fs::read_to_string(&path).unwrap();
-    assert!(first.contains("tiny.jpg"));
+    let first = export::read_decisions(&path).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+      first[0].reason.as_deref(),
+      Some("too small: 40x40"),
+      "the size floor's own words, out of the row"
+    );
 
     for entry in std::fs::read_dir(&fx.x).unwrap().flatten() {
       std::fs::remove_file(entry.path()).unwrap();
     }
     let again = kept(&cfg, &fx.db).unwrap();
-    assert_eq!(again.too_small, 0, "the decision is terminal");
+    assert_eq!(
+      again.too_small, 1,
+      "the folder was refilled, by the same rule"
+    );
+    assert_eq!(listing(&fx.x).len(), 1);
 
     let row = Manifest::open(&fx.db)
       .unwrap()
@@ -5294,10 +5649,17 @@ mod tests {
       .unwrap()
       .unwrap();
     assert_eq!(row.status, Status::Excluded);
+    let after = export::read_decisions(&path).unwrap();
     assert_eq!(
-      std::fs::read_to_string(&path).unwrap(),
-      first,
-      "and the record did not move"
+      after
+        .iter()
+        .map(|l| (l.status, l.reason.clone()))
+        .collect::<Vec<_>>(),
+      first
+        .iter()
+        .map(|l| (l.status, l.reason.clone()))
+        .collect::<Vec<_>>(),
+      "and re-rendering the record out of the rewritten row says the same thing"
     );
   }
 

@@ -48,7 +48,9 @@ pub enum Status {
   Unsupported,
   /// A failure, with its text in `error`. The default, because it is the status
   /// that claims least: no folder, no placement, no judgement a later run has to
-  /// honour. Every writer sets a status explicitly; nothing relies on this.
+  /// honour, and no file of its own — a failed request is not an answer about the
+  /// photo, so it gets none. Every writer sets a status explicitly; nothing relies
+  /// on this.
   #[default]
   Error,
   /// The source is no longer under a root this run searched. A claim about the
@@ -56,8 +58,9 @@ pub enum Status {
   /// it on its own, and why a photo that comes back is not a new photo.
   Gone,
   /// The photo is out of the library, whether the model excluded it or a human
-  /// vetoed it — `decision` says which. It survives both the loss of its JPEG and
-  /// the loss of the original.
+  /// vetoed it — `decision` says which. It keeps a JPEG in `exclude/`, which is
+  /// what makes the folder the record of what is out; the original surviving or
+  /// not is a separate question.
   Excluded,
 }
 
@@ -91,12 +94,12 @@ impl Status {
   /// What a later run may not requeue and `--re-ask` may not reopen.
   ///
   /// Both duplicate statuses because a duplicate was decided by its bytes and
-  /// needs no model, and `excluded` because it is a decision about the contents
-  /// rather than about where a file happens to be — an excluded photo's JPEG may
-  /// have been deleted on purpose, and re-creating it would undo that. Everything
-  /// else is open: `placed` on `--re-ask` or a missing JPEG, `error` on a retry,
-  /// `unsupported` once the build can decode it, and `gone` the moment its source
-  /// turns up again.
+  /// needs no model. `excluded` is terminal too — a run does not reopen the
+  /// decision — but it is *not* finished: an exclusion is owed a JPEG like a
+  /// keeper is, and [`crate::pipeline::cause`] hands it back when the folder has
+  /// lost one. Everything else is open: `placed` on `--re-ask` or a missing JPEG,
+  /// `error` on a retry, `unsupported` once the build can decode it, and `gone`
+  /// the moment its source turns up again.
   ///
   /// The hand is deliberately outside this rule. Dragging a JPEG out of
   /// `exclude/` reopens it, because the folder is an answer the model was never
@@ -106,19 +109,6 @@ impl Status {
       self,
       Status::DupExact | Status::DupNear | Status::Excluded
     )
-  }
-
-  /// Whether a row with this status names a file on disk, and so can be shown
-  /// to be wrong about it. Duplicates never claim one, and a `gone` row's JPEG,
-  /// if it is still there, is a keeper whose source walked off the library
-  /// rather than a claim worth checking.
-  ///
-  /// The cascade's own `owns_no_output` is not the mirror image of this, and the
-  /// gap is deliberate: which folder an exclusion sits in is a claim `check` can
-  /// test, while an exclusion with *no* file at all is a folder somebody emptied
-  /// on purpose — and the whole point of that row is that it survives it.
-  pub fn claims_file(self) -> bool {
-    matches!(self, Status::Placed | Status::Excluded | Status::Error)
   }
 
   /// Whether a photo with this status belongs to a session. Only keepers do: a
@@ -146,7 +136,7 @@ impl Status {
   /// The statuses whose rows still describe a photo the library holds a live
   /// claim about: all seven except a `gone` row, whose whole claim is that it
   /// holds none, and an exclusion, which left the library by decision and
-  /// outlives both its JPEG and its original.
+  /// outlives the original.
   ///
   /// The one list two rules read off, because they ask the same question twice:
   /// "is this row still one of the library's photos?" is what decides whether a
@@ -217,6 +207,17 @@ impl Display for UnknownStatus {
 }
 
 impl StdError for UnknownStatus {}
+
+/// A photo a run could not decide, and the text the run said why.
+///
+/// A failure gets no folder — a refused connection is not an answer about the
+/// photo — so the row is the only record it has, and this is how it is read out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+  pub src_path: String,
+  /// The recorded reason, blank when the row has none.
+  pub reason: String,
+}
 
 /// A row this build cannot read, and what its `status` column actually says.
 ///
@@ -815,31 +816,24 @@ impl Manifest {
     Ok(())
   }
 
-  /// Record a failure for `src_path` while keeping whatever an earlier
-  /// successful run learned (hashes, probabilities). A replace would lose the
-  /// output path and orphan the file on disk — but when the caller passes a
-  /// new `out_path` (the JPEG kept in the errors folder) it takes over,
-  /// because that is the copy this photo now owns: the old path is dead, or
-  /// there would have been nothing to keep.
+  /// Record a failure for `src_path` while keeping whatever an earlier successful
+  /// run learned — hashes, probabilities, and the output path with them, so a
+  /// photo that had a JPEG keeps the row's claim to it and a later success clears
+  /// the file rather than orphaning it.
+  ///
+  /// A failure writes no file of its own, so there is no new `out_path` to take
+  /// over: the two columns a failure could move are `status` and `error`.
   pub fn mark_error(&self, r: &Record) -> Result<()> {
     let conn = self.conn();
-    // The size travels with the output path and nowhere else: a failure that kept a
-    // new copy moves both numbers, and a failure that left the previous output alone
-    // keeps the pair the last good pass wrote. `None` here is not "zero bytes" — it
-    // is the `COALESCE` below saying *this row's file has not changed*.
-    let bytes = r.out_path.is_some().then_some(r.out_bytes);
     let updated = conn.execute(
-            "UPDATE photos SET status = ?1, size = ?2, mtime_ns = ?3, error = ?4, ingested_at = ?5, \
-             out_path = COALESCE(?6, out_path), out_bytes = COALESCE(?7, out_bytes) \
-             WHERE src_path = ?8",
+            "UPDATE photos SET status = ?1, size = ?2, mtime_ns = ?3, error = ?4, ingested_at = ?5 \
+             WHERE src_path = ?6",
             params![
                 Status::Error.as_str(),
                 &r.size,
                 &r.mtime_ns,
                 &r.error,
                 naming::now_secs(),
-                &r.out_path,
-                &bytes,
                 &r.src_path,
             ],
         )?;
@@ -1050,8 +1044,8 @@ impl Manifest {
   ///
   /// These are the two states v3 step 6 cannot re-derive from a JPEG. A keeper's whole
   /// record is inside its file; an exclusion's is the decision plus the reason, and
-  /// an error's is the error text — neither of which survives its JPEG being emptied
-  /// out of `exclude/`, or never having been written at all. Duplicates are left out
+  /// an error's is the error text — and neither the reason nor the text is in a JPEG,
+  /// while a failure writes no file to look in at all. Duplicates are left out
   /// on purpose: they self-heal through the cluster pass, which names every folded
   /// source in the keeper that stands for it. `unsupported` is left out for the same
   /// reason with a different mechanism: the row says what this *binary* cannot read,
@@ -1161,6 +1155,28 @@ impl Manifest {
       |r| r.get(0),
     )?;
     Ok(n as usize)
+  }
+
+  /// Every photo a run could not decide, with the reason it left behind.
+  ///
+  /// A failure has no folder, so this is the only place one can be read: the
+  /// source is untouched and always openable, the reason lives here and nowhere
+  /// else. Ordered by `src_path` so two runs over an unchanged library print the
+  /// same list — the same reason `decisions` sorts.
+  pub fn failures(&self) -> Result<Vec<Failure>> {
+    let conn = self.conn();
+    let mut stmt = conn.prepare(
+      "SELECT src_path, error FROM photos WHERE status = ?1 \
+        ORDER BY src_path",
+    )?;
+    let rows =
+      stmt.query_map(params![Status::Error.as_str()], |r| {
+        Ok(Failure {
+          src_path: r.get(0)?,
+          reason: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        })
+      })?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
   }
 
   /// Every row whose `status` column holds something this build has no name
@@ -2630,23 +2646,37 @@ mod tests {
     assert_eq!(r.sha256.as_deref(), Some("deadbeef"));
     assert_eq!(r.phash.as_deref(), Some("a1b2c3d4e5f60708"));
 
-    // A kept JPEG in the errors folder takes over. The old output is gone
-    // (that is why this photo was being reprocessed), so the row has to
-    // point at the copy or the next attempt cannot clean it up.
-    let mut failed = rec("/a.jpg", Status::Error);
-    failed.out_path =
-      Some("/out/errors/20240714-143022_a1b2c3d4.jpg".into());
-    m.mark_error(&failed).unwrap();
-    assert_eq!(
-      m.get("/a.jpg").unwrap().unwrap().out_path.as_deref(),
-      Some("/out/errors/20240714-143022_a1b2c3d4.jpg")
-    );
-
     // A brand-new path with no row gets the failure inserted instead.
     m.mark_error(&rec("/brand-new.jpg", Status::Error)).unwrap();
     assert_eq!(
       m.get("/brand-new.jpg").unwrap().unwrap().status,
       Status::Error
+    );
+  }
+
+  /// A failure has no folder, so the listing is the whole of how one can be read.
+  #[test]
+  fn failures_are_listed_with_their_reasons() {
+    let m = mem();
+    let mut failed = rec("/b.jpg", Status::Error);
+    failed.error = Some("the model refused this photo".into());
+    m.mark_error(&failed).unwrap();
+    m.mark_error(&rec("/a.jpg", Status::Error)).unwrap();
+    m.upsert(&rec("/c.jpg", Status::Placed)).unwrap();
+
+    assert_eq!(
+      m.failures().unwrap(),
+      vec![
+        Failure {
+          src_path: "/a.jpg".into(),
+          reason: String::new(),
+        },
+        Failure {
+          src_path: "/b.jpg".into(),
+          reason: "the model refused this photo".into(),
+        },
+      ],
+      "every failure, in path order, and no keeper"
     );
   }
 

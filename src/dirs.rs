@@ -1,12 +1,16 @@
-//! Where the three folders are.
+//! Where the two folders are.
 //!
-//! `final/`, `exclude/` and the optional `errors/` *are* the library: a photo's
-//! folder is the human's answer about it, and the two records beside them live in
-//! one of their parents. This module resolves `[paths]` to those folders, creates
-//! them, clears what a killed run left in them, and says where a given filename
-//! stands. It reads nothing about a photo: [`crate::audit`] asks the folders what
-//! they say, [`crate::pipeline`] puts files in them, [`crate::rebuild`] reads them
-//! back whole.
+//! `final/` and `exclude/` *are* the library: a photo's folder is the human's answer
+//! about it, and the two records beside them live in one of their parents. This
+//! module resolves `[paths]` to those folders, creates them, clears what a killed run
+//! left in them, and says where a given filename stands. It reads nothing about a
+//! photo: [`crate::audit`] asks the folders what they say, [`crate::pipeline`] puts
+//! files in them, [`crate::rebuild`] reads them back whole.
+//!
+//! **Two folders, because there are two answers and nothing in between.** A failure
+//! is not one of them: it is not an answer about the photo, so it gets no folder —
+//! the source is untouched, the reason is in the row, and the next run's audit finds
+//! no file for it and re-attempts, which is the retry for free.
 //!
 //! **The tangle this module unties.** `pipeline::ingest` asks
 //! [`crate::rebuild::index`] for a dedup index built out of the files
@@ -29,11 +33,9 @@ use std::path::{Path, PathBuf};
 /// mechanical and lives here ([`Folder::status`]); the `decision` it turns back
 /// into needs the photo's own history and lives in [`crate::audit::decision_in`].
 ///
-/// `errors/` is deliberately not one of these: a photo in it is not an answer
-/// about the photo, it is a failure awaiting a retry, and `audit` must not read a
-/// gesture into it. `rebuild` reads that folder anyway — an errored photo's JPEG is
-/// stamped, so its identity and hashes are recoverable even when its decision is
-/// not — and says so with its own kind.
+/// There is no third folder, and a failure is the reason there is no third folder: a
+/// photo that could not be asked about has no answer to file, so it has no place to
+/// stand, and the run that finds its target missing asks again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Folder {
   Final,
@@ -51,20 +53,36 @@ impl Folder {
       Folder::Exclude => Status::Excluded,
     }
   }
+
+  /// The other direction: which folder a row's status says its file belongs in,
+  /// for the statuses that name a folder at all.
+  ///
+  /// The one spelling of "this row is a folder's row" — the pair of statuses here
+  /// is exactly what [`Folder::status`] produces and nothing else, and the test
+  /// [`crate::dirs::tests`] holds that down. It answers two questions that have to
+  /// agree by construction: whether `check` may show a row to be wrong about its
+  /// file, and where a JPEG goes when a run is re-rendering a decision rather than
+  /// making one. A duplicate, a failure and a retired row have no folder, so they
+  /// have no placement to be told about and no file to be missing.
+  pub(crate) fn of_status(status: Status) -> Option<Folder> {
+    match status {
+      Status::Placed => Some(Folder::Final),
+      Status::Excluded => Some(Folder::Exclude),
+      _ => None,
+    }
+  }
 }
 
 /// The output folders, spelled the way rows record them.
 ///
-/// Shared with [`crate::rebuild`], which reads the same two folders plus
-/// `errors/` and needs the same canonical spelling the rows use: two resolvers of
-/// `[paths]` would disagree about where the library is, and a rebuild that reads a
-/// different folder than an ingest writes is a rebuild that reports an empty library.
+/// Shared with [`crate::rebuild`], which reads the same two folders and needs the
+/// same canonical spelling the rows use: two resolvers of `[paths]` would disagree
+/// about where the library is, and a rebuild that reads a different folder than an
+/// ingest writes is a rebuild that reports an empty library.
 pub struct Dirs {
   pub final_dir: PathBuf,
   /// Where excluded photos live, whoever excluded them.
   pub exclude_dir: PathBuf,
-  /// Absent when `[paths].errors` is unset: failures then leave no file.
-  pub errors_dir: Option<PathBuf>,
 }
 
 impl Dirs {
@@ -81,7 +99,6 @@ impl Dirs {
     Ok(Self {
       final_dir: canonical(final_dir),
       exclude_dir: canonical(exclude_dir),
-      errors_dir: cfg.paths.errors.as_deref().map(canonical),
     })
   }
 
@@ -90,30 +107,17 @@ impl Dirs {
   /// The folder *names* still come from config where config has them, so a
   /// library whose keeper folder is called `keepers` rebuilds from a backup the
   /// way it ingests normally. What `--from` changes is the prefix, not the layout.
-  ///
-  /// `errors/` joins the sweep only when it is actually there. [`resolve`] reads
-  /// whether to have one at all from `[paths].errors`; a re-rooted library has no
-  /// setting to consult about a folder that may or may not have been backed up,
-  /// and a missing one is a library that never had it rather than an error.
   pub fn from_root(root: &Path, cfg: &Config) -> Self {
     let pick = |configured: Option<&Path>, default: &str| {
       let name = configured
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| default.to_string());
-      root.join(name)
+      canonical(&root.join(name))
     };
-    let errors = pick(cfg.paths.errors.as_deref(), "errors");
     Self {
-      final_dir: canonical(&pick(
-        cfg.paths.final_dir.as_deref(),
-        "final",
-      )),
-      exclude_dir: canonical(&pick(
-        cfg.paths.exclude.as_deref(),
-        "exclude",
-      )),
-      errors_dir: errors.exists().then(|| canonical(&errors)),
+      final_dir: pick(cfg.paths.final_dir.as_deref(), "final"),
+      exclude_dir: pick(cfg.paths.exclude.as_deref(), "exclude"),
     }
   }
 
@@ -130,22 +134,13 @@ impl Dirs {
     Ok(Self {
       final_dir: canonical(&self.final_dir),
       exclude_dir: canonical(&self.exclude_dir),
-      errors_dir: self.errors_dir.as_deref().map(canonical),
     })
   }
 
-  /// Every folder config names, including the optional errors folder. What
-  /// `rebuild` reads, and what a run creates, sweeps, and audits for orphans.
-  ///
-  /// The order is [`Dirs::answers`]' plus `errors/` last, and nothing leans on it:
-  /// the two callers create folders and collect orphans, both of which sort or
-  /// ignore the sequence. What matters is that this is the same two folders, plus
-  /// the one that holds no answer.
+  /// Every folder the library has. What a run creates, sweeps, and audits for
+  /// orphans.
   pub fn present(&self) -> impl Iterator<Item = &Path> {
-    self
-      .answers()
-      .map(|(_, dir)| dir)
-      .chain(self.errors_dir.as_deref())
+    self.answers().map(|(_, dir)| dir)
   }
 
   /// Where `name` lives now, if anywhere.
@@ -164,10 +159,9 @@ impl Dirs {
   ///
   /// A name really can be in both — a hand drags a keeper into `exclude/` and a
   /// stale copy survives where the run left it — and then the answer is the
-  /// exclusion, because exclusion is the only folder someone empties on purpose.
-  /// That is a rule, so it is written here once, for [`Dirs::locate`] and
-  /// [`Dirs::present`]; `errors/` is absent because it holds no answer. See
-  /// [`Folder`].
+  /// exclusion, because a veto is the deliberate act of the two and the file left in
+  /// `final/` is the one that did not move. That is a rule, so it is written here
+  /// once, for [`Dirs::locate`] and [`Dirs::present`]. See [`Folder`].
   pub fn answers(&self) -> impl Iterator<Item = (Folder, &Path)> {
     [Folder::Exclude, Folder::Final]
       .into_iter()
@@ -185,9 +179,9 @@ impl Dirs {
   /// Where a library's two records live: the parent of `exclude/`, whoever
   /// spelled the path.
   ///
-  /// `exclude/`'s parent is the right one of the two — it is the folder whose
-  /// contents get deleted on purpose, and the records' whole job is to outlive
-  /// them; see [`crate::export`].
+  /// `exclude/`'s parent is one of the two library roots, and the records belong
+  /// with the library rather than inside either folder of it; see
+  /// [`crate::export`].
   ///
   /// **One function because two spellings of this rule are a quiet data-loss
   /// bug.** The command that renders the records and the one that reads them back
@@ -293,7 +287,6 @@ mod tests {
         sources: vec![],
         final_dir: Some(root.join("final")),
         exclude: Some(exclude.clone()),
-        errors: None,
       },
       ..Default::default()
     };
@@ -316,22 +309,19 @@ mod tests {
     assert_eq!(rooted, root);
   }
 
-  /// `--from` re-roots the three folders and nothing else: the names stay the
-  /// operator's, the errors folder appears only when it exists.
+  /// `--from` re-roots the two folders and nothing else: the names stay the
+  /// operator's.
   #[test]
   fn a_rooted_library_keeps_the_configured_names() {
     let tmp = TempDir::new("rooted");
     let root = &tmp.0;
     let keepers = root.join("keepers");
-    let broken = root.join("broken");
     std::fs::create_dir_all(&keepers).unwrap();
-    std::fs::create_dir_all(&broken).unwrap();
     let cfg = Config {
       paths: Paths {
         sources: vec![],
         final_dir: Some(PathBuf::from("/live/keepers")),
         exclude: Some(PathBuf::from("/live/exclude")),
-        errors: Some(PathBuf::from("/live/broken")),
       },
       ..Default::default()
     };
@@ -339,21 +329,7 @@ mod tests {
     let dirs = Dirs::from_root(root, &cfg);
     assert_eq!(dirs.final_dir, keepers);
     assert_eq!(dirs.exclude_dir, root.join("exclude"));
-    assert_eq!(
-      dirs.errors_dir.as_deref(),
-      Some(broken.as_path()),
-      "a backup that has the errors folder is swept for it"
-    );
-    assert_eq!(dirs.present().count(), 3);
-
-    // A backup with no errors folder is a library that never had one, not a
-    // missing sweep.
-    std::fs::remove_dir_all(&broken).unwrap();
-    assert_eq!(
-      Dirs::from_root(root, &cfg).errors_dir,
-      None,
-      "`--from` has no `[paths].errors` to consult"
-    );
+    assert_eq!(dirs.present().count(), 2);
   }
 
   /// The order [`Dirs::answers`] asks the folders in *is* the audit's precedence
@@ -367,7 +343,6 @@ mod tests {
     let dirs = Dirs {
       final_dir: tmp.0.join("final"),
       exclude_dir: tmp.0.join("exclude"),
-      errors_dir: None,
     };
     for dir in dirs.present() {
       std::fs::create_dir_all(dir).unwrap();
@@ -412,6 +387,36 @@ mod tests {
   fn a_folder_is_one_status() {
     assert_eq!(Folder::Final.status(), Status::Placed);
     assert_eq!(Folder::Exclude.status(), Status::Excluded);
+  }
+
+  /// `of_status` is the exact inverse of `status`, and that is the whole rule the
+  /// audit and the re-render both rest on: **two statuses name a folder, and a row
+  /// that names one owes it a file.**
+  ///
+  /// Worth a test of its own because the two directions are asked different
+  /// questions by different modules — `check` only ever asks whether a row may be
+  /// shown to be wrong about its file, and `process_one` only ever asks where a
+  /// refilled JPEG goes — and an answer that drifted between them would either
+  /// invent a placement for a duplicate or leave an exclusion unreported.
+  #[test]
+  fn exactly_two_statuses_name_a_folder() {
+    for folder in [Folder::Final, Folder::Exclude] {
+      assert_eq!(
+        Folder::of_status(folder.status()),
+        Some(folder),
+        "a folder's status leads back to the folder"
+      );
+    }
+    let nameless: Vec<&str> = Status::ALL
+      .iter()
+      .filter(|s| Folder::of_status(**s).is_none())
+      .map(|s| s.as_str())
+      .collect();
+    assert_eq!(
+      nameless,
+      ["dup_exact", "dup_near", "unsupported", "error", "gone"],
+      "the five statuses with no folder are the five with no file of their own"
+    );
   }
 
   #[test]

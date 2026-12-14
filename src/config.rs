@@ -19,8 +19,11 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 #                                          # Several roots are one library: a photo
 #                                          # found under two of them dedupes like any copy.
 # final  = "/mnt/usb/photos/final"       # keepers, one flat folder
-# exclude = "/mnt/usb/photos/exclude"    # out of the library: the model's no, or yours
-# errors = "/mnt/usb/photos/errors"      # converted copies of photos that failed; optional
+# exclude = "/mnt/usb/photos/exclude"    # out of the library: the model's no, or yours.
+#                                         # Every exclusion keeps a JPEG here: the folder
+#                                         # is the record of what is out. Space is
+#                                         # reclaimed by deleting the source, which this
+#                                         # tool never touches.
 
 [model]
 # url = "http://192.0.2.50:8080"       # llama-server base URL; a trailing /v1 is tolerated.
@@ -132,8 +135,11 @@ pub struct Paths {
   pub final_dir: Option<PathBuf>,
   /// Where photos that are out of the library live: the model's exclusions,
   /// sure and unsure alike, and the ones a human vetoed. The manifest's
-  /// `decision` records which of the two it was. Required, because the tool
-  /// writes here, unlike `errors`.
+  /// `decision` records which of the two it was.
+  ///
+  /// Every exclusion keeps a JPEG here, which makes the folder the record of what is
+  /// out rather than a to-do list — [why](../docs/design.md#why-a-missing-file-is-made-in-either-folder)
+  /// spells the rule and what reclaims the space.
   ///
   /// Accepts the old `reject` key, which named the folder when only a human
   /// could put things in it. There is no alias for `review`, and that is
@@ -143,10 +149,6 @@ pub struct Paths {
   /// which is the same rule that catches `sourse`.
   #[serde(alias = "reject")]
   pub exclude: Option<PathBuf>,
-  /// JPEGs of photos that failed, kept so a human can see what broke. Unlike
-  /// the other paths this one is optional: without it a failure leaves only a
-  /// manifest row.
-  pub errors: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -552,7 +554,6 @@ mod tests {
             sources = ["/a", "/a2"]
             final = "/b/final"
             exclude = "/b/exclude"
-            errors = "/b/errors"
             [model]
             url = "http://host:8080"
             name = "q8-alias"
@@ -580,7 +581,6 @@ mod tests {
     );
     assert_eq!(c.paths.final_dir.unwrap(), PathBuf::from("/b/final"));
     assert_eq!(c.paths.exclude.unwrap(), PathBuf::from("/b/exclude"));
-    assert_eq!(c.paths.errors.unwrap(), PathBuf::from("/b/errors"));
     assert_eq!(c.model.url.unwrap(), "http://host:8080");
     assert_eq!(c.model.name, "q8-alias");
     assert_eq!(c.dedup.near, NearPolicy::Keep);

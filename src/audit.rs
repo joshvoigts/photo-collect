@@ -107,10 +107,28 @@ impl Move {
 #[derive(Debug, Default)]
 pub struct Audit {
   pub moves: Vec<Move>,
-  /// Placed rows whose JPEG is in no folder; the next ingest re-creates them.
+  /// Rows that claim a folder and whose JPEG is standing in neither; the next
+  /// ingest re-creates them. Both folders are included because both are records:
+  /// a missing exclusion is a missing target, not a folder somebody emptied.
   pub missing: Vec<String>,
   /// Files in the output folders with no row behind them.
   pub orphans: Vec<PathBuf>,
+  /// A failed run's photo whose JPEG is still standing in a folder: the source path,
+  /// and the folder it is standing in.
+  ///
+  /// `mark_error` records the failure and moves nothing else, so a `--re-ask` that
+  /// could not reach the model leaves the JPEG a successful run placed years ago
+  /// sitting in `final/` under a row that calls the photo unfinished. Nothing merges
+  /// those and nothing should: a run that failed to ask must not re-decide the photo,
+  /// and the failure has to stay a to-do item. But `ls` says keeper, the row says
+  /// failure, and `check` — the command whose whole job is where those two disagree —
+  /// reporting *nothing* would be reporting an agreement it never looked for.
+  ///
+  /// `error` is the only status that can reach this, and `gone` is deliberately not
+  /// in it: a retired row's JPEG is a keeper whose source walked off the share, which
+  /// is a pair that adds up, and reading it as a finding would print one line per
+  /// photo on an unmounted drive.
+  pub unfiled: Vec<(String, Folder)>,
 }
 
 impl Audit {
@@ -118,6 +136,7 @@ impl Audit {
     self.moves.is_empty()
       && self.missing.is_empty()
       && self.orphans.is_empty()
+      && self.unfiled.is_empty()
   }
 
   pub fn count(&self, kind: MoveKind) -> usize {
@@ -264,14 +283,12 @@ impl Origins {
 ///
 /// A disagreement needs two claims, so a field present on one side only is never
 /// one: an undersized photo carries no `phash` on either side, a file written in
-/// `none` mode says nothing about where it came from, and — the case that decides
-/// this — the row `mark_error` writes for a photo that has never been placed
-/// records the failure and no hashes at all, while the JPEG it leaves in
-/// `errors/` is stamped with both on purpose, so a failed run's photos stay
-/// recognisable without a source tree. Reading the missing column as a
-/// contradiction would report every photo a down model server touched as a keeper
-/// swapped out from under its row, which is the one finding `check` must never
-/// manufacture: it is what teaches an operator to ignore the audit.
+/// `none` mode says nothing about where it came from, and a row whose `format` this
+/// build cannot read has a packet full of hashes and no hashes on the row to compare
+/// them with. Reading an absent column as a contradiction is how `check` ends up
+/// reporting ten thousand keepers as swapped out from under their rows, which is the
+/// one finding this command must never manufacture: it is what teaches an operator to
+/// ignore the audit.
 fn disagrees(
   prov: &provenance::Provenance,
   row: &Record,
@@ -387,20 +404,30 @@ pub(crate) fn audit(
     else {
       continue;
     };
-    // Every claimed name counts as known, whatever the row's status, so a
-    // row that points at `errors/` does not report its own file as stray.
+    // Every claimed name counts as known, whatever the row's status: a failed
+    // rerun keeps the output path an earlier success left, and that file is
+    // accounted for even though the row no longer claims a folder.
     known.insert(name.clone());
-    // Only placed and excluded rows have a folder-decided state. An error
-    // row's copy is wherever the failure left it, which is already right.
-    if !matches!(r.status, Status::Placed | Status::Excluded) {
-      continue;
-    }
     let Some((folder, path)) = dirs.locate(&name) else {
-      if r.status == Status::Placed {
+      // Only a row that names a folder can be missing the file it names.
+      if Folder::of_status(r.status).is_some() {
+        // Both folders are records, so a row that claims one and has no file in
+        // either is owed a target — an exclusion as much as a keeper.
         audit.missing.push(r.src_path.clone());
       }
       continue;
     };
+    // Only a folder's row has a folder-decided state, so only one can be out of step
+    // with where its file is standing.
+    if Folder::of_status(r.status).is_none() {
+      // A failed rerun keeps both the JPEG an earlier success placed and the row's
+      // claim to it, so the file sits in a folder its row no longer names. Said out
+      // loud, and settled by nothing here: see [`Audit::unfiled`].
+      if r.status == Status::Error {
+        audit.unfiled.push((r.src_path.clone(), folder));
+      }
+      continue;
+    }
     let out_path = path.to_string_lossy().into_owned();
     let status = folder.status();
     // A folder says something the manifest does not already know only when the
@@ -460,7 +487,7 @@ fn verify(
   let rows: Vec<Record> = manifest
     .outputs()?
     .into_iter()
-    .filter(|r| r.status.claims_file())
+    .filter(|r| Folder::of_status(r.status).is_some())
     .filter(|r| {
       r.out_path.as_deref().is_some_and(|p| Path::new(p).exists())
     })

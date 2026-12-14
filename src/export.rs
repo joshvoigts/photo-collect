@@ -954,8 +954,8 @@ mod tests {
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
-  /// An unreadable file counts as not saying it, so a deleted record comes back —
-  /// which is the whole reason `exclude/` can still be emptied.
+  /// An unreadable file counts as not saying it, so a deleted record comes back
+  /// rather than staying gone.
   #[test]
   fn a_missing_file_is_written() {
     let dir = std::env::temp_dir()
@@ -1076,8 +1076,8 @@ mod tests {
   }
 
   /// The record reads back as the rows it was rendered from — which is the whole
-  /// claim that a rendering is a *record*, and the only way `rebuild` can restore an
-  /// exclusion whose JPEG was emptied out of `exclude/`.
+  /// claim that a rendering is a *record*, and the only way `rebuild` can restore a
+  /// row that has no JPEG of its own to be read out of.
   ///
   /// Written through the renderer rather than typed out by hand, because a round trip
   /// against a literal would stay green while the two drifted apart.
@@ -1179,10 +1179,11 @@ mod tests {
   /// A record line whose status nobody can name fails the read rather than
   /// skipping itself.
   ///
-  /// `decisions.tsv` is the only copy of an exclusion whose JPEG has since been
-  /// emptied out of `exclude/`, so a line dropped for convenience is a decision
-  /// lost while `rebuild` prints a cheerful count — the failure mode this file
-  /// exists to avoid, and the reason the reader is allowed to be strict.
+  /// `decisions.tsv` is the only copy of a row that has no JPEG to be read out of
+  /// — a failure wrote no file, so nothing in either folder speaks for it — and a
+  /// line dropped for convenience is a decision lost while `rebuild` prints a
+  /// cheerful count. That is the failure mode this file exists to avoid, and the
+  /// reason the reader is allowed to be strict.
   #[test]
   fn a_record_line_with_an_unknown_status_refuses_to_be_read() {
     let dir = Scratch::new("bad-status");

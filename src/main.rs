@@ -55,12 +55,9 @@ enum Cmd {
     final_dir: Option<PathBuf>,
     /// Folder for photos that are out of the library: the model's
     /// exclusions, sure and unsure alike, plus any photo you move there
-    /// yourself
+    /// yourself. Every exclusion keeps a JPEG here
     #[arg(long)]
     exclude: Option<PathBuf>,
-    /// Folder for converted copies of photos that failed; optional
-    #[arg(long)]
-    errors: Option<PathBuf>,
     /// llama-server base URL running d1-2B
     #[arg(long)]
     server: Option<String>,
@@ -132,7 +129,7 @@ enum Cmd {
   /// digest in the library, which is the one outcome this command is forbidden.
   Rebuild {
     /// Rebuild the library at this folder instead of at `[paths]`: a restored backup,
-    /// or a drive mounted somewhere else. Reads `final/`, `exclude/` and `errors/`
+    /// or a drive mounted somewhere else. Reads `final/` and `exclude/`
     /// beneath it, under the names `[paths]` gives them, plus the two records beside
     /// `exclude/`.
     #[arg(long)]
@@ -231,7 +228,6 @@ fn main() -> Result<()> {
       source,
       final_dir,
       exclude,
-      errors,
       server,
       model,
       identity,
@@ -252,9 +248,6 @@ fn main() -> Result<()> {
       }
       if exclude.is_some() {
         cfg.paths.exclude = exclude;
-      }
-      if errors.is_some() {
-        cfg.paths.errors = errors;
       }
       if server.is_some() {
         cfg.model.url = server;
@@ -327,6 +320,14 @@ fn main() -> Result<()> {
       for path in &report.audit.orphans {
         println!("{:<11} {}", "orphan", path.display());
       }
+      for (src, folder) in &report.audit.unfiled {
+        println!(
+          "{:<11} {} (the file says {}, the row calls it unfinished)",
+          "unfiled",
+          src,
+          folder.status().as_str()
+        );
+      }
       for swap in &report.origins.swaps {
         let fields = swap
           .fields
@@ -363,10 +364,11 @@ fn main() -> Result<()> {
       } else {
         println!(
           "\n{} moves to apply · {} files to re-create · {} orphans · {} \
-           swapped · {} unstamped · {} unreadable · {} unread rows",
+           unfiled · {} swapped · {} unstamped · {} unreadable · {} unread rows",
           report.audit.moves.len(),
           report.audit.missing.len(),
           report.audit.orphans.len(),
+          report.audit.unfiled.len(),
           report.origins.swaps.len(),
           report.origins.unstamped.len(),
           report.origins.unreadable.len(),
@@ -377,7 +379,15 @@ fn main() -> Result<()> {
         // remedies for a provenance-only finding would send the operator to the
         // wrong one.
         if !report.audit.is_empty() {
-          println!("run `photo-collect ingest` to apply the moves and re-create the files");
+          // `--retry-errors` is named here because of `unfiled` in particular: an
+          // ordinary run prints `nothing to do` about a photo whose row already
+          // records a failure, so the one finding on this list that a bare `ingest`
+          // walks past is the one the operator would otherwise chase by hand.
+          println!(
+            "run `photo-collect ingest` to apply the moves and re-create the \
+             files; add --retry-errors to ask again about the ones whose rows \
+             call them unfinished"
+          );
         }
         if !report.origins.swaps.is_empty()
           || !report.origins.unstamped.is_empty()
@@ -515,6 +525,31 @@ fn main() -> Result<()> {
         s.placed_out_bytes as f64 / (1024.0 * 1024.0),
         s.placed_source_bytes as f64 / (1024.0 * 1024.0),
       );
+      // **A failure has no folder, so this is the only place one can be read.**
+      // Nothing was written for the photo and its source is untouched, which is
+      // what makes the row the whole record and the reason on it the thing an
+      // operator acts on. Capped because a library whose model was down for a
+      // week has thousands, and the point of the listing is the *reasons*, not a
+      // scroll — open the original, fix the server, run again.
+      const SHOWN: usize = 10;
+      let failures = m.failures()?;
+      if !failures.is_empty() {
+        println!("failures: {}", failures.len());
+        for failure in failures.iter().take(SHOWN) {
+          let why = if failure.reason.is_empty() {
+            "no reason recorded"
+          } else {
+            failure.reason.as_str()
+          };
+          println!("  {}: {}", failure.src_path, why);
+        }
+        if failures.len() > SHOWN {
+          println!(
+            "  … and {} more, listed in path order",
+            failures.len() - SHOWN
+          );
+        }
+      }
       // Only once the pass has started. Before `--describe` has ever run, `0 of
       // 33480` would read like a broken run rather than like a step nobody has
       // taken yet, and `--describe` is opt-in because of what it costs.

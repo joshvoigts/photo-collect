@@ -33,6 +33,7 @@
 //! hash, with no encode and no model call. That is the difference between a cache and
 //! a record, and it is why giving a name up is a degradation rather than a hole.
 
+use crate::dirs::Folder;
 use crate::manifest::{ClusterRow, Manifest, Status};
 use crate::provenance::{self, Identity, IdentityForm, Reading};
 use anyhow::Result;
@@ -308,14 +309,14 @@ enum Dest<'a> {
 /// nothing re-points them and the manifest goes on saying a photo is somebody's
 /// duplicate long after that somebody stopped having a file.
 ///
-/// So a keeper is asked of the disk rather than of a column: a `placed` or `excluded`
-/// row whose output is actually there. `error` is deliberately out — a row whose file
-/// is a copy in `errors/` is a failure awaiting a retry, not somebody standing behind
-/// a list of names.
+/// So a keeper is asked of the disk rather than of a column: a row that names a
+/// folder — `placed` or `excluded` — and has that folder's file actually there. Using
+/// [`Folder::of_status`] rather than a `matches!` of its own is the point: "owns a
+/// folder" and "can stand behind a list of names" are the same question, and a third
+/// spelling of it is a third answer waiting to disagree.
 fn is_keeper(row: Option<&ClusterRow>) -> bool {
   let Some(row) = row else { return false };
-  let chosen =
-    matches!(row.status, Status::Placed | Status::Excluded);
+  let chosen = Folder::of_status(row.status).is_some();
   chosen
     && row
       .out_path
@@ -990,8 +991,8 @@ mod tests {
     );
   }
 
-  /// An errored keeper's file is a failure awaiting a retry, not somebody standing
-  /// behind a list of names: reported, and nothing written into `errors/`.
+  /// A failure is not somebody standing behind a list of names: it owns no folder and
+  /// wrote no file, so the cluster reports the pair as ownerless and writes nothing.
   #[test]
   fn an_error_row_holds_no_cluster() {
     let lib = Lib::new("errored");

@@ -4,9 +4,8 @@
 //! and writes a fresh manifest. It decides nothing and it is not a run: no photo is
 //! placed, no JPEG is written, no model is asked anything.
 //!
-//! What it cannot recover and says so about, why `errors/` is read but not
-//! believed, and why the path salt is inherited rather than minted:
-//! [docs/internals.md](../docs/internals.md#rebuild).
+//! What it cannot recover and says so about, and why the path salt is inherited
+//! rather than minted: [docs/internals.md](../docs/internals.md#rebuild).
 
 use crate::audit::decision_in;
 use crate::cluster;
@@ -28,71 +27,32 @@ struct Found {
   /// The JPEG this came out of, which becomes the row's `out_path`.
   out: PathBuf,
   /// Which folder it was in: the whole of the row's status.
-  origin: Origin,
+  folder: Folder,
   prov: provenance::Provenance,
 }
 
-/// Which folder a JPEG was read out of, and so what its row's status is.
+/// What the folder a photo was read out of says its decision is, given what the
+/// answers in its packet classified as.
 ///
-/// Two of the three are a [`Folder`], so their meaning is the audit's and cannot
-/// drift from it — see [`crate::audit::decision_in`]. The third is here because a
-/// rebuild sweeps `errors/` too, and that folder is not an answer about the photo
-/// standing in it.
+/// [`crate::audit::decision_in`] is the rule, so a rebuild and a folder sweep
+/// cannot disagree about what a folder means: the queue was the one folder whose
+/// meaning changed depending on which of them was asking, and there is one reading
+/// left.
 ///
-/// **`errors/` is the one folder whose file says more than its row does, and the row
-/// stays as it is.** The copy in there is stamped, so a human can open the photo the
-/// server choked on and know where it came from, and so `check` can still ask it about
-/// itself. None of that goes onto the row: a failure records the failure. It is not
-/// caution about a half-read file — a row with a content hash enters the dedup index at
-/// the next `load_hashes`, and a photo that was never kept must not start answering for
-/// other people's bytes: `process_file` gives back its index claim for exactly that
-/// reason, and a rebuild that quietly wrote the hash in would hand it back one database
-/// swap later, under a library that now files a burst's remaining frames `dup_exact` of
-/// a failure. Reproducing the row the failed run would have written is the whole job
-/// here; improving on it in a way that changes what the library does next is not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Origin {
-  /// One of the two folders that hold an answer about a photo.
-  Folder(Folder),
-  /// `errors/`: a failure awaiting a retry, and the one folder this module reads
-  /// that the audit refuses to see a gesture in.
-  Errors,
-}
-
-impl Origin {
-  fn status(self) -> Status {
-    match self {
-      Origin::Folder(folder) => folder.status(),
-      // A failure supersedes whatever state the photo was in, and nothing in a
-      // JPEG says which one that was. `error` holds the reason.
-      Origin::Errors => Status::Error,
-    }
-  }
-
-  /// What the folder a photo is standing in says its decision is, given what the
-  /// answers in its packet classified as.
-  ///
-  /// [`crate::audit::decision_in`] is the rule, and a rebuild now reads it with
-  /// exactly the same answer the audit does: the queue was the one folder whose
-  /// meaning changed depending on which of them was asking.
-  ///
-  /// What is *not* a parameter anywhere, in either reader: deriving the decision
-  /// from the answers instead of from the folder. That is not a cosmetic
-  /// difference — it rewrites every hand overrule in a library back into the
-  /// model's own opinion: a receipt somebody rescued into `final/` comes back as a
-  /// keeper the model wanted excluded, which is (i) the one signal `--re-ask`
-  /// counts and warns about before overwriting a person's work, (ii) the
-  /// difference between `exclude(blur)` and `keep by hand` in the record beside the
-  /// folder, and (iii) a keeper that drops out of the caption queue, whose `alt` is
-  /// then sitting on a row nothing describes any more. A recovery is not allowed to
-  /// edit the decisions it was sent to preserve.
-  fn decision(self, said: Option<Decision>) -> Option<String> {
-    // `errors/` is not a folder with a meaning; see the type's own note.
-    let Origin::Folder(folder) = self else {
-      return None;
-    };
-    decision_in(folder, said.map(|decision| decision.as_str()))
-  }
+/// What is *not* a parameter anywhere, in either reader: deriving the decision
+/// from the answers instead of from the folder. That is not a cosmetic difference —
+/// it rewrites every hand overrule in a library back into the model's own opinion: a
+/// receipt somebody rescued into `final/` comes back as a keeper the model wanted
+/// excluded, which is (i) the one signal `--re-ask` counts and warns about before
+/// overwriting a person's work, (ii) the difference between `exclude(blur)` and
+/// `keep by hand` in the record beside the folder, and (iii) a keeper that drops out
+/// of the caption queue, whose `alt` is then sitting on a row nothing describes any
+/// more. A recovery is not allowed to edit the decisions it was sent to preserve.
+fn decision_said(
+  folder: Folder,
+  said: Option<Decision>,
+) -> Option<String> {
+  decision_in(folder, said.map(|decision| decision.as_str()))
 }
 
 /// What one rebuild did.
@@ -250,9 +210,9 @@ pub fn run(
     // Counted *after* the insert, here and in the residue loop: the report prints
     // what the rebuilt library carries, not what the files and the record were
     // handed. A photo refused a row is reported where it was refused, and the
-    // keepers, excluded and errored counts already follow this rule by being taken
-    // off the folder a written row came from. `labels` at the end of `run` is the
-    // same decision.
+    // keepers and excluded counts already follow this rule by being taken off the
+    // folder a written row came from. `labels` at the end of `run` is the same
+    // decision.
     report.unnamed += usize::from(unnamed);
     if let Some(sha) = found.prov.sha256.as_deref() {
       shas.insert(sha.to_string());
@@ -260,12 +220,11 @@ pub fn run(
     let error = reasons.get(&src).map(String::as_str);
     let record = row(found, &src, error, cfg);
     // Counted off the folder rather than the status it was turned into: the two
-    // are the same fact, and the three folders are the whole list, so there is no
+    // are the same fact, and the two folders are the whole list, so there is no
     // leftover case to guess an answer for.
-    match found.origin {
-      Origin::Folder(Folder::Final) => report.keepers += 1,
-      Origin::Folder(Folder::Exclude) => report.excluded += 1,
-      Origin::Errors => report.errored += 1,
+    match found.folder {
+      Folder::Final => report.keepers += 1,
+      Folder::Exclude => report.excluded += 1,
     }
     write_row(&manifest, &record)?;
     report.duplicates += stamp_duplicates(
@@ -480,28 +439,19 @@ struct Read {
   unreadable: usize,
 }
 
-/// Read every JPEG in the three folders, in parallel, one 64 KiB prefix each.
+/// Read every JPEG in the two folders, in parallel, one 64 KiB prefix each.
 ///
 /// The same shape as `check`'s sweep for the same reason: the work is one read per
 /// file, dominated by how fast the share answers, and a static split lets one stalled
 /// file hold up the thread that was handed it. Thirty thousand keepers is roughly
 /// 120 MB and no pixel decode anywhere in it.
 fn read_folders(dirs: &Dirs, workers: usize) -> Result<Read> {
-  // The folders and their order are `dirs`'; `errors/` is this module's own
-  // addition, and the reason the list is built rather than written out.
-  let mut folders: Vec<(Origin, &Path)> = dirs
-    .answers()
-    .map(|(folder, dir)| (Origin::Folder(folder), dir))
-    .collect();
-  folders.extend(
-    dirs.errors_dir.as_deref().map(|dir| (Origin::Errors, dir)),
-  );
-  let mut candidates: Vec<(Origin, PathBuf)> = Vec::new();
-  for (origin, dir) in folders {
+  let mut candidates: Vec<(Folder, PathBuf)> = Vec::new();
+  for (folder, dir) in dirs.answers() {
     candidates
-      .extend(jpegs(dir).into_iter().map(|path| (origin, path)));
+      .extend(jpegs(dir).into_iter().map(|path| (folder, path)));
   }
-  let candidates: &[&[(Origin, PathBuf)]] = &[&candidates];
+  let candidates: &[&[(Folder, PathBuf)]] = &[&candidates];
   let cursor = AtomicUsize::new(0);
   let next = &cursor;
   let mut read = std::thread::scope(|scope| {
@@ -511,13 +461,13 @@ fn read_folders(dirs: &Dirs, workers: usize) -> Result<Read> {
       .map(|_| {
         scope.spawn(move || {
           let mut mine = Read::default();
-          while let Some((origin, path)) =
+          while let Some((folder, path)) =
             candidates[0].get(next.fetch_add(1, Ordering::Relaxed))
           {
             match provenance::read_provenance(path) {
               Reading::Provenanced(prov) => mine.found.push(Found {
                 out: path.clone(),
-                origin: *origin,
+                folder: *folder,
                 prov: *prov,
               }),
               Reading::Absent => mine.absent += 1,
@@ -569,10 +519,10 @@ fn jpegs(dir: &Path) -> Vec<PathBuf> {
 /// The row one stamped JPEG describes.
 ///
 /// The folder is the record: `final/` holds photos still in the library,
-/// `exclude/` holds photos out of it, and `errors/` holds failures. That
+/// `exclude/` holds photos out of it. That
 /// mapping is the one `audit` applies to a hand moving a file, so a rebuild and a
 /// folder sweep cannot disagree about what a folder means — and neither can the
-/// folder and the packet, because [`Origin::decision`] settles the two the same way
+/// folder and the packet, because [`decision_said`] settles the two the same way
 /// the audit does rather than letting the answers in the file overrule the folder a
 /// person has just rearranged.
 ///
@@ -591,29 +541,17 @@ fn row(
     .as_deref()
     .and_then(Answers::from_json)
     .map(|a| decide::classify(&a, &cfg.model.criteria()));
-  let decision = found.origin.decision(said);
+  let decision = decision_said(found.folder, said);
   // The record's reason belongs in `error` exactly when nothing else on the row
   // explains it, which is the same dispatch `export::reason` reads when it renders
-  // these rows back out: a failure's text, or a rule's, and never a decision the
-  // `decision` column is already going to spell. Writing `exclude(blur)` into a row
-  // that says `decision = exclude` would be the same sentence twice, and the second
-  // copy is the one a later reader would start distrusting.
-  let error = match found.origin {
-    Origin::Errors => reason.map(str::to_string),
-    Origin::Folder(Folder::Exclude) => decision
-      .is_none()
-      .then(|| reason.map(str::to_string))
-      .flatten(),
-    Origin::Folder(Folder::Final) => None,
-  };
-  // What a failure's JPEG knows about itself and its row does not: see
-  // [`Origin::Errors`]. The four columns below are that list — read off the packet
-  // for every other folder, left off the row for `errors/`, so a rebuilt library
-  // contains the row the failed run would have written rather than a row that can
-  // answer for bytes nothing ever kept.
-  let in_the_file_only = |value: Option<String>| {
-    (found.origin != Origin::Errors).then_some(value).flatten()
-  };
+  // these rows back out: a rule's text, and never a decision the `decision` column
+  // is already going to spell. Writing `exclude(blur)` into a row that says
+  // `decision = exclude` would be the same sentence twice, and the second copy is
+  // the one a later reader would start distrusting.
+  let error = decision
+    .is_none()
+    .then(|| reason.map(str::to_string))
+    .flatten();
   Record {
     src_path: src.to_string(),
     // From the packet, not from the JPEG: the row's cache key is about the *source*,
@@ -623,11 +561,11 @@ fn row(
     // hashing pass for the privilege.
     size: prov.size.unwrap_or(0),
     mtime_ns: prov.mtime_ns.unwrap_or(0),
-    sha256: in_the_file_only(prov.sha256.clone()),
-    phash: in_the_file_only(prov.phash.clone()),
-    format: in_the_file_only(prov.fmt.clone()),
-    taken_at: in_the_file_only(prov.taken.clone()),
-    status: found.origin.status(),
+    sha256: prov.sha256.clone(),
+    phash: prov.phash.clone(),
+    format: prov.fmt.clone(),
+    taken_at: prov.taken.clone(),
+    status: found.folder.status(),
     decision,
     answers: prov.answers.clone(),
     near_of: None,
@@ -638,6 +576,10 @@ fn row(
       .unwrap_or(0),
     error,
     alt: prov.alt.clone(),
+    // `ingested_at` means "when the manifest last wrote this row", and the rebuild
+    // just did: a JPEG holds no date, so a row read off one is dated to the recovery.
+    // It is the one column of `decisions.tsv` a rebuild moves, and the reason the
+    // tests compare that record with the column cut off rather than byte for byte.
     ingested_at: None,
   }
 }
@@ -657,7 +599,8 @@ fn row(
 /// — the only thing `decisions.tsv` exists to hold for it — is gone, to come back as
 /// `no reason recorded`.
 ///
-/// And the lookup was only ever made for `errors/`. An excluded photo's row keeps its
+/// And the reason is looked up for every folder, not just one of them. An excluded
+/// photo's row keeps its
 /// reason in `error` when a *rule* spoke rather than the model — the size floor writes
 /// `too small: 600x800` there, and `export::reason` prints it — so reading nothing back
 /// left those rows with no reason at all, which `export` renders as `excluded by hand`:
@@ -890,7 +833,7 @@ mod tests {
     fn new(tag: &str) -> Self {
       let root = TempDir::new(tag);
       let s = root.0.join("src");
-      for dir in ["final", "exclude", "errors"] {
+      for dir in ["final", "exclude"] {
         std::fs::create_dir_all(root.0.join("lib").join(dir))
           .unwrap();
       }
@@ -913,7 +856,6 @@ mod tests {
           sources: vec![self.s.clone()],
           final_dir: Some(lib.join("final")),
           exclude: Some(self.exclude.clone()),
-          errors: Some(lib.join("errors")),
         },
         workers: Workers { count: Some(1) },
         ..Default::default()
@@ -1008,8 +950,13 @@ mod tests {
   /// re-keys a library onto content hashes: the same library, in another order. Order
   /// of its own is `export`'s to test, and does.
   fn record_columns(path: &Path) -> Vec<String> {
-    let mut lines: Vec<String> = std::fs::read_to_string(path)
-      .unwrap()
+    columns_of(&std::fs::read_to_string(path).unwrap())
+  }
+
+  /// The same, from text already read — for a comparison made against a snapshot
+  /// taken before the file, and the manifest behind it, were gone.
+  fn columns_of(record: &str) -> Vec<String> {
+    let mut lines: Vec<String> = record
       .lines()
       // The `#` line naming the build, and the column names.
       .skip(2)
@@ -1059,10 +1006,11 @@ mod tests {
   /// different means and losing any one of them would make the claim hollow. A keeper
   /// comes out of its own packet — hashes, capture time, the source's size and mtime.
   /// A duplicate comes out of the `dup=` line on the keeper that stands for it, which
-  /// is the only record it has. An exclusion whose JPEG has been emptied out of
-  /// `exclude/` comes out of `decisions.tsv`, and that row is why v3 step 5 exists:
-  /// without the file it is gone, and re-deriving it means re-paying the model and
-  /// re-creating a JPEG somebody deleted on purpose.
+  /// is the only record it has. And the *reason* an exclusion left the library — the
+  /// size floor's `too small: 96x96`, say — is in no JPEG at all, so it comes out of
+  /// `decisions.tsv` by way of this row's key. Step 2 made that the record's only
+  /// remaining job for an exclusion: the JPEG itself now always comes back, so the
+  /// file beside the folders carries what the file in the folder cannot.
   #[test]
   fn a_deleted_manifest_is_rebuilt_from_the_files_it_cached() {
     let fx = Fixture::new("library");
@@ -1142,16 +1090,24 @@ mod tests {
       "and it can still be matched to the photo it was made about"
     );
 
-    // The stronger claim: rendering the record from a *deleted* manifest produces the
-    // bytes the run wrote. A restored row that carried a fresh timestamp would rewrite
-    // the one column a reader cannot check against anything else, and this is how that
-    // regression gets caught.
+    // The stronger claim: rendering the record from a *deleted* manifest reproduces
+    // every column the run wrote, apart from `recorded`.
+    //
+    // `recorded` is the one column a rebuild is allowed to move, and for a reason: it
+    // means "when the manifest last wrote this row", and the rebuild just did. Step 2
+    // is what put this here rather than left it implied. An exclusion whose JPEG had
+    // been deleted used to come back *out of the record*, timestamp and all; now the
+    // run refills the JPEG, so the row is read off the folder, the folder holds no
+    // date, and a whole-file byte comparison became a race with the wall clock — which
+    // it lost, once, on an otherwise ordinary run. Comparing the columns the rebuild
+    // cannot invent is both the honest claim and the one that stops depending on luck.
     let rebuilt = Manifest::open(&fx.db).unwrap();
     export::write(&cfg, &rebuilt).unwrap();
     assert_eq!(
-      std::fs::read(&records).unwrap(),
-      tsv,
-      "decisions.tsv is byte-identical out of the rebuilt database"
+      record_columns(&records),
+      columns_of(&String::from_utf8(tsv).unwrap()),
+      "every column a JPEG or the record can vouch for survived a deleted manifest; \
+       `recorded` is the one a rebuild legitimately re-dates"
     );
   }
 
@@ -1167,16 +1123,20 @@ mod tests {
   /// rather than erroring, and the rebuild reports success the whole way. So every
   /// form goes through the same two libraries.
   ///
-  /// Two photos leave the library, for different reasons, because the *reason* is what
-  /// proves the key matched:
+  /// Two photos leave the library, for different reasons, and what each one proves is
+  /// now a different thing:
   ///
   /// - `small.jpg` is under `[output].min_long_side`, so a rule excluded it and left
-  ///   its JPEG in `exclude/`. `too small: 96x96` lives only in the record, and a
-  ///   rebuild attaches it by looking this row's key up in that file — the one
-  ///   assertion a drifting spelling cannot pass and a rebuild cannot fake.
-  /// - `hand.jpg` was dragged into `exclude/` and then deleted from there, so nothing
-  ///   but its record line says it exists at all. This is what a placeholder key is
-  ///   tested against.
+  ///   its JPEG in `exclude/`. `too small: 96x96` lives in no file at all, and a
+  ///   rebuild attaches it by looking this row's key up in the record beside the
+  ///   folders — the one assertion a drifting spelling cannot pass and a rebuild
+  ///   cannot fake.
+  /// - `hand.jpg` was dragged into `exclude/` and then deleted from there, which every
+  ///   run since answers by putting the JPEG back. Its reason is *not* in the record
+  ///   any more in the sense that matters: the folder says it is out, the packet says
+  ///   the model wanted it kept, and `keep by hand` is rendered from the two. So this
+  ///   photo is here for the key and the placeholder, not for the reason column —
+  ///   which is step 2 paying part of the bill it opened.
   ///
   /// The two rebuilds then agree on every count except the one that says whether the
   /// sources were mounted, and the next ingest over the mounted share turns every
@@ -1267,9 +1227,9 @@ mod tests {
       let why = reasons_of(&after);
       assert_eq!(
         why.len(),
-        2,
-        "{form:?}: every recovered decision still says who acted — a row \
-         whose key missed the record lost its reason: {why:?}"
+        1,
+        "{form:?}: the size floor's is the one reason a JPEG cannot carry, and \
+         the only one a rebuilt row still needs the record for: {why:?}"
       );
       assert!(
         why.iter().any(|w| w.starts_with("too small: 96x96")),
@@ -1318,7 +1278,7 @@ mod tests {
       checked(&blind_keys, false, "unmounted");
       // The reason still attaches, even with both sides keyed on a placeholder:
       // it is the *same* placeholder, which is the whole claim of this test.
-      assert_eq!(reasons_of(&after).len(), 2, "{form:?}");
+      assert_eq!(reasons_of(&after).len(), 1, "{form:?}");
       drop(after);
 
       // The share comes back. Every placeholder becomes a path again — a rename,
@@ -1778,11 +1738,6 @@ mod tests {
 /// than a `#dir=` path in a `near_of` column. Every entry is still something a JPEG
 /// said about itself, which is the property the flag exists to have.
 ///
-/// **A file in `errors/` is not indexed at all.** Its row declines the same hashes, for
-/// the reason [`Origin::Errors`] gives: a photo nothing ever kept must not start filing
-/// byte-identical sources as its duplicates. The equivalence this flag is promised is
-/// against the rows `load_hashes` reads, so the two have to decline the same photos.
-///
 /// **The `dup=` lines are deliberately not read.** They cannot improve a hash index:
 /// the copies folded into a keeper share its content hash, so `sha=` already answers
 /// for them, and a *near* duplicate's own hash is not in the line at all — only its
@@ -1805,13 +1760,6 @@ pub fn index(
   let mut index = HashIndex::default();
   let mut unnamed = 0;
   for found in &read.found {
-    // A failure's file is not evidence for the index, which is what its row says
-    // as well ([`Origin::Errors`]): the equivalence this index is built to keep is
-    // against the rows `load_hashes` reads, and a photo nothing ever kept must not
-    // answer for other people's bytes from either source.
-    if found.origin == Origin::Errors {
-      continue;
-    }
     let (src, pending) = source_of(&found.prov, &digests, &found.out);
     unnamed += usize::from(pending);
     if let Some(sha) = &found.prov.sha256 {

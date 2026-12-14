@@ -12,7 +12,7 @@
 //! It is the net step 4 falls into. That step moves 2.1k lines out of `pipeline.rs`
 //! on the promise that nothing a run does changes, and the only proof of a promise
 //! like that is a test which does not care how the work is organised: this one
-//! touches the source tree, the three output folders, the two records beside them and
+//! touches the source tree, the two output folders, the two records beside them and
 //! the manifest file, and judges a run by what ends up where.
 //!
 //! Two seams carry it, both from step 1: a fake judge whose verdicts come from a
@@ -82,8 +82,9 @@ const PHOTOS: [&str; 10] = [
 ///   `ingest` makes again from a `stat`. Compile `raw` in and the same fixture is an
 ///   ordinary `error`, so every expectation below reads the feature instead of
 ///   assuming either answer.
-/// - `dodgy.jpg` — converted, then refused by the model. It owns the copy in
-///   `errors/`, which is the only reason a rebuild can find it at all.
+/// - `dodgy.jpg` — refused by the model, so it is in neither folder and owns no
+///   file at all. Its row is the only thing that says it was ever looked at, which
+///   is what the `errors/` folder used to be for.
 struct Library {
   sc: Scenario,
   cfg: Config,
@@ -189,7 +190,7 @@ impl Library {
     move_to(&from, dirs.dir_of(into));
   }
 
-  /// Every JPEG in the three folders, bytes and all: the thing a run must not touch
+  /// Every JPEG in the two folders, bytes and all: the thing a run must not touch
   /// when it has nothing to say, and the only proof of "the folders are as they were"
   /// that a re-encoded file cannot sneak past.
   fn contents(&self) -> Vec<(String, Vec<u8>)> {
@@ -226,7 +227,7 @@ impl Library {
   /// Spelled as strings rather than compared as a `Record` so a difference names
   /// itself: the failing line is the column that drifted, not a `Debug` dump a reader
   /// has to decode. `out_path` and `near_of` keep only their basenames, because which
-  /// *folder* a photo is in is a separate claim made at full length against the three
+  /// *folder* a photo is in is a separate claim made at full length against the two
   /// folders; the source path is the list's own label, so a rebuild that re-keyed a
   /// row shows up as a row lost and a row gained rather than as a diff inside a row
   /// nobody can line up.
@@ -535,11 +536,6 @@ fn a_library_survives_losing_its_manifest() {
      them asked"
   );
   assert_eq!(
-    first.error_jpegs,
-    1,
-    "one of the two photos that produced nothing left a JPEG a human can open"
-  );
-  assert_eq!(
     first.errors + first.unsupported,
     2,
     "the RAW and the refused photo, whichever way this build reads a RAW"
@@ -567,7 +563,9 @@ fn a_library_survives_losing_its_manifest() {
     lib.shelves(),
     vec![
       ("blur.jpg", "exclude"),
-      ("dodgy.jpg", "errors"),
+      // Refused, so it is in neither folder and owns nothing: an error is a to-do
+      // item, and the only place it is written down is its row.
+      ("dodgy.jpg", "none"),
       ("portrait.jpg", "final"),
       ("portrait-copy.jpg", "none"),
       ("portrait-reexport.jpg", "none"),
@@ -635,7 +633,7 @@ fn a_library_survives_losing_its_manifest() {
     lib.shelves(),
     vec![
       ("blur.jpg", "exclude"),
-      ("dodgy.jpg", "errors"),
+      ("dodgy.jpg", "none"),
       // A veto of a photo the model had already kept: out, terminal, and the
       // one row in the box whose `decision` says `keep` under an `excluded`
       // status.
@@ -700,8 +698,10 @@ fn a_library_survives_losing_its_manifest() {
     report.origins.unreadable
   );
   assert_eq!(
-    report.origins.agreed, 7,
-    "every file a row claims was asked"
+    report.origins.agreed,
+    6,
+    "every file a row claims was asked — three in each folder, and the refused \
+     photo is not among them because it has no file to ask"
   );
 
   // ── `export`: the run already wrote both records. ────────────────────────
@@ -728,12 +728,13 @@ fn a_library_survives_losing_its_manifest() {
       rebuilt.unreadable,
       rebuilt.unnamed
     ),
-    // Three keepers because the veto moved `portrait.jpg` out of `final/`; two
-    // errors because one of them is a failure with no JPEG at all, which only the
-    // record beside the folder can still speak for. That second one is the RAW,
-    // and only in a build that can decode a RAW: without the feature its row is
-    // `unsupported`, which is no kind of decision and so has no line beside the
-    // folders — see below, where the gap is named rather than assumed away.
+    // Three keepers because the veto moved `portrait.jpg` out of `final/`. The one
+    // error is the photo the model refused, and it comes back out of the record
+    // beside the folders rather than out of a folder of its own: it never had a
+    // file. That second one is the RAW, and only in a build that can decode a RAW:
+    // without the feature its row is `unsupported`, which is no kind of decision and
+    // so has no line beside the folders — see below, where the gap is named rather
+    // than assumed away.
     (3, 3, 1 + usize::from(cfg!(feature = "raw")), 2, 0, 0, 0),
     "{}",
     rebuilt.line()
@@ -792,9 +793,9 @@ fn a_library_survives_losing_its_manifest() {
   // `check` is the next command an operator runs after a rebuild, and the rebuilt
   // rows are new claims about files this tool did not just write: a keeper whose
   // packet contradicts the row recovered from it means the reader and the writer of
-  // the packet disagree. One exception is deliberate and load-bearing — the failed
-  // photo's row declines the hashes its stamped copy carries, which is not a swap
-  // because a claim needs two sides to contradict.
+  // the packet disagree. The refused photo is not asked at all, in either sense: it
+  // has no file, and a row with no file is `audit.missing`'s question or nobody's,
+  // never a swap.
   let report = lib.check();
   assert!(
     report.is_empty(),
@@ -803,29 +804,39 @@ fn a_library_survives_losing_its_manifest() {
     report.origins.swaps
   );
   assert_eq!(
-    report.origins.agreed, 7,
-    "every file a row claims was asked"
+    report.origins.agreed, 6,
+    "the six files the two folders hold, and nothing else"
   );
 
   // ── The next ingest pays the loss back. ──────────────────────────────────
   //
   // The four facts `drift` forgives are forgiven because they cost a read, not
   // because they are gone: every photo whose source came back under a mount is
-  // re-met, re-measured and filed against the row that was waiting for it — and
-  // nothing in that costs a model call, because a hash answers for a duplicate and a
-  // rule answers for a RAW this build cannot read. Without this, the leniency above is
-  // a claim about the format that nothing checks.
+  // re-met, re-measured and filed against the row that was waiting for it. Without
+  // this, the leniency above is a claim about the format that nothing checks.
+  //
+  // Three of the four are answered without a model — a hash answers for a duplicate
+  // and the build's own decoder answers for a RAW it cannot read. The fourth is
+  // `dodgy.jpg`, and it *is* asked again, which is the design and not a leak: it has
+  // no file, so a rebuild had nothing to recover but the fact that it failed, and a
+  // failure is a to-do item. Retrying it is the free retry step 2 promises, and it
+  // fails again here because the fixture's judge never changed its mind.
   let third = lib.run(OFF, None).unwrap();
   assert_eq!(
-    third.todo, 3,
-    "the two copies and the RAW: every photo whose row the rebuild could not \
-     know the source of — and in a build without `raw`, the RAW had no row at \
-     all to correct until this run wrote one"
+    third.todo, 4,
+    "the two copies, the RAW and the refused photo: every photo whose row the \
+     rebuild could not finish — and in a build without `raw`, the RAW had no row \
+     at all to correct until this run wrote one"
+  );
+  assert_eq!(
+    third.errors, 1,
+    "the refused photo, asked again because nothing about it survives a rebuild"
   );
   assert_eq!(
     lib.sc.asked(),
-    6,
-    "and the pile is answered by hashes and by the decoder, not by the model"
+    7,
+    "one more question in three runs, and it is the only one the library could \
+     not answer out of its own files"
   );
   assert_eq!(
     drift(&before, &lib.columns()),
@@ -880,11 +891,12 @@ fn a_library_survives_losing_its_manifest() {
 /// of those four shows what it does.
 ///
 /// Note what is *not* reopened. `--re-ask` revisits placed photos, and the audit has
-/// already turned a rescued photo into a placed one — but a photo a hand dragged into
-/// `exclude/` is terminal, and re-creating a file somebody may have deleted on purpose
-/// is a different flag's business. So one of the three gestures below survives a
-/// re-ask and two do not, and that is the whole asymmetry the warning printed before
-/// the run exists to say out loud.
+/// already turned a rescued photo into a placed one — but a photo that is in `exclude/`
+/// stays there, because re-asking is about the questions and a veto is not an answer to
+/// one. So one of the three gestures below survives a re-ask and two do not, and that
+/// is the whole asymmetry the warning printed before the run exists to say out loud.
+/// Step 2 changed what happens to that survivor's *file*, not its folder: an exclusion
+/// that has lost its JPEG gets it back, and `--re-ask` still never re-decides it.
 #[test]
 fn re_asking_a_library_hands_the_last_word_back_to_the_model() {
   let lib = Library::new();
@@ -933,7 +945,7 @@ fn re_asking_a_library_hands_the_last_word_back_to_the_model() {
     lib.shelves(),
     vec![
       ("blur.jpg", "exclude"),
-      ("dodgy.jpg", "errors"),
+      ("dodgy.jpg", "none"),
       // The veto: terminal, never queued, exactly where the hand left it.
       ("portrait.jpg", "exclude"),
       ("portrait-copy.jpg", "none"),

@@ -2,12 +2,11 @@
 
 Turns a sprawling photo library into one flat folder of curated JPEGs.
 
-It reads your originals — never copying or modifying them — converts each new photo to a 2048px oriented JPEG, drops exact and near duplicates, and asks a small local model sixteen yes/no questions about what's in the picture. Keepers land in `final/`, everything the model would throw out in `exclude/`, photos that failed in `errors/`.
+It reads your originals — never copying or modifying them — converts each new photo to a 2048px oriented JPEG, drops exact and near duplicates, and asks a small local model sixteen yes/no questions about what's in the picture. Keepers land in `final/`, and everything else — what the model would throw out, what the size floor threw out, what a person vetoed — lands in `exclude/`. A photo a run couldn't decide gets no file at all and is asked again next time.
 
 ```
 final/    keepers — one flat folder, named for when the photo was taken
-exclude/  out of the library
-errors/   photos a run couldn't process (optional)
+exclude/  out of the library, every one of them with a JPEG
 ```
 
 Correcting the tool is a drag and a drop: the folder a JPEG ends up in is the answer. No SQL to fix a wrong call, and nothing to re-enter.
@@ -36,13 +35,14 @@ Move a JPEG and the folder it ends up in is the answer. `ingest` reconciles the 
 |---|---|---|
 | `final/` | accepted | `status=placed`, `decision=keep` |
 | `exclude/` | out of the library | `status=excluded`, `decision` unchanged |
-| `errors/` | the run could not decide | `status=error` |
 
-The tool writes two of these. A model exclusion goes to `exclude/`, and so does a photo you drag there; `decision` is what tells them apart — `exclude` means the model said no, anything else means you did. `errors/` is the one folder you can put a file in and have nothing decided.
+There are two folders, and you can write to either. A model exclusion goes to `exclude/`, and so does a photo you drag there; `decision` is what tells them apart — `exclude` means the model said no, anything else means you did.
+
+A failure gets no folder, and that is deliberate: "the model did not answer" is not an answer about the photo, so there is nothing to file. The source is untouched, the reason is on the row, `stats` lists the failures with it, and the next run asks again.
 
 - The model's probabilities are left untouched by your moves. A `decision` that disagrees with the answers behind it is how you see where you overruled it, and how `--re-ask` knows to warn you before overwriting it.
 - Both gestures work, and neither costs a model call. `exclude → final` is a rescue and `final → exclude` is a veto; the row keeps the probabilities either way, so the disagreement stays visible in the file that travels with the photo.
-- **Deleting means "lost" unless the photo is in `exclude/`.** A deleted output elsewhere is re-created on the next run, because the manifest cannot tell a mistake from a tidy-up. In `exclude/` it stays deleted, which is what makes emptying that folder the way to confirm an exclusion — and an exclusion survives both its own JPEG and the original ([why](docs/design.md#why-an-exclusion-outlives-its-file)).
+- **One rule about deleted files: a target that is not there is made.** Both folders are the record, so a missing JPEG in either is a hole in the record rather than a tidied-up one, and the next run encodes it again — from the row, without asking the model. Space is reclaimed by deleting the *original*, which this tool never touches.
 - One exclusion the tool makes without asking anyone: a photo whose long side is under `[output].min_long_side` (default 640, judged on the original before any resize; `0` turns the rule off) is a thumbnail, not a photograph. It goes to `exclude/` with `too small: 600x800` as its reason. Drag it into `final/` and the next run leaves it a keeper.
 
 ## Commands
@@ -68,9 +68,9 @@ The tool writes two of these. A model exclusion goes to `exclude/`, and so does 
 | `--describe` | write alt text for keepers afterwards, with the `[describe]` model. `--re-describe` includes ones already described |
 | `--from-files` | build the dedup index by reading the output folders instead of the manifest — the flag for a manifest you have stopped trusting |
 | `--workers N` | worker threads (default: one per CPU) |
-| `--source`, `--final`, `--exclude`, `--errors`, `--server`, `--model`, `--identity` | override the matching config value for this run |
+| `--source`, `--final`, `--exclude`, `--server`, `--model`, `--identity` | override the matching config value for this run |
 
-Two things about `--re-ask`: it deliberately does not touch exclusions or duplicates, because an excluded photo's JPEG may have been deleted on purpose and re-creating it would undo a decision the folder is keeping; and it overwrites a photo you rescued by hand, so it counts those first and warns you — `warning: 43 of the photos queued hold a decision that disagrees with the answers behind it`.
+Two things about `--re-ask`: it deliberately does not touch exclusions or duplicates, because re-asking is about the *questions* and a photo that is out was not put there by the model alone; and it overwrites a photo you rescued by hand, so it counts those first and warns you — `warning: 43 of the photos queued hold a decision that disagrees with the answers behind it`.
 
 `ingest` needs a model to decide with: `[model].url`, or `--server`. There is no flag that converts a library without one, because there is no folder left to put the undecided results in honestly. `--dry-run` is the run that asks for nothing and so needs nothing.
 
@@ -79,7 +79,7 @@ The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys each s
 A run prints one summary line, in the order it earns the numbers:
 
 ```
-scanned 34104 · queued 604 · placed 590 (keep 512 · exclude 78) · dup_exact 8 · dup_near 6 · small 0 · unsupported 0 · errors 0 (0 jpegs kept) · gone 0
+scanned 34104 · queued 604 · placed 590 (keep 512 · exclude 78) · dup_exact 8 · dup_near 6 · small 0 · unsupported 0 · errors 0 · gone 0
 cascade: 41 renamed · 306 re-keyed
 ```
 
@@ -94,11 +94,15 @@ categories: portrait=8123  occasion=951  nature=4402
 excluded: blur sensitive document screenshot
 near-duplicate flagged: 611
 placed: 8211.4 MiB of JPEGs, from 41022.9 MiB of originals
+failures: 3
+  /mnt/share/Photos/2024/DSC_0417.CR3: the model refused this photo
+  /mnt/share/Photos/2024/DSC_0418.CR3: read timed out after 30s
+  /mnt/share/Photos/2023/IMG_2201.jpg: reply held no probabilities at all
 identity: name (what the next run writes; files already stamped keep their own form)
 library: payload 1 · path salt hidden (stats --show-salt) — neither is ever regenerated…
 ```
 
-Nothing lists photos waiting on you, because nothing is: the pile you would work through is `exclude/`, and every file in it carries the probabilities that put it there.
+Nothing lists photos waiting on you, because nothing is: the pile you would work through is `exclude/`, and every file in it carries the probabilities that put it there. A failure is the one thing with no file to look at, so `stats` prints it with the reason the row recorded — and the original is always one `open` away. (The exception is a `--re-ask` that could not reach the model: the photo keeps the JPEG an earlier run placed, so `check` reports it as `unfiled` — the file says keeper, the row says unfinished — and `ingest --retry-errors` is what squares them.)
 
 ## Auditing
 
@@ -122,8 +126,7 @@ Nothing lists photos waiting on you, because nothing is: the pile you would work
 [paths]
 sources = ["/mnt/share/path/to/photos"]   # originals, scanned recursively
 final   = "/mnt/usb/photos/final"         # keepers, one flat folder
-exclude = "/mnt/usb/photos/exclude"       # out of the library
-errors  = "/mnt/usb/photos/errors"        # optional
+exclude = "/mnt/usb/photos/exclude"       # out of the library; every exclusion keeps a JPEG here
 
 [model]
 url  = "http://192.0.2.50:8080"         # llama-server base URL; a trailing /v1 is tolerated.
