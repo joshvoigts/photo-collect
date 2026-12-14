@@ -312,8 +312,9 @@ pub struct Provenance {
   /// `DateTimeOriginal`, because today's output carries no capture time at all and
   /// a keeper emailed out of `final/` should show the date it was taken.
   pub taken: Option<String>,
-  /// The decision model's answers as JSON — `None` on a keeper written by
-  /// `--no-decide`, which is a legitimate file and not a broken one.
+  /// The decision model's answers as JSON — `None` on a photo that reached a
+  /// folder without being asked, which only the size floor does, and a
+  /// legitimate file rather than a broken one.
   pub answers: Option<String>,
   /// The caption.
   pub alt: Option<String>,

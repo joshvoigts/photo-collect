@@ -2,16 +2,17 @@
 
 Turns a sprawling photo library into one flat folder of curated JPEGs.
 
-It reads your originals — never copying or modifying them — converts each new photo to a 2048px oriented JPEG, drops exact and near duplicates, and asks a small local model sixteen yes/no questions about what's in the picture. Keepers land in `final/`, photos the model rejected in `exclude/`, photos it couldn't call in `review/`, photos that failed in `errors/`.
+It reads your originals — never copying or modifying them — converts each new photo to a 2048px oriented JPEG, drops exact and near duplicates, and asks a small local model sixteen yes/no questions about what's in the picture. Keepers land in `final/`, everything the model would throw out in `exclude/`, photos that failed in `errors/`.
 
 ```
 final/    keepers — one flat folder, named for when the photo was taken
-review/   waiting for you
 exclude/  out of the library
 errors/   photos a run couldn't process (optional)
 ```
 
 Correcting the tool is a drag and a drop: the folder a JPEG ends up in is the answer. No SQL to fix a wrong call, and nothing to re-enter.
+
+There is no queue. A photo whose answers clear no bar is excluded rather than parked, because a folder someone has to work through is a decision that never gets made — and an exclusion is cheap to undo: its JPEG is in `exclude/`, and dragging it into `final/` is the whole appeal.
 
 Runs on macOS and Linux, one binary, no runtime system dependencies (SQLite is compiled in). Deciding needs a [llama-server](https://github.com/ggml-org/llama.cpp) running [d1-2B](https://huggingface.co/LiquidAI/d1-2B) somewhere on your network. Captions need a second, vision-language model on the same server.
 
@@ -23,10 +24,9 @@ photo-collect init                                        # writes $XDG_CONFIG_H
 $EDITOR ~/.config/photo-collect/config.toml               # set [paths] and [model].url
 photo-collect ingest --dry-run                            # what would be processed
 photo-collect ingest                                      # convert, dedupe, decide, place
-photo-collect review                                      # what's waiting on you
 ```
 
-Then, whenever you feel like it: open `review/` in a file manager, move some files to `final/` or `exclude/`, and run `ingest` again. It reads your moves before it does anything else.
+Then, whenever you feel like it: open `exclude/` in a file manager, move the ones you disagree with into `final/`, and run `ingest` again. It reads your moves before it does anything else, and asks nobody about them.
 
 ## Triage: the folders are the interface
 
@@ -35,16 +35,15 @@ Move a JPEG and the folder it ends up in is the answer. `ingest` reconciles the 
 | file ends up in | meaning | manifest |
 |---|---|---|
 | `final/` | accepted | `status=placed`, `decision=keep` |
-| `review/` | the question is still open | `status=placed`; a keeper here flips to `review`, anything else to undecided |
 | `exclude/` | out of the library | `status=excluded`, `decision` unchanged |
 | `errors/` | the run could not decide | `status=error` |
 
-The tool writes three of these. A model exclusion goes to `exclude/`, and so does a photo you drag there; `decision` is what tells them apart — `exclude` means the model said no, anything else means you did. `errors/` is the one folder you can put a file in and have nothing decided.
+The tool writes two of these. A model exclusion goes to `exclude/`, and so does a photo you drag there; `decision` is what tells them apart — `exclude` means the model said no, anything else means you did. `errors/` is the one folder you can put a file in and have nothing decided.
 
 - The model's probabilities are left untouched by your moves. A `decision` that disagrees with the answers behind it is how you see where you overruled it, and how `--re-ask` knows to warn you before overwriting it.
-- The gestures are reversible. `final → review` sends a keeper back to the queue; `exclude → review` un-decides the row, so the next run asks the model about a photo you disagreed with.
+- Both gestures work, and neither costs a model call. `exclude → final` is a rescue and `final → exclude` is a veto; the row keeps the probabilities either way, so the disagreement stays visible in the file that travels with the photo.
 - **Deleting means "lost" unless the photo is in `exclude/`.** A deleted output elsewhere is re-created on the next run, because the manifest cannot tell a mistake from a tidy-up. In `exclude/` it stays deleted, which is what makes emptying that folder the way to confirm an exclusion — and an exclusion survives both its own JPEG and the original ([why](docs/design.md#why-an-exclusion-outlives-its-file)).
-- One exclusion the tool makes without asking anyone: a photo whose long side is under `[output].min_long_side` (default 640, judged on the original before any resize; `0` turns the rule off) is a thumbnail, not a photograph. It goes to `exclude/` with `too small: 600x800` as its reason. Move it to `review/` and the next run looks at it again.
+- One exclusion the tool makes without asking anyone: a photo whose long side is under `[output].min_long_side` (default 640, judged on the original before any resize; `0` turns the rule off) is a thumbnail, not a photograph. It goes to `exclude/` with `too small: 600x800` as its reason. Drag it into `final/` and the next run leaves it a keeper.
 
 ## Commands
 
@@ -53,7 +52,6 @@ The tool writes three of these. A model exclusion goes to `exclude/`, and so doe
 | `init` | write a starter config file |
 | `ingest` | the whole pipeline: reconcile your hand moves, convert, dedupe, decide, place, regroup occasions |
 | `stats` | manifest counts — statuses, decisions, categories, sizes, what's excluded |
-| `review` | what is sitting in the review folder, with the question behind each |
 | `check` | audit: manifest vs files, and each JPEG vs its own provenance. Read-only |
 | `rebuild` | write a fresh manifest out of the JPEGs and the two records beside them |
 | `export` | rewrite `decisions.tsv` and `occasions.tsv` (every run does this anyway) |
@@ -65,22 +63,23 @@ The tool writes three of these. A model exclusion goes to `exclude/`, and so doe
 | flag | effect |
 |---|---|
 | `--dry-run` | report what would be processed, touch nothing |
-| `--no-decide` | convert and dedupe without calling the model. JPEGs land in `review/`, never `final/`; a later run with `[model].url` set finishes them — at the cost of a re-encode, so a server from the start is cheaper |
 | `--retry-errors` | re-attempt files that errored on a previous run |
 | `--re-ask` | ask the model again about photos it already decided, and overwrite what it said. This is how a new question set or a retuned threshold reaches a library ingested under the old one |
 | `--describe` | write alt text for keepers afterwards, with the `[describe]` model. `--re-describe` includes ones already described |
 | `--from-files` | build the dedup index by reading the output folders instead of the manifest — the flag for a manifest you have stopped trusting |
 | `--workers N` | worker threads (default: one per CPU) |
-| `--source`, `--final`, `--review`, `--exclude`, `--errors`, `--server`, `--model`, `--identity` | override the matching config value for this run |
+| `--source`, `--final`, `--exclude`, `--errors`, `--server`, `--model`, `--identity` | override the matching config value for this run |
 
-Two things about `--re-ask`: it deliberately does not touch exclusions or duplicates, because an excluded photo's JPEG may have been deleted on purpose and re-creating it would undo a decision the folder is keeping; and it overwrites a photo you rescued by hand, so it counts those first and warns you — `warning: 43 of the photos queued hold a decision that disagrees with the answers behind it`. Passing it with `--no-decide` is refused outright.
+Two things about `--re-ask`: it deliberately does not touch exclusions or duplicates, because an excluded photo's JPEG may have been deleted on purpose and re-creating it would undo a decision the folder is keeping; and it overwrites a photo you rescued by hand, so it counts those first and warns you — `warning: 43 of the photos queued hold a decision that disagrees with the answers behind it`.
+
+`ingest` needs a model to decide with: `[model].url`, or `--server`. There is no flag that converts a library without one, because there is no folder left to put the undecided results in honestly. `--dry-run` is the run that asks for nothing and so needs nothing.
 
 The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys each source by `(path, size, mtime)`, so a re-run only processes what is new or changed, and a killed run resumes where it stopped — a `.part` file left behind by the kill is cleared by the next run. A source tree that has been renamed, remounted, or restored from backup follows its rows instead of being re-ingested ([the cascade](docs/design.md#why-re-running-is-cheap-the-cache-key-and-the-cascade)).
 
 A run prints one summary line, in the order it earns the numbers:
 
 ```
-scanned 34104 · queued 604 · placed 590 (keep 512 · review 41 · exclude 37) · dup_exact 8 · dup_near 6 · small 0 · unsupported 0 · errors 0 (0 jpegs kept) · gone 0
+scanned 34104 · queued 604 · placed 590 (keep 512 · exclude 78) · dup_exact 8 · dup_near 6 · small 0 · unsupported 0 · errors 0 (0 jpegs kept) · gone 0
 cascade: 41 renamed · 306 re-keyed
 ```
 
@@ -90,7 +89,7 @@ An idle run ends `nothing to do · 3140 rows this build cannot read` when a stri
 
 ```
 status:   placed=33480  dup_exact=1204  dup_near=611  excluded=9021  error=3
-decision: keep=30112  review=3368  exclude=9021
+decision: keep=33480  exclude=9021
 categories: portrait=8123  occasion=951  nature=4402
 excluded: blur sensitive document screenshot
 near-duplicate flagged: 611
@@ -99,11 +98,11 @@ identity: name (what the next run writes; files already stamped keep their own f
 library: payload 1 · path salt hidden (stats --show-salt) — neither is ever regenerated…
 ```
 
-`photo-collect review` lists what is standing in the review folder by output path — never what the decisions claim — so it cannot disagree with `ls`, and narrows with `--decision keep|review|exclude|undecided`.
+Nothing lists photos waiting on you, because nothing is: the pile you would work through is `exclude/`, and every file in it carries the probabilities that put it there.
 
 ## Auditing
 
-`photo-collect check` compares the folders and the manifest without changing anything, and exits non-zero if they disagree, so it works from a script. `ingest` applies the same reconciliation itself and prints `folders: accept 4 · exclude 11 · reopen 0` when it does.
+`photo-collect check` compares the folders and the manifest without changing anything, and exits non-zero if they disagree, so it works from a script. `ingest` applies the same reconciliation itself and prints `folders: accept 4 · exclude 11` when it does.
 
 `check` also reads the first 64 KiB of every output — no pixel decode — and asks each JPEG whether the provenance inside it agrees with the row pointing at it. A filename can carry a hash, but only the packet says where the file came from:
 
@@ -123,16 +122,17 @@ library: payload 1 · path salt hidden (stats --show-salt) — neither is ever r
 [paths]
 sources = ["/mnt/share/path/to/photos"]   # originals, scanned recursively
 final   = "/mnt/usb/photos/final"         # keepers, one flat folder
-review  = "/mnt/usb/photos/review"        # awaiting a human: unsure or undecided
 exclude = "/mnt/usb/photos/exclude"       # out of the library
 errors  = "/mnt/usb/photos/errors"        # optional
 
 [model]
-url  = "http://192.0.2.50:8080"         # llama-server base URL; a trailing /v1 is tolerated
+url  = "http://192.0.2.50:8080"         # llama-server base URL; a trailing /v1 is tolerated.
+                                          # ingest needs it: a run that cannot ask cannot decide
 name = "d1-2B"
 exclude_categories = ["blur", "sensitive", "document", "screenshot"]
-review_lo = 0.35                          # below: nobody objected. inside: a human looks
-review_hi = 0.65                          # above: excluded
+review_lo = 0.35                          # at or above this, an excluded answer takes the photo out
+review_hi = 0.65                          # past this the model was not unsure; the number says which
+                                          # questions carried an exclusion
 category_min = 0.5                        # the floor at which an answer counts as a category
 
 [dedup]
@@ -162,7 +162,7 @@ Notes worth reading once:
 
 - `sources` takes as many roots as you have drives, shares, or import folders, and they are **one library**: dedup is global. A root nested inside another is walked once. A root that could not be scanned — unmounted, asleep, or mounted-but-empty — is skipped with a warning and its rows are left alone, so the drives that *are* there still get ingested and nothing is recorded as deleted.
 - `exclude_categories = []` excludes nothing by content; only the size floor still applies. A typo there fails at startup, naming the known questions.
-- Taking a category *off* `exclude_categories` changes what happens to the next receipt, not the four hundred already in `exclude/`. The way to get those back is to move them to `review/`.
+- Taking a category *off* `exclude_categories` changes what happens to the next receipt, not the four hundred already in `exclude/`. The way to get those back is to drag them into `final/`.
 
 ## The model servers
 
@@ -180,7 +180,7 @@ Two judge the photo itself, and are stored as probabilities and never listed as 
 
 Every one is answerable from the frame alone, by someone who has never met the photographer — which is why there is no `travel` question, and why `occasion` asks whether a celebration is *visible* rather than whether the photo was taken at one.
 
-Calibrate before trusting the defaults: the model ships calibrated in general, not for your library, and `review_hi` is where a bad number bites — set it too low and keepers start landing in `exclude/`. Run a few hundred labeled photos through and read the answers with `review`.
+Calibrate before trusting the defaults: the model ships calibrated in general, not for your library, and `review_lo` is where a bad number bites — set it too low and keepers start landing in `exclude/`. Run a few hundred labeled photos through and read what came back: `exiftool -UserComment` prints one photo's probabilities out of its own file, and `decisions.tsv` names the question behind every exclusion.
 
 Two server-side details are worth confirming before a long run, because if either is wrong it fails *every* photo rather than a few: `/v1/systemone` reads label probabilities, so llama-server may need `--logprobs-mode raw_logprobs`; and every request sends `"state": null` with the image as the whole state, which some checkpoints reject. The cheap test is an `ingest` over a handful of photos — a server that has this wrong fails all of them, and the summary line says so in seconds.
 

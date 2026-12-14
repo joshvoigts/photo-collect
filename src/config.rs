@@ -19,25 +19,32 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 #                                          # Several roots are one library: a photo
 #                                          # found under two of them dedupes like any copy.
 # final  = "/mnt/usb/photos/final"       # keepers, one flat folder
-# review = "/mnt/usb/photos/review"      # awaiting a human: unsure, or undecided
 # exclude = "/mnt/usb/photos/exclude"    # out of the library: the model's no, or yours
 # errors = "/mnt/usb/photos/errors"      # converted copies of photos that failed; optional
 
 [model]
-# url = "http://192.0.2.50:8080"       # llama-server base URL; a trailing /v1 is tolerated
+# url = "http://192.0.2.50:8080"       # llama-server base URL; a trailing /v1 is tolerated.
+#                                         # `ingest` needs it: a run that cannot ask cannot decide,
+#                                         # and there is no folder left to park the results in.
 # name = "d1-2B"                         # sent as the request's "model"; llama-server rejects a request without one
 # exclude_categories = ["blur", "sensitive", "document", "screenshot"]
 #                                         # the only answers that throw a photo out of the library.
 #                                         # Anything else stays, however unrecognised: no question
 #                                         # gets a veto over what counts as worth keeping. Set to []
 #                                         # to exclude nothing by content at all.
-# review_lo = 0.35                       # an excluded answer inside this band goes to review/ for
-# review_hi = 0.65                       # a human; past review_hi it is excluded, under review_lo it
-#                                         # was nothing anyone objected to. Only excluded questions
-#                                         # are read, so a wobbly `nature` never sends you a photo —
-#                                         # except one answered with no number at all, which always
-#                                         # asks a human, since that is a failed request rather than
-#                                         # an answer about this photo.
+# review_lo = 0.35                       # an excluded answer at or above this floor takes the photo
+#                                         # out; under it, nobody objected. Unsure is an answer too —
+#                                         # there is no queue — so a wobble is excluded with its
+#                                         # probabilities written into the JPEG, which is what lets a
+#                                         # changed floor re-decide it without asking the model again
+# review_hi = 0.65                       # past this the model was not unsure. It routes nothing:
+#                                         # both halves of the band land in exclude/, and the number
+#                                         # says only which questions carried the exclusion when the
+#                                         # record beside the folder explains one.
+#                                         # Only excluded questions are read at all, so a wobbly
+#                                         # `nature` never costs you a photo — except one answered
+#                                         # with no number at all, which always does, since that is a
+#                                         # failed read rather than an answer about this photo.
 # category_min = 0.5                     # the floor at which an answer counts as a category the
 #                                         # photo has (was spelled keep_threshold)
 
@@ -123,14 +130,17 @@ pub struct Paths {
   pub sources: Vec<PathBuf>,
   #[serde(rename = "final")]
   pub final_dir: Option<PathBuf>,
-  pub review: Option<PathBuf>,
-  /// Where photos that are out of the library live: the model's confident
-  /// exclusions and the ones a human vetoed. The manifest's `decision`
-  /// records which of the two it was. Required, because the tool writes
-  /// here, unlike `errors`.
+  /// Where photos that are out of the library live: the model's exclusions,
+  /// sure and unsure alike, and the ones a human vetoed. The manifest's
+  /// `decision` records which of the two it was. Required, because the tool
+  /// writes here, unlike `errors`.
   ///
   /// Accepts the old `reject` key, which named the folder when only a human
-  /// could put things in it.
+  /// could put things in it. There is no alias for `review`, and that is
+  /// deliberate rather than an oversight: a queue and an exclusion are two
+  /// answers, so folding one key into the other would tell you which one it
+  /// meant only once the photos had landed. Unknown keys are refused at startup,
+  /// which is the same rule that catches `sourse`.
   #[serde(alias = "reject")]
   pub exclude: Option<PathBuf>,
   /// JPEGs of photos that failed, kept so a human can see what broke. Unlike
@@ -165,9 +175,9 @@ pub struct Model {
   pub category_min: f64,
 }
 
-/// The excluded ids and the band a decision is made from. Built here rather than
-/// at each call site so `ingest` and `review` cannot disagree about why a photo
-/// is where it is.
+/// The excluded ids and the two thresholds a decision is made from. Built here
+/// rather than at each call site so the run that places a photo and the record
+/// that later explains it cannot disagree about why it is where it is.
 impl Model {
   pub fn criteria(&self) -> Criteria {
     Criteria::new(
@@ -383,7 +393,10 @@ impl Config {
             );
     }
     let m = &self.model;
-    // An inverted band silently never fires, so nothing would ever be reviewed.
+    // The floor decides and the ceiling explains, so an inverted pair describes a
+    // band nothing can stand inside: `reasons` would then be naming the questions
+    // past a bar the floor already cleared, and the record beside the folder would
+    // explain an exclusion in words nothing agrees with.
     if !(0.0..=1.0).contains(&m.review_lo)
       || !(0.0..=1.0).contains(&m.review_hi)
       || m.review_lo > m.review_hi
@@ -538,7 +551,6 @@ mod tests {
             [paths]
             sources = ["/a", "/a2"]
             final = "/b/final"
-            review = "/b/review"
             exclude = "/b/exclude"
             errors = "/b/errors"
             [model]
@@ -567,7 +579,6 @@ mod tests {
       vec![PathBuf::from("/a"), PathBuf::from("/a2")]
     );
     assert_eq!(c.paths.final_dir.unwrap(), PathBuf::from("/b/final"));
-    assert_eq!(c.paths.review.unwrap(), PathBuf::from("/b/review"));
     assert_eq!(c.paths.exclude.unwrap(), PathBuf::from("/b/exclude"));
     assert_eq!(c.paths.errors.unwrap(), PathBuf::from("/b/errors"));
     assert_eq!(c.model.url.unwrap(), "http://host:8080");
@@ -648,10 +659,22 @@ mod tests {
     );
   }
 
+  /// A key this build does not read fails rather than being ignored. `review` is
+  /// the one worth naming: it is the only retired key that would have been
+  /// *satisfiable* by another folder, and a config quietly accepted with a path
+  /// nothing writes to and nothing reads back is a library nobody can explain.
   #[test]
   fn rejects_unknown_keys() {
     assert!(
       toml::from_str::<Config>("[paths]\nsourse = \"/a\"").is_err()
+    );
+    assert!(
+      toml::from_str::<Config>(
+        "[paths]\nfinal = \"/b/final\"\nexclude = \"/b/exclude\"\nreview = \
+         \"/b/review\""
+      )
+      .is_err(),
+      "a key this build reads nothing from is refused, not ignored"
     );
   }
 
@@ -765,11 +788,11 @@ mod tests {
     let c: Config =
       toml::from_str("[model]\nexclude_categories = []").unwrap();
     c.validate().unwrap();
-    assert!(c
-      .model
-      .criteria()
-      .strongest(&Default::default())
-      .is_none());
+    assert_eq!(
+      decide::classify(&Default::default(), &c.model.criteria()),
+      decide::Decision::Keep,
+      "an empty list judges nothing, so a photo stays where it is"
+    );
   }
 
   /// The old spelling keeps working, because `deny_unknown_fields` would

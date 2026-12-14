@@ -23,30 +23,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// a file manager, as this module reports it. The row state behind the folder is a
 /// mechanical fact about the folder and lives there ([`Folder::status`]); this one
 /// only exists because somebody moved something.
+///
+/// Two gestures, and nothing in between: a photo is in the library or it is out,
+/// which is the whole set of things a file manager can be asked to say.
 fn gesture(folder: Folder) -> MoveKind {
   match folder {
     Folder::Final => MoveKind::Accept,
-    Folder::Review => MoveKind::Reopen,
     Folder::Exclude => MoveKind::Exclude,
   }
-}
-
-/// What the caller of [`decision_in`] has established, which is the only thing
-/// that makes the two readings of one folder differ.
-///
-/// The variants are named for the finding, not for the caller, because the
-/// finding is what the rule turns on: the second half of [`Evidence::Moved`]'s
-/// description is a precondition, and the one bug this function exists to keep
-/// from coming back is a caller asserting it without having checked it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Evidence {
-  /// There is a row, **and the file is not where that row said it was** — which
-  /// is the only question [`decision_in`] is asked here. [`audit`] reaches this
-  /// from inside `if moved`; anywhere else it re-opens a photo that never moved.
-  Moved,
-  /// There is no row — that is why it is rebuilding — so the folder is the whole
-  /// of the evidence and nothing contradicts it.
-  NoRow,
 }
 
 /// What the folder a photo is standing in says its `decision` is, given what the
@@ -57,16 +41,16 @@ pub enum Evidence {
 /// Neither is what the folder says now — the folder is the record, and this is the
 /// rule that turns it back into a word for the database.
 ///
-/// The two callers agree on everything except a photo whose last answer was already
-/// `review`, which is exactly where the evidence differs. To a rebuild the queue is
-/// where the model left it and nothing contradicts that; to an audit this function
-/// is only being called because the file is somewhere the row did not say it was,
-/// so a `review` that came back from somewhere else is a look that is owed again —
-/// and blanking it is what makes the next run ask.
+/// Both readers get the same answer to the same question, which is what let the
+/// parameter that used to say *which* of them was asking go away. The queue was the
+/// only place they parted: a `review` standing in `review/` meant "where the model
+/// left it" to a rebuild and "a look that is owed" to an audit, and the bug that
+/// difference hid is on record in the retired plan — re-deriving a decision from a
+/// folder re-opened a photo that had never moved, and every ordinary run re-asked
+/// the whole pile.
 pub fn decision_in(
   folder: Folder,
   last: Option<&str>,
-  evidence: Evidence,
 ) -> Option<String> {
   let word = |decision: Decision| Some(decision.as_str().to_string());
   match folder {
@@ -76,23 +60,8 @@ pub fn decision_in(
     // model's exclusion and a person's veto are one folder and two facts, and
     // `decision` is the only thing that tells them apart. For an audit that also
     // means a hand move never rewrites who decided: `decision` keeps saying
-    // `exclude` for the model and anything else for you.
+    // `exclude` for the model and `keep` for you.
     Folder::Exclude => last.map(str::to_string),
-    Folder::Review => {
-      // A keeper dragged back here means "look again", so the row's opinion
-      // becomes the queue's. Anything else is a call someone now doubts, so it
-      // goes back to undecided and the next run asks the model again — which is
-      // the whole point of dragging it out of `exclude/`.
-      let doubted = last == Some(Decision::Keep.as_str());
-      // …except to a reader with no row to doubt it: see [`Evidence`].
-      let queued = evidence == Evidence::NoRow
-        && last == Some(Decision::Review.as_str());
-      if doubted || queued {
-        word(Decision::Review)
-      } else {
-        None
-      }
-    }
   }
 }
 
@@ -103,8 +72,6 @@ pub enum MoveKind {
   Accept,
   /// Now in `exclude/`: out of the library, for good.
   Exclude,
-  /// Now in `review/`: back to the human.
-  Reopen,
 }
 
 impl MoveKind {
@@ -112,7 +79,6 @@ impl MoveKind {
     match self {
       MoveKind::Accept => "accept",
       MoveKind::Exclude => "exclude",
-      MoveKind::Reopen => "reopen",
     }
   }
 }
@@ -439,12 +405,12 @@ pub(crate) fn audit(
     let status = folder.status();
     // A folder says something the manifest does not already know only when the
     // file is not where the row says it is. Comparing the *derived* decision as
-    // well — the rule this used to settle on — re-opens a photo that never
-    // moved: a photo the model banded holds `review`, which this arm re-derives
-    // as nothing, so every ordinary run records a `reopen`, the move blanks the
-    // decision, an undecided placed row is unfinished work (`cause`), and the
-    // whole review pile is re-asked forever — and reported to `check` as a
-    // gesture nobody made. What a folder can say is where the file is.
+    // well — the rule this used to settle on — re-opens a photo that never moved:
+    // a decision the folder would re-derive differently is a `move`, the move
+    // rewrites the row, and an overwritten decision is a record of a gesture
+    // nobody made. It cost the whole review pile a model call every run, until
+    // there was no pile left to re-ask. What a folder can say is where the file
+    // is.
     let moved = status != r.status
       || r.out_path.as_deref() != Some(out_path.as_str());
     if moved {
@@ -453,11 +419,7 @@ pub(crate) fn audit(
         out_path,
         kind: gesture(folder),
         status,
-        decision: decision_in(
-          folder,
-          r.decision.as_deref(),
-          Evidence::Moved,
-        ),
+        decision: decision_in(folder, r.decision.as_deref()),
       });
     }
   }
@@ -559,78 +521,36 @@ pub fn check(cfg: &Config, state_path: &Path) -> Result<Report> {
 mod tests {
   use super::*;
 
-  /// The whole of what a folder says about a `decision`, and the one row where
-  /// the two readers part company.
+  /// The whole of what a folder says about a `decision`, once, for both readers.
   ///
-  /// `final/` and `exclude/` mean the same thing to both of them. `review/` does
-  /// not: a `review` already standing in the queue is the model's own banding to
-  /// a rebuild — inventing an undecided row there is how a recovery edits the
-  /// decision it was sent to preserve — and a look still owed to an audit, which
-  /// is only ever asked about a file that left the folder its row named.
+  /// The function used to take a parameter naming *which* of them was asking, and
+  /// the queue was the only place their answers parted: a `review` standing in
+  /// `review/` was the model's own banding to a rebuild and a look still owed to
+  /// an audit. With the folder gone there is one answer to one question, and this
+  /// is it.
   #[test]
-  fn a_folder_says_the_same_thing_to_both_readers_but_once() {
-    let answers = [Some("keep"), Some("exclude"), None];
-    let both = [Evidence::Moved, Evidence::NoRow];
+  fn a_folder_says_the_same_thing_to_both_readers() {
+    // The three words the column can hold: `keep`, `exclude`, and nothing for a
+    // photo the size floor excluded without ever asking.
+    let words = [Some("keep"), Some("exclude"), None];
 
     // In `final/` is somebody's yes, whoever said so last.
-    for last in answers {
-      for evidence in both {
-        assert_eq!(
-          decision_in(Folder::Final, last, evidence).as_deref(),
-          Some("keep"),
-          "final/, last = {last:?}, read by {evidence:?}"
-        );
-      }
-    }
-
-    // `exclude/` keeps whatever word was already on the row: a model's
-    // `exclude` and a hand's `by hand` are one folder and two facts, and
-    // `decision` is the only column that tells them apart.
-    let words =
-      [Some("exclude"), Some("keep"), Some("by hand"), None];
     for last in words {
-      for evidence in both {
-        assert_eq!(
-          decision_in(Folder::Exclude, last, evidence),
-          last.map(str::to_string),
-          "exclude/, last = {last:?}, read by {evidence:?}"
-        );
-      }
-    }
-
-    // `review/`: a keeper dragged back is a decision doubted, and an exclusion
-    // dragged back is one withdrawn. Both readers agree on both.
-    for (last, want) in
-      [(Some("keep"), Some("review")), (Some("exclude"), None)]
-    {
-      for evidence in both {
-        assert_eq!(
-          decision_in(Folder::Review, last, evidence).as_deref(),
-          want,
-          "review/, last = {last:?}, read by {evidence:?}"
-        );
-      }
-    }
-
-    // …and the divergence, asserted rather than described.
-    assert_eq!(
-      decision_in(Folder::Review, Some("review"), Evidence::NoRow)
-        .as_deref(),
-      Some("review"),
-      "a rebuild has no row that was left, so the banding stands"
-    );
-    assert_eq!(
-      decision_in(Folder::Review, Some("review"), Evidence::Moved),
-      None,
-      "an audit is only asked because the file moved, so the queue \
-       is owed another look"
-    );
-    // A word that is nobody's decision is undecided in the queue to both — and
-    // kept exactly as written in `exclude/`, above.
-    for evidence in both {
       assert_eq!(
-        decision_in(Folder::Review, Some("by hand"), evidence),
-        None
+        decision_in(Folder::Final, last).as_deref(),
+        Some("keep"),
+        "final/, last = {last:?}"
+      );
+    }
+
+    // `exclude/` keeps whatever word was already there rather than deriving one:
+    // a model's `exclude` and a hand's `keep` are one folder and two facts, and
+    // `decision` is the only column that tells them apart.
+    for last in words {
+      assert_eq!(
+        decision_in(Folder::Exclude, last),
+        last.map(str::to_string),
+        "exclude/, last = {last:?}"
       );
     }
   }

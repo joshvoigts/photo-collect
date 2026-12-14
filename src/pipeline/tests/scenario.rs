@@ -12,7 +12,7 @@
 //! It is the net step 4 falls into. That step moves 2.1k lines out of `pipeline.rs`
 //! on the promise that nothing a run does changes, and the only proof of a promise
 //! like that is a test which does not care how the work is organised: this one
-//! touches the source tree, the four output folders, the two records beside them and
+//! touches the source tree, the three output folders, the two records beside them and
 //! the manifest file, and judges a run by what ends up where.
 //!
 //! Two seams carry it, both from step 1: a fake judge whose verdicts come from a
@@ -62,7 +62,8 @@ const PHOTOS: [&str; 10] = [
 /// Each member is here for a rule the box has to survive:
 ///
 /// - `sunset.jpg`, `portrait.jpg` — keepers, and the two the caption pass describes.
-/// - `wobbly.jpg` — inside the band, so `review/`. The accept a hand makes.
+/// - `wobbly.jpg` — inside the band, so out on a wobble rather than on an objection,
+///   and the reason `exclude/` holds two kinds of no. The rescue a hand makes.
 /// - `blur.jpg`, `receipt.jpg` — the model's exclusions, one of which a hand
 ///   rescues: the pair an ordinary run must not undo and `--re-ask` must.
 /// - `thumb.jpg` — under the size floor, so excluded by rule before a request for it
@@ -188,7 +189,7 @@ impl Library {
     move_to(&from, dirs.dir_of(into));
   }
 
-  /// Every JPEG in the four folders, bytes and all: the thing a run must not touch
+  /// Every JPEG in the three folders, bytes and all: the thing a run must not touch
   /// when it has nothing to say, and the only proof of "the folders are as they were"
   /// that a re-encoded file cannot sneak past.
   fn contents(&self) -> Vec<(String, Vec<u8>)> {
@@ -225,7 +226,7 @@ impl Library {
   /// Spelled as strings rather than compared as a `Record` so a difference names
   /// itself: the failing line is the column that drifted, not a `Debug` dump a reader
   /// has to decode. `out_path` and `near_of` keep only their basenames, because which
-  /// *folder* a photo is in is a separate claim made at full length against the four
+  /// *folder* a photo is in is a separate claim made at full length against the three
   /// folders; the source path is the list's own label, so a rebuild that re-keyed a
   /// row shows up as a row lost and a row gained rather than as a diff inside a row
   /// nobody can line up.
@@ -512,7 +513,7 @@ fn a_library_survives_losing_its_manifest() {
     .run(
       Options {
         captions: Captions::Missing,
-        ..DECIDING
+        ..OFF
       },
       Some(&captions),
     )
@@ -523,8 +524,8 @@ fn a_library_survives_losing_its_manifest() {
     "the share that was not mounted is a count, not a smaller library"
   );
   assert_eq!(
-    (first.placed, first.keep, first.review, first.exclude),
-    (6, 2, 1, 2),
+    (first.placed, first.keep, first.exclude),
+    (6, 2, 3),
     "five photos the folders sorted, and the thumbnail the floor sorted"
   );
   assert_eq!(
@@ -574,7 +575,7 @@ fn a_library_survives_losing_its_manifest() {
       ("scan.cr2", "none"),
       ("sunset.jpg", "final"),
       ("thumb.jpg", "exclude"),
-      ("wobbly.jpg", "review"),
+      ("wobbly.jpg", "exclude"),
     ]
   );
 
@@ -613,7 +614,7 @@ fn a_library_survives_losing_its_manifest() {
 
   // ── The second run: it settles the folders and asks nobody anything. ─────
   let before_moves = lib.contents();
-  let second = lib.run(DECIDING, None).unwrap();
+  let second = lib.run(OFF, None).unwrap();
   assert_eq!(
     second.todo, 0,
     "a folder move is not a decision to redo"
@@ -627,8 +628,8 @@ fn a_library_survives_losing_its_manifest() {
     lib.contents(),
     before_moves,
     "and settling the folders re-encoded nothing: the file a hand moved is the \
-     file the row goes on pointing at, which is the whole reason accepting a \
-     pile of review photos is free"
+     file the row goes on pointing at, which is the whole reason rescuing a \
+     pile out of `exclude/` is free"
   );
   assert_eq!(
     lib.shelves(),
@@ -814,7 +815,7 @@ fn a_library_survives_losing_its_manifest() {
   // nothing in that costs a model call, because a hash answers for a duplicate and a
   // rule answers for a RAW this build cannot read. Without this, the leniency above is
   // a claim about the format that nothing checks.
-  let third = lib.run(DECIDING, None).unwrap();
+  let third = lib.run(OFF, None).unwrap();
   assert_eq!(
     third.todo, 3,
     "the two copies and the RAW: every photo whose row the rebuild could not \
@@ -892,7 +893,7 @@ fn re_asking_a_library_hands_the_last_word_back_to_the_model() {
     .run(
       Options {
         captions: Captions::Missing,
-        ..DECIDING
+        ..OFF
       },
       Some(&captions),
     )
@@ -902,7 +903,7 @@ fn re_asking_a_library_hands_the_last_word_back_to_the_model() {
   lib.move_file("receipt.jpg", Folder::Final);
   lib.move_file("wobbly.jpg", Folder::Final);
   lib.move_file("portrait.jpg", Folder::Exclude);
-  lib.run(DECIDING, None).unwrap();
+  lib.run(OFF, None).unwrap();
   let criteria = lib.cfg.model.criteria();
   let overruled =
     |name: &str| overruled_by_a_hand(&lib.sc.row(name), &criteria);
@@ -937,13 +938,14 @@ fn re_asking_a_library_hands_the_last_word_back_to_the_model() {
       ("portrait.jpg", "exclude"),
       ("portrait-copy.jpg", "none"),
       ("portrait-reexport.jpg", "none"),
-      // Both rescues, undone: the model gets the last word, which is what the
-      // warning above is the operator's chance to refuse.
+      // Both rescues, undone: the model gets the last word, which is what
+      // the warning above is the operator's chance to refuse. `wobbly.jpg` went
+      // out on a wobble and comes back out on the same one.
       ("receipt.jpg", "exclude"),
       ("scan.cr2", "none"),
       ("sunset.jpg", "final"),
       ("thumb.jpg", "exclude"),
-      ("wobbly.jpg", "review"),
+      ("wobbly.jpg", "exclude"),
     ]
   );
   assert!(
@@ -981,25 +983,25 @@ fn re_asking_a_library_hands_the_last_word_back_to_the_model() {
   );
 }
 
-/// The review pile is the pile that *waits*, so it is the pile an ordinary run must
-/// never charge for — and the one thing every other test here does is move a photo out
-/// of it, which is exactly how the question goes unasked.
+/// There is no queue, which is not the same as there being nothing to look at: a photo
+/// whose answer was a wobble is excluded *by* that wobble, keeps its probabilities in
+/// the file beside it, and is not asked about again by anything short of `--re-ask`.
 ///
-/// Nothing is moved below. A row already sitting in `review/` with a `review` decision
-/// is the model's own placement, and if the audit re-derives that word from the folder
-/// the photo never left it comes out undecided — and an undecided placed row is
-/// unfinished work, so the run re-encodes it, re-asks the model, and prints the whole
-/// pile to `check` as a gesture nobody made. Every day the pile waits, and forever.
+/// What this replaces is the bug the retired plan has on record. A `review` standing in
+/// `review/` meant "where the model left it" to one reader and "a look that is owed" to
+/// the other, so an ordinary run re-derived an undecided row out of a folder the photo
+/// had never left, called that unfinished work, re-encoded the photo, re-asked the model,
+/// and printed the whole pile to `check` as a gesture nobody had made. Every day the pile
+/// waited, and forever. One folder and one word leave nothing to re-derive.
 #[test]
-fn an_ordinary_run_leaves_the_review_pile_alone() {
+fn a_wobble_is_an_answer_and_nobody_asks_again() {
   let lib = Library::new();
-  lib.run(DECIDING, None).unwrap();
-  assert_eq!(lib.sc.landed_in("wobbly.jpg"), "review");
+  lib.run(OFF, None).unwrap();
+  assert_eq!(lib.sc.landed_in("wobbly.jpg"), "exclude");
 
-  // `check` is the command that tells an operator what to look at. A queue that
-  // reports itself as a pile of moves is the finding that teaches them to stop
-  // reading it — and `ingest` applies the very same audit, so a move reported here
-  // is a model call spent there.
+  // `check` is the command that tells an operator what to look at, so it is the
+  // one that must not report a placement as a gesture: `ingest` applies the very
+  // same audit, and a move reported here is a model call spent there.
   let report = lib.check();
   assert!(
     report.is_empty(),
@@ -1009,22 +1011,49 @@ fn an_ordinary_run_leaves_the_review_pile_alone() {
   );
 
   let asked = lib.sc.asked();
-  let jpeg = std::fs::read(
-    lib.sc.row("wobbly.jpg").out_path.expect("in the queue"),
-  )
-  .unwrap();
-  let second = lib.run(DECIDING, None).unwrap();
-  assert_eq!(second.todo, 0, "the queue found nothing to do");
+  let jpeg =
+    std::fs::read(lib.sc.row("wobbly.jpg").out_path.expect("a JPEG"))
+      .unwrap();
+  let second = lib.run(OFF, None).unwrap();
+  assert_eq!(
+    second.todo, 0,
+    "an exclusion is terminal, wobble or not"
+  );
   assert_eq!(
     lib.sc.asked(),
     asked,
-    "and asked nothing to find it out: the review pile is somebody else's job"
+    "and nothing was asked to find that out"
   );
   let row = lib.sc.row("wobbly.jpg");
+  assert_eq!(row.status, Status::Excluded);
   assert_eq!(
     row.decision.as_deref(),
-    Some("review"),
-    "still banded, not undecided"
+    Some("exclude"),
+    "unsure is an answer, and an answer is a decision"
+  );
+  assert_eq!(
+    decide::explain(
+      row.decision.as_deref(),
+      row
+        .answers
+        .as_deref()
+        .and_then(decide::Answers::from_json)
+        .as_ref(),
+      &lib.cfg.model.criteria(),
+    )
+    .as_deref(),
+    Some("exclude(blur)"),
+    "the row says which question it wobbled on"
+  );
+  // …and so does the JPEG. Step 1's claim is that an unsure photo carries its own
+  // record, and `exclude/` is the appeal path: the file a person is holding has to
+  // be able to say why it is out, or the drag back into `final/` is a guess. The
+  // keeper-side half of this is `a_placed_jpeg_carries_the_provenance_the_row_claims`;
+  // this is the half where losing it actually costs something.
+  assert_eq!(
+    packet(&lib, "wobbly.jpg").answers.as_deref(),
+    row.answers.as_deref(),
+    "the probabilities that excluded it are inside the file, not only in the row"
   );
   assert_eq!(
     std::fs::read(row.out_path.expect("still there")).unwrap(),
@@ -1049,7 +1078,7 @@ fn a_third_frame_moves_the_size_the_keeper_quotes() {
     .run(
       Options {
         captions: Captions::Missing,
-        ..DECIDING
+        ..OFF
       },
       Some(&captions),
     )
@@ -1061,7 +1090,7 @@ fn a_third_frame_moves_the_size_the_keeper_quotes() {
   );
 
   lib.admit_copy("portrait-third.jpg", "portrait.jpg");
-  let third = lib.run(DECIDING, None).unwrap();
+  let third = lib.run(OFF, None).unwrap();
   assert_eq!(
     (third.scanned, third.dup_exact, third.todo),
     (11, 1, 1),
@@ -1132,7 +1161,7 @@ fn a_renamed_source_retitles_its_keeper_and_its_size() {
   let mut sc = Scenario::tagged("rename");
   sc.photo("sunset.jpg", Verdict::Say(KEEP));
   let cfg = sc.config();
-  sc.run(&cfg, DECIDING).unwrap();
+  sc.run(&cfg, OFF).unwrap();
   let out = sc.row("sunset.jpg").out_path.expect("placed");
   let stamped = std::fs::metadata(&out).unwrap().len() as i64;
 
@@ -1142,7 +1171,7 @@ fn a_renamed_source_retitles_its_keeper_and_its_size() {
     sc.fx.s.join("example-location-zoo.jpg"),
   )
   .unwrap();
-  let again = sc.run(&cfg, DECIDING).unwrap();
+  let again = sc.run(&cfg, OFF).unwrap();
   assert_eq!(
     (again.scanned, again.todo, again.renamed, again.restamped, again.placed),
     (1, 1, 1, 1, 0),

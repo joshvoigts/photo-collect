@@ -321,18 +321,19 @@ fn identity_of(
 ///   so printing it here would attribute a stalled model server to the model's own
 ///   opinion about the photo.
 /// - A **decision of `exclude`** carries the questions behind it, derived from the
-///   stored probabilities by the same function `photo-collect review` prints, so one
-///   photo cannot be explained two ways by two commands. The word itself decides who
-///   acted, before the questions are read at all: only the model writes `exclude`, so
-///   a row whose probabilities are missing still reads as the model's, not as a hand's.
-/// - A **decision that is not `exclude`** means a hand: a keeper or a review photo
-///   sitting in `exclude/` got there through a file manager, and its old opinion is
-///   left visible beside the `by hand` rather than quietly overwritten.
+///   stored probabilities by [`decide::explain`] — the same call every other listing
+///   makes, so one photo cannot be explained two ways by two commands. The word
+///   itself decides who acted, before the questions are read at all: only the model
+///   writes `exclude`, so a row whose probabilities are missing still reads as the
+///   model's, not as a hand's.
+/// - A **decision that is not `exclude`** means a hand: a keeper dragged into
+///   `exclude/` got there through a file manager, and its old opinion is left visible
+///   beside the `by hand` rather than quietly overwritten.
 /// - **No decision and an `error`** means a rule spoke where the model did not, and the
 ///   only rule that does that today is the size floor — which writes its reason into
 ///   `error`, spelled `too small: 600x800`.
-/// - **No decision and no error** leaves nobody on record, and there is left one
-///   candidate: a hand, moving a row the model had never answered for.
+/// - **No decision and no error** leaves nobody on record, and there is one
+///   candidate left: a hand, moving a row the model had never answered for.
 fn reason(row: &DecisionRow, criteria: &Criteria) -> String {
   if row.status == Status::Error {
     return row
@@ -778,7 +779,8 @@ mod tests {
         .unwrap();
     let c = criteria();
 
-    // The model: the questions behind it, spelled exactly as `review` spells them.
+    // The model: the questions behind it, spelled as [`decide::explain`] spells
+    // them and nobody else's way.
     let mut model = row(Status::Excluded, "/x/a.jpg");
     model.decision = Some("exclude".into());
     model.answers = Some(answers.to_json());

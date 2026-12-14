@@ -20,8 +20,7 @@ mod provenance;
 mod rebuild;
 mod walk;
 
-use decide::Answers;
-use manifest::{DecisionFilter, Manifest, Record, Status};
+use manifest::{Manifest, Status};
 use model::Http;
 use occasion::Sweep;
 use pipeline::Captions;
@@ -54,11 +53,9 @@ enum Cmd {
     /// Flat folder for keepers
     #[arg(long = "final")]
     final_dir: Option<PathBuf>,
-    /// Folder for photos the model was unsure about, plus undecided ones
-    #[arg(long)]
-    review: Option<PathBuf>,
     /// Folder for photos that are out of the library: the model's
-    /// exclusions, plus any photo you move there yourself
+    /// exclusions, sure and unsure alike, plus any photo you move there
+    /// yourself
     #[arg(long)]
     exclude: Option<PathBuf>,
     /// Folder for converted copies of photos that failed; optional
@@ -108,12 +105,10 @@ enum Cmd {
     /// says how many stand in for themselves.
     #[arg(long)]
     from_files: bool,
-    /// Report what would be processed without touching anything
+    /// Report what would be processed without touching anything. The one run
+    /// that gets by without `[model].url`: it asks nothing of anybody
     #[arg(long)]
     dry_run: bool,
-    /// Convert and dedupe without calling the decision model
-    #[arg(long)]
-    no_decide: bool,
   },
   /// Show manifest statistics
   Stats {
@@ -137,9 +132,9 @@ enum Cmd {
   /// digest in the library, which is the one outcome this command is forbidden.
   Rebuild {
     /// Rebuild the library at this folder instead of at `[paths]`: a restored backup,
-    /// or a drive mounted somewhere else. Reads `final/`, `review/`, `exclude/` and
-    /// `errors/` beneath it, under the names `[paths]` gives them, plus the two
-    /// records beside `exclude/`.
+    /// or a drive mounted somewhere else. Reads `final/`, `exclude/` and `errors/`
+    /// beneath it, under the names `[paths]` gives them, plus the two records beside
+    /// `exclude/`.
     #[arg(long)]
     from: Option<PathBuf>,
     /// The library's path salt: required for a rebuild with no existing manifest to
@@ -159,23 +154,10 @@ enum Cmd {
   /// same functions, so it cannot produce a file a run would disagree with.
   Export {
     /// Folder whose parent holds the records (default: [paths].exclude). One folder
-    /// for both files: `[paths]` lets `final`, `review` and `exclude` sit on three
-    /// mounts, and a record split across three is three records.
+    /// for both files: `[paths]` lets `final` and `exclude` sit on separate mounts,
+    /// and a record split across two is two records.
     #[arg(long)]
     exclude: Option<PathBuf>,
-  },
-  /// List photos awaiting human review, with the question that decided them and
-  /// the categories they were given
-  Review {
-    /// Review folder whose contents to list (default: [paths].review)
-    #[arg(long)]
-    review: Option<PathBuf>,
-    /// Maximum number of rows (default 50)
-    #[arg(long)]
-    limit: Option<usize>,
-    /// Only rows with this decision: keep, review, exclude, or undecided
-    #[arg(long)]
-    decision: Option<String>,
   },
   /// List the occasions: runs of photos that came off one camera in one
   /// afternoon, grouped from capture times rather than asked of the model
@@ -248,7 +230,6 @@ fn main() -> Result<()> {
     Cmd::Ingest {
       source,
       final_dir,
-      review,
       exclude,
       errors,
       server,
@@ -260,7 +241,6 @@ fn main() -> Result<()> {
       describe,
       re_describe,
       dry_run,
-      no_decide,
       from_files,
     } => {
       let mut cfg = load_cfg(cli.config.as_deref())?;
@@ -269,9 +249,6 @@ fn main() -> Result<()> {
       }
       if final_dir.is_some() {
         cfg.paths.final_dir = final_dir;
-      }
-      if review.is_some() {
-        cfg.paths.review = review;
       }
       if exclude.is_some() {
         cfg.paths.exclude = exclude;
@@ -323,7 +300,6 @@ fn main() -> Result<()> {
           re_ask,
           captions,
           dry_run,
-          no_decide,
           from_files,
         },
         &state,
@@ -598,87 +574,6 @@ fn main() -> Result<()> {
         }
       }
     }
-    Cmd::Review {
-      review,
-      limit,
-      decision,
-    } => {
-      let mut cfg = load_cfg(cli.config.as_deref())?;
-      if review.is_some() {
-        cfg.paths.review = review;
-      }
-      let review_dir = cfg.paths.review.context(
-        "no review directory: set [paths].review or pass --review",
-      )?;
-      // `run` canonicalizes before it writes `out_path`, so match its
-      // spelling or the prefix test would find nothing — which means the same
-      // one function the folders are resolved with, not a second `canonicalize`
-      // that could grow a different fallback.
-      let review_dir = dirs::canonical(&review_dir);
-      // Matched against the strings the manifest stores, so a typo fails
-      // here rather than silently listing nothing.
-      let filter = match decision.as_deref() {
-        None => DecisionFilter::Any,
-        Some("undecided") => DecisionFilter::Undecided,
-        Some(d @ ("keep" | "review" | "exclude")) => {
-          DecisionFilter::Is(d)
-        }
-        Some(other) => {
-          bail!("unknown decision {other}: expected keep, review, exclude, or undecided")
-        }
-      };
-      let m = Manifest::open(&config::state_path()?)?;
-      let rows =
-        m.review_list(&review_dir, limit.unwrap_or(50), filter)?;
-      if rows.is_empty() {
-        println!("nothing in {}", review_dir.display());
-        return Ok(());
-      }
-      // Built once: the same criteria `ingest` used, so a listing cannot
-      // explain a photo differently from the run that placed it.
-      let criteria = cfg.model.criteria();
-      for r in &rows {
-        let name = r
-          .out_path
-          .as_deref()
-          .map(|p| {
-            Path::new(p)
-              .file_name()
-              .map(|n| n.to_string_lossy().into_owned())
-              .unwrap_or_else(|| p.to_string())
-          })
-          .unwrap_or_default();
-        // `error` carries why a row got no decision (a size floor, a
-        // failed request), which is otherwise invisible in a folder.
-        let note = r
-          .error
-          .as_deref()
-          .map(|e| format!("  [{e}]"))
-          .unwrap_or_default();
-        // One read of the stored answers: the number the decision came from and
-        // the names the photo was given both come out of it, so neither can
-        // disagree with the folder the file is sitting in.
-        let answers =
-          r.answers.as_deref().and_then(Answers::from_json);
-        let called = answers
-          .as_ref()
-          .map(|a| a.categories(cfg.model.category_min))
-          .unwrap_or_default();
-        println!(
-          "{:<28} {:<24} {:<16} {:<24} <- {}{}",
-          name,
-          why(r, answers.as_ref(), &criteria),
-          judged(answers.as_ref(), &criteria),
-          if called.is_empty() {
-            "-".into()
-          } else {
-            called.join(",")
-          },
-          r.src_path,
-          note,
-        );
-      }
-    }
     Cmd::Occasions {
       refresh,
       since,
@@ -922,7 +817,7 @@ fn main() -> Result<()> {
       for hit in &hits {
         let file = Path::new(&hit.out_path);
         // The folder the row points at, spelled as the row spells it: `final/`
-        // or `review/` is the part that turns a match into a file you can open,
+        // or `exclude/` is the part that turns a match into a file you can open,
         // and the filename alone cannot say which one it is in.
         let folder = file
           .parent()
@@ -987,39 +882,5 @@ fn refresh_records(cfg: &config::Config, m: &Manifest) {
       "warning: the records beside the photos were not rewritten: \
        {e:#}"
     );
-  }
-}
-
-/// The decision and the questions behind it, e.g. `exclude(blur)` — the shared
-/// sentence, plus the two things this listing has to say when there is no decision to
-/// spell out.
-fn why(
-  r: &Record,
-  answers: Option<&Answers>,
-  criteria: &decide::Criteria,
-) -> String {
-  decide::explain(r.decision.as_deref(), answers, criteria)
-    .unwrap_or_else(|| {
-      // No decision and no probabilities means the tool spoke, not the model:
-      // the size floor is the only rule that does that today.
-      if r.status == Status::Excluded {
-        "excluded".into()
-      } else {
-        "?".into()
-      }
-    })
-}
-
-/// The number the decision was made on, spelled out as `blur=0.82`: the
-/// strongest answer to a question the operator actually excludes, which is the
-/// only number that explains where this file came to rest. A bare probability
-/// would not — it would be a number off a question nobody objected to.
-fn judged(
-  a: Option<&Answers>,
-  criteria: &decide::Criteria,
-) -> String {
-  match a.and_then(|a| criteria.strongest(a)) {
-    Some((id, p)) => format!("{id}={p:.2}"),
-    None => "-".into(),
   }
 }

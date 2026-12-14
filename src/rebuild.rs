@@ -8,7 +8,7 @@
 //! believed, and why the path salt is inherited rather than minted:
 //! [docs/internals.md](../docs/internals.md#rebuild).
 
-use crate::audit::{decision_in, Evidence};
+use crate::audit::decision_in;
 use crate::cluster;
 use crate::config::Config;
 use crate::decide::{self, Answers, Decision};
@@ -34,8 +34,8 @@ struct Found {
 
 /// Which folder a JPEG was read out of, and so what its row's status is.
 ///
-/// Three of the four are a [`Folder`], so their meaning is the audit's and cannot
-/// drift from it — see [`crate::audit::decision_in`]. The fourth is here because a
+/// Two of the three are a [`Folder`], so their meaning is the audit's and cannot
+/// drift from it — see [`crate::audit::decision_in`]. The third is here because a
 /// rebuild sweeps `errors/` too, and that folder is not an answer about the photo
 /// standing in it.
 ///
@@ -52,7 +52,7 @@ struct Found {
 /// here; improving on it in a way that changes what the library does next is not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
-  /// One of the three folders that hold an answer about a photo.
+  /// One of the two folders that hold an answer about a photo.
   Folder(Folder),
   /// `errors/`: a failure awaiting a retry, and the one folder this module reads
   /// that the audit refuses to see a gesture in.
@@ -72,11 +72,9 @@ impl Origin {
   /// What the folder a photo is standing in says its decision is, given what the
   /// answers in its packet classified as.
   ///
-  /// [`crate::audit::decision_in`] is the rule, and this hands it the only
-  /// evidence a rebuild has: the folder and the file, no row. The audit reads the
-  /// same rule with the row in hand and therefore doubts a `review` that came back
-  /// from somewhere else; a rebuild cannot tell that story, so a packet that
-  /// classified `keep` standing in the queue stays `review`.
+  /// [`crate::audit::decision_in`] is the rule, and a rebuild now reads it with
+  /// exactly the same answer the audit does: the queue was the one folder whose
+  /// meaning changed depending on which of them was asking.
   ///
   /// What is *not* a parameter anywhere, in either reader: deriving the decision
   /// from the answers instead of from the folder. That is not a cosmetic
@@ -93,18 +91,14 @@ impl Origin {
     let Origin::Folder(folder) = self else {
       return None;
     };
-    decision_in(
-      folder,
-      said.map(|decision| decision.as_str()),
-      Evidence::NoRow,
-    )
+    decision_in(folder, said.map(|decision| decision.as_str()))
   }
 }
 
 /// What one rebuild did.
 #[derive(Debug, Default)]
 pub struct Report {
-  /// Rows written from a JPEG in `final/` or `review/`.
+  /// Rows written from a JPEG in `final/`.
   pub keepers: usize,
   pub excluded: usize,
   pub errored: usize,
@@ -174,7 +168,7 @@ impl Report {
 
 /// Rebuild the manifest from the files beside and inside the output folders.
 ///
-/// `from` re-roots the library at a folder holding `final/`, `review/` and `exclude/`
+/// `from` re-roots the library at a folder holding `final/` and `exclude/`
 /// — a restored backup, a drive mounted somewhere else — instead of the configured
 /// paths, and reads the two records out of that same folder. `salt` is the one value no
 /// JPEG carries; see [`salt_of`].
@@ -266,12 +260,10 @@ pub fn run(
     let error = reasons.get(&src).map(String::as_str);
     let record = row(found, &src, error, cfg);
     // Counted off the folder rather than the status it was turned into: the two
-    // are the same fact, and the four folders are the whole list, so there is no
+    // are the same fact, and the three folders are the whole list, so there is no
     // leftover case to guess an answer for.
     match found.origin {
-      Origin::Folder(Folder::Final | Folder::Review) => {
-        report.keepers += 1
-      }
+      Origin::Folder(Folder::Final) => report.keepers += 1,
       Origin::Folder(Folder::Exclude) => report.excluded += 1,
       Origin::Errors => report.errored += 1,
     }
@@ -488,7 +480,7 @@ struct Read {
   unreadable: usize,
 }
 
-/// Read every JPEG in the four folders, in parallel, one 64 KiB prefix each.
+/// Read every JPEG in the three folders, in parallel, one 64 KiB prefix each.
 ///
 /// The same shape as `check`'s sweep for the same reason: the work is one read per
 /// file, dominated by how fast the share answers, and a static split lets one stalled
@@ -576,8 +568,8 @@ fn jpegs(dir: &Path) -> Vec<PathBuf> {
 
 /// The row one stamped JPEG describes.
 ///
-/// The folder is the record: `final/` and `review/` both hold photos still in the
-/// library, `exclude/` holds photos out of it, and `errors/` holds failures. That
+/// The folder is the record: `final/` holds photos still in the library,
+/// `exclude/` holds photos out of it, and `errors/` holds failures. That
 /// mapping is the one `audit` applies to a hand moving a file, so a rebuild and a
 /// folder sweep cannot disagree about what a folder means — and neither can the
 /// folder and the packet, because [`Origin::decision`] settles the two the same way
@@ -612,7 +604,7 @@ fn row(
       .is_none()
       .then(|| reason.map(str::to_string))
       .flatten(),
-    Origin::Folder(Folder::Final | Folder::Review) => None,
+    Origin::Folder(Folder::Final) => None,
   };
   // What a failure's JPEG knows about itself and its row does not: see
   // [`Origin::Errors`]. The four columns below are that list — read off the packet
@@ -885,7 +877,7 @@ mod tests {
     }
   }
 
-  /// A library in the shape the tool leaves one: sources in `src/`, the four output
+  /// A library in the shape the tool leaves one: sources in `src/`, the output
   /// folders under `lib/`, the records beside `lib/exclude/`.
   struct Fixture {
     s: PathBuf,
@@ -898,7 +890,7 @@ mod tests {
     fn new(tag: &str) -> Self {
       let root = TempDir::new(tag);
       let s = root.0.join("src");
-      for dir in ["final", "review", "exclude", "errors"] {
+      for dir in ["final", "exclude", "errors"] {
         std::fs::create_dir_all(root.0.join("lib").join(dir))
           .unwrap();
       }
@@ -920,7 +912,6 @@ mod tests {
         paths: Paths {
           sources: vec![self.s.clone()],
           final_dir: Some(lib.join("final")),
-          review: Some(lib.join("review")),
           exclude: Some(self.exclude.clone()),
           errors: Some(lib.join("errors")),
         },
@@ -955,14 +946,24 @@ mod tests {
     std::fs::write(path, buf).unwrap();
   }
 
-  const SKIPPING: Options = Options {
+  const OFF: Options = Options {
     retry_errors: false,
     dry_run: false,
-    no_decide: true,
     re_ask: false,
     captions: Captions::Off,
     from_files: false,
   };
+
+  /// A library, built the way a run builds one — re-encode, ask, place — with the
+  /// judge of [`pipeline::keep_everything`] finding every photo worth keeping. These
+  /// tests are about what a recovery reads back out of a JPEG, not about what a model
+  /// made of it, and keepers in `final/` are what a rebuild has to have to rebuild.
+  fn ask_and_keep(
+    cfg: &Config,
+    db: &Path,
+  ) -> Result<pipeline::Summary> {
+    pipeline::keep_everything(cfg, OFF, db)
+  }
 
   fn statuses(m: &Manifest) -> Vec<(String, i64)> {
     m.stats(0.5).unwrap().by_status
@@ -1070,7 +1071,7 @@ mod tests {
       .unwrap();
     make_jpeg(&fx.s.join("b.jpg"), 1);
     let cfg = fx.config();
-    pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    ask_and_keep(&cfg, &fx.db).unwrap();
 
     // One of the two keepers is dragged into `exclude/` by hand and then deleted from
     // there: the decision stands, the file does not. It is deliberately `b.jpg`'s —
@@ -1091,9 +1092,9 @@ mod tests {
     let moved =
       fx.exclude.join(Path::new(&vetoed).file_name().unwrap());
     std::fs::rename(&vetoed, &moved).unwrap();
-    pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    ask_and_keep(&cfg, &fx.db).unwrap();
     std::fs::remove_file(&moved).unwrap();
-    pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    ask_and_keep(&cfg, &fx.db).unwrap();
 
     let before = Manifest::open(&fx.db).unwrap();
     let salt = before.library().unwrap().salt.clone();
@@ -1197,7 +1198,7 @@ mod tests {
       // Between the two photos, so one leaves on a rule and one on a hand.
       cfg.output.min_long_side = 97;
       cfg.output.identity = form;
-      pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+      ask_and_keep(&cfg, &fx.db).unwrap();
 
       // The hand move, applied by the run that notices it; then the file is emptied
       // out of `exclude/`, which leaves the decision and not the JPEG.
@@ -1215,9 +1216,9 @@ mod tests {
       let hand = jpeg_of("hand.jpg");
       let dragged = fx.exclude.join(hand.file_name().unwrap());
       std::fs::rename(&hand, &dragged).unwrap();
-      pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+      ask_and_keep(&cfg, &fx.db).unwrap();
       std::fs::remove_file(&dragged).unwrap();
-      pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+      ask_and_keep(&cfg, &fx.db).unwrap();
 
       let before = Manifest::open(&fx.db).unwrap();
       let salt = before.library().unwrap().salt.clone();
@@ -1323,7 +1324,7 @@ mod tests {
       // The share comes back. Every placeholder becomes a path again — a rename,
       // paid for by one read and no model call — and no photo is re-encoded or
       // retired on the way.
-      let again = pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+      let again = ask_and_keep(&cfg, &fx.db).unwrap();
       assert_eq!(again.errors, 0, "{form:?}");
       assert_eq!(
         again.gone, 0,
@@ -1363,7 +1364,7 @@ mod tests {
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let mut cfg = fx.config();
     cfg.output.identity = IdentityForm::None;
-    pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    ask_and_keep(&cfg, &fx.db).unwrap();
 
     let m = Manifest::open(&fx.db).unwrap();
     let salt = m.library().unwrap().salt.clone();
@@ -1411,13 +1412,13 @@ mod tests {
     make_jpeg(&fx.s.join("a.jpg"), 0);
     make_jpeg(&fx.s.join("b.jpg"), 1);
     let cfg = fx.config();
-    pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    ask_and_keep(&cfg, &fx.db).unwrap();
     let salt =
       Manifest::open(&fx.db).unwrap().library().unwrap().salt;
     lose(&fx.db);
     run(&cfg, &fx.db, None, Some(&salt)).unwrap();
 
-    let after = pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    let after = ask_and_keep(&cfg, &fx.db).unwrap();
     assert_eq!(
       after.todo, 0,
       "not one keeper looks changed: size and mtime came out of the packet"
@@ -1441,7 +1442,7 @@ mod tests {
     let fx = Fixture::new("unmounted");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let cfg = fx.config();
-    pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    ask_and_keep(&cfg, &fx.db).unwrap();
     let salt =
       Manifest::open(&fx.db).unwrap().library().unwrap().salt;
     lose(&fx.db);
@@ -1478,7 +1479,7 @@ mod tests {
 
     // Mount the share. The source arrives at a path the manifest has never seen, and
     // the content hash is what puts the two together.
-    let again = pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    let again = ask_and_keep(&cfg, &fx.db).unwrap();
     assert_eq!(again.renamed, 1, "the digest became a path");
     assert_eq!(
       again.placed, 0,
@@ -1505,7 +1506,7 @@ mod tests {
     let fx = Fixture::new("salt-override");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let cfg = fx.config();
-    pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    ask_and_keep(&cfg, &fx.db).unwrap();
     let prior =
       Manifest::open(&fx.db).unwrap().library().unwrap().salt;
 
@@ -1545,7 +1546,7 @@ mod tests {
     let fx = Fixture::new("no-salt");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let cfg = fx.config();
-    pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    ask_and_keep(&cfg, &fx.db).unwrap();
     lose(&fx.db);
 
     let err = run(&cfg, &fx.db, None, None).unwrap_err().to_string();
@@ -1597,7 +1598,7 @@ mod tests {
     make_jpeg(&fx.s.join("a.jpg"), 0);
     make_jpeg(&fx.s.join("b.jpg"), 1);
     let cfg = fx.config();
-    pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    ask_and_keep(&cfg, &fx.db).unwrap();
 
     let before = Manifest::open(&fx.db).unwrap();
     let listing = Listing {
@@ -1653,9 +1654,9 @@ mod tests {
   ///
   /// `--from` is the flag for a restored backup or a drive mounted somewhere else, and
   /// the shape of a library is the names in `[paths]` joined to the new root rather
-  /// than the literals `final` and `review`. So the test renames the keeper folder in
+  /// than the literals `final` and `exclude`. So the test renames the keeper folder in
   /// the copy and says so in config: a `--from` that read the configured folders, or
-  /// that looked for a folder called `review`, reports an empty library with total
+  /// that looked for a folder called `final`, reports an empty library with total
   /// confidence, which is the one outcome this step refuses everywhere else.
   #[test]
   fn rebuilding_from_a_folder_reads_that_folder_and_no_other() {
@@ -1665,7 +1666,7 @@ mod tests {
       .unwrap();
     make_jpeg(&fx.s.join("b.jpg"), 1);
     let cfg = fx.config();
-    pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    ask_and_keep(&cfg, &fx.db).unwrap();
 
     // A named occasion, so the records beside the photos are in scope too.
     let before = Manifest::open(&fx.db).unwrap();
@@ -1684,14 +1685,14 @@ mod tests {
     let lib = fx.exclude.parent().unwrap().to_path_buf();
     let backup = lib.parent().unwrap().join("backup");
     copy_dir(&lib, &backup);
-    std::fs::rename(backup.join("review"), backup.join("pending"))
+    std::fs::rename(backup.join("final"), backup.join("keepers"))
       .unwrap();
     // The library still sitting where config points loses its record: a label read
     // back here came out of the copy, and from nowhere else.
     std::fs::remove_file(lib.join("occasions.tsv")).unwrap();
     let cfg = Config {
       paths: Paths {
-        review: Some(lib.join("pending")),
+        final_dir: Some(lib.join("keepers")),
         ..cfg.paths.clone()
       },
       ..cfg.clone()
@@ -1734,7 +1735,7 @@ mod tests {
     let fx = Fixture::new("preserved");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let cfg = fx.config();
-    pipeline::run(&cfg, SKIPPING, &fx.db).unwrap();
+    ask_and_keep(&cfg, &fx.db).unwrap();
     let salt =
       Manifest::open(&fx.db).unwrap().library().unwrap().salt;
 

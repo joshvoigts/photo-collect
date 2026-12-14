@@ -28,21 +28,31 @@ Which answers count as bad is a fact about your library, so it belongs in config
 
 A typo in the list fails at startup naming the known questions, because `blurr` would otherwise exclude nothing, quietly, forever.
 
+### Why there is no queue
+
+An answer inside the review band used to go to a `review/` folder for a person to work through. It is gone: a photo whose answers clear no bar is excluded, and goes to `exclude/`.
+
+A queue is a decision deferred, and a deferred decision is one nobody is obliged to make. The pile does not shrink, `stats` cannot count it as either kept or gone, and every other part of the tool has to say which of the two it is — the caption pass would happily spend a night describing photos that are waiting in a folder to be thrown out. "Unsure" turned out not to be a third state of a photo but a property of the answers, and a property of the answers belongs in the probabilities, where it can be re-read against a different threshold without asking the model again.
+
+What makes this safe rather than merely tidier is that an exclusion keeps its JPEG and carries those probabilities inside it: the appeal is a drag into `final/`, no conversation with a model, and the row goes on showing what the model said next to what you did with it. A wrong threshold is therefore a config edit and a re-run — see [why re-running is cheap](#why-re-running-is-cheap-the-cache-key-and-the-cascade).
+
+What is *not* an answer about a photo is a run that could not ask one. A refused connection or a reply that will not parse is recorded as `error`, retried by `--retry-errors`, and never routed to `exclude/`: without that line, one bad afternoon with `llama-server` would file a few thousand photos into the folder the operator is told is out of the library.
+
 ### Why the categories are descriptive only
 
 Nothing routes a photo on the strength of being `food` or `urban`, so a wrong category costs you a bad query and never a photo. The cost is that `stats` is only as good as the labels, and the labels are a small model's first guess at your life.
 
 ## Why the folders are the interface
 
-You never need SQL, or this tool, to correct a decision: move a JPEG and the folder it ends up in *is* the answer. That is what makes the library auditable with `ls`, and it is why the tool writes only three of the four folders.
+You never need SQL, or this tool, to correct a decision: move a JPEG and the folder it ends up in *is* the answer. That is what makes the library auditable with `ls`, and it is why the tool writes only two of the three folders.
 
 The split between `status` and `decision` is what makes the gesture expressive enough. The folder says who acted on the photo and the row keeps both:
 
 - A model exclusion goes to `exclude/` with `decision=exclude`.
 - A photo you drag there also goes to `exclude/`, and keeps whatever `decision` it had — which is how `decisions.tsv` can print `keep by hand` beside the model's opinion, rather than overwriting it.
-- `errors/` is deliberately *not* one of the three folders a file can answer with: a photo in it is not a decision about the photo, it is a failure awaiting a retry. `audit` must not read a gesture into it. `rebuild` still reads that folder, because an errored photo's JPEG is stamped, so its identity and hashes are recoverable even when its decision is not.
+- `errors/` is deliberately *not* one of the two folders a file can answer with: a photo in it is not a decision about the photo, it is a failure awaiting a retry. `audit` must not read a gesture into it. `rebuild` still reads that folder, because an errored photo's JPEG is stamped, so its identity and hashes are recoverable even when its decision is not.
 
-`review/` is likewise not a separate status. Both `final/` and `review/` hold `status=placed`; what differs is the `decision` column, because both are photos still in the library.
+So `status=placed` means exactly one folder now: a photo still in the library is in `final/`, and there is no second place one can be standing.
 
 ### Why deleting means "lost" outside `exclude/`
 
@@ -54,7 +64,7 @@ An exclusion is a decision about the *contents*, not about a JPEG. So `exclude/`
 
 ### Why the disk outranks the manifest
 
-A row that says `placed` is only skipped while its JPEG is actually there. Files you move or delete by hand are re-created on the next run instead of being quietly missing forever. `photo-collect review` reads the same way: it lists what is sitting in the review folder, not what the decisions say, so it cannot disagree with `ls`.
+A row that says `placed` is only skipped while its JPEG is actually there. Files you move or delete by hand are re-created on the next run instead of being quietly missing forever. What a run prints follows the folders for the same reason: `folders: accept 4 · exclude 11` counts files that are not where their rows point, never decisions the database happens to hold.
 
 Failing never costs you work already done either: a photo placed on an earlier run keeps its JPEG and its row even if a later attempt on it fails, and it gives back its slot in the dedup index so its burst-mates are not filed as duplicates of a photo that was never placed.
 
@@ -158,11 +168,11 @@ A keeper carries its own record. Three things have no keeper to carry them: the 
 
 They are **generated, never maintained** — a rendering of the manifest, one query and one write each, at the end of every run. There is nothing to merge and nothing to keep in step by hand. Neither is rewritten unless its bytes changed, so a run that learned nothing leaves both files' mtimes where they were.
 
-They are one file for both `decisions.tsv` and `occasions.tsv` in the *same* directory because `[paths]` lets `final`, `review` and `exclude` sit on three mounts, and a record split across three is three records.
+They are one file for both `decisions.tsv` and `occasions.tsv` in the *same* directory because `[paths]` lets `final` and `exclude` sit on two mounts, and a record split across them is two records.
 
 ### Why `reason` says who acted
 
-Because the file is read by a human trying to remember why four hundred receipts left the library. `exclude(blur)` is the model, spelled out of the stored probabilities exactly as `review` spells it; `keep by hand` is a photo you dragged into `exclude/` yourself, with the model's opinion left visible beside it; `too small: 600x800` is the size floor; and a failure prints its own error text rather than a decision from an earlier attempt that did decide.
+Because the file is read by a human trying to remember why four hundred receipts left the library. `exclude(blur)` is the model, spelled out of the stored probabilities rather than recorded beside them; `keep by hand` is a photo you dragged into `exclude/` yourself, with the model's opinion left visible beside it; `too small: 600x800` is the size floor; and a failure prints its own error text rather than a decision from an earlier attempt that did decide.
 
 `recorded` is when the manifest last wrote the row. A model's decision and a size-floor exclusion are stamped as they happen; a hand is stamped by the run that *notices* the file has moved, which is the next one — the tool is not watching the folders while you drag.
 
@@ -324,15 +334,13 @@ Whichever one a worker reached first, not the sharpest or the earliest shot. Mak
 
 ## Migrations are one-way doors
 
-Rows written by the three-question build keep their decision and lose their probabilities: the `p_keep`/`p_sensitive`/`p_blur` columns are dropped on open, because numbers about questions nobody asks cannot answer "what is this a photo of". Such a photo shows a bare `keep` in `review` and no category in `stats` until `ingest --re-ask` asks it the set the build uses. The same applies to any question that is later renamed or retired: a `pet` row asked when the question was `wildlife` claims no `pet` until it is asked again.
+Every answer is stored per photo in one `answers` column as JSON, so tuning thresholds later is a manifest query rather than a re-run, and changing the question set is a code change rather than a schema migration. A row whose stored numbers name a question this build no longer asks simply claims nothing: a `pet` row asked when the question was `wildlife` has no `pet` in `stats` until `ingest --re-ask` asks it the set the build uses.
 
-That migration runs the first time a new build opens an old manifest, and it is a one-way door: a binary from before it expects those columns and will not open the file afterwards. Copy `db.sqlite3` before the first run of a new build if you want the option of going back. It is cheap — the manifest is one file, and it holds provenance, not photos.
-
-All sixteen current answers are stored per photo in one `answers` column as JSON, so tuning thresholds later is a manifest query rather than a re-run, and changing the question set is a code change rather than a schema migration — an old row's probabilities for a retired question are simply not read.
+What *is* a one-way door is a change to the columns themselves: a binary from before one expects the columns it wrote and will not open the file afterwards. Copy `db.sqlite3` before the first run of a new build if you want the option of going back. It is cheap — the manifest is one file, and it holds provenance, not photos.
 
 ## Where the plans live
 
-**No plan is in progress.** The four phases this tool has had are all shipped, and `docs/` holds the record of each; a new one starts at `PLAN.md` when there is something to plan.
+**The live plan is `PLAN.md`, and its own header says where it has got to** — read that, not this page, which goes stale one step at a time. `docs/` holds the retired record of each finished phase below.
 
 `docs/plan-v4.md` is the most recent: "the seams". It changed no shape this tool has — it put a seam between the pipeline and the two models (`model.rs`'s `Judge` and `Writer`) so the decision path can be tested without a live server, made `status` a type so the terminal and excluded rules are enforced by the compiler rather than by prose, wrapped a whole library in one scenario test, split the audit and the folder resolution out of `pipeline.rs` into `audit.rs` and `dirs.rs` — which also gave the library's layout one owner instead of two — and said the rules that were written twice (the library's clock offset, how a source is spelled in a record) once. What it carries rather than schedules is named there with the reason each thing waits: a stored answer is not yet a resume marker, the perceptual index's single lock until a library makes it measurable, faces, and embeddings over `alt`.
 

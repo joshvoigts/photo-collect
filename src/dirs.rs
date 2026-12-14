@@ -1,12 +1,12 @@
-//! Where the four folders are.
+//! Where the three folders are.
 //!
-//! `final/`, `review/`, `exclude/` and the optional `errors/` *are* the library: a
-//! photo's folder is the human's answer about it, and the two records beside them
-//! live in one of their parents. This module resolves `[paths]` to those folders,
-//! creates them, clears what a killed run left in them, and says where a given
-//! filename stands. It reads nothing about a photo: [`crate::audit`] asks the
-//! folders what they say, [`crate::pipeline`] puts files in them,
-//! [`crate::rebuild`] reads them back whole.
+//! `final/`, `exclude/` and the optional `errors/` *are* the library: a photo's
+//! folder is the human's answer about it, and the two records beside them live in
+//! one of their parents. This module resolves `[paths]` to those folders, creates
+//! them, clears what a killed run left in them, and says where a given filename
+//! stands. It reads nothing about a photo: [`crate::audit`] asks the folders what
+//! they say, [`crate::pipeline`] puts files in them, [`crate::rebuild`] reads them
+//! back whole.
 //!
 //! **The tangle this module unties.** `pipeline::ingest` asks
 //! [`crate::rebuild::index`] for a dedup index built out of the files
@@ -21,14 +21,13 @@ use crate::manifest::Status;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// Where a photo's JPEG is. The folder a file is in *is* the human's answer
-/// about it, so these three double as the gestures a person can make with a
-/// file manager.
+/// Where a photo's JPEG is. The folder a file is in *is* the human's answer about
+/// it, so these two double as the whole set of gestures a person can make with a
+/// file manager: in the library, or out.
 ///
 /// What a folder is worth to a row has two halves. The `status` behind it is
 /// mechanical and lives here ([`Folder::status`]); the `decision` it turns back
-/// into has a second reading depending on who is asking, and lives in
-/// [`crate::audit::decision_in`].
+/// into needs the photo's own history and lives in [`crate::audit::decision_in`].
 ///
 /// `errors/` is deliberately not one of these: a photo in it is not an answer
 /// about the photo, it is a failure awaiting a retry, and `audit` must not read a
@@ -38,17 +37,17 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Folder {
   Final,
-  Review,
   Exclude,
 }
 
 impl Folder {
-  /// The row state this folder implies. `review/` is a state the `decision`
-  /// column spells, not a different status: both folders hold photos still in
-  /// the library. The `decision` half is less mechanical, and is the audit's.
+  /// The row state this folder implies, with no second reading anywhere: with the
+  /// queue gone, a photo still in the library is in `final/` and there is no other
+  /// folder one can be standing in. The `decision` half is less mechanical, and is
+  /// the audit's.
   pub(crate) fn status(self) -> Status {
     match self {
-      Folder::Final | Folder::Review => Status::Placed,
+      Folder::Final => Status::Placed,
       Folder::Exclude => Status::Excluded,
     }
   }
@@ -56,13 +55,12 @@ impl Folder {
 
 /// The output folders, spelled the way rows record them.
 ///
-/// Shared with [`crate::rebuild`], which reads the same three folders plus
+/// Shared with [`crate::rebuild`], which reads the same two folders plus
 /// `errors/` and needs the same canonical spelling the rows use: two resolvers of
 /// `[paths]` would disagree about where the library is, and a rebuild that reads a
 /// different folder than an ingest writes is a rebuild that reports an empty library.
 pub struct Dirs {
   pub final_dir: PathBuf,
-  pub review_dir: PathBuf,
   /// Where excluded photos live, whoever excluded them.
   pub exclude_dir: PathBuf,
   /// Absent when `[paths].errors` is unset: failures then leave no file.
@@ -77,15 +75,11 @@ impl Dirs {
     let final_dir = cfg.paths.final_dir.as_ref().context(
       "no final directory: set [paths].final or pass --final",
     )?;
-    let review_dir = cfg.paths.review.as_ref().context(
-      "no review directory: set [paths].review or pass --review",
-    )?;
     let exclude_dir = cfg.paths.exclude.as_ref().context(
       "no exclude directory: set [paths].exclude or pass --exclude",
     )?;
     Ok(Self {
       final_dir: canonical(final_dir),
-      review_dir: canonical(review_dir),
       exclude_dir: canonical(exclude_dir),
       errors_dir: cfg.paths.errors.as_deref().map(canonical),
     })
@@ -115,10 +109,6 @@ impl Dirs {
         cfg.paths.final_dir.as_deref(),
         "final",
       )),
-      review_dir: canonical(&pick(
-        cfg.paths.review.as_deref(),
-        "review",
-      )),
       exclude_dir: canonical(&pick(
         cfg.paths.exclude.as_deref(),
         "exclude",
@@ -139,7 +129,6 @@ impl Dirs {
     }
     Ok(Self {
       final_dir: canonical(&self.final_dir),
-      review_dir: canonical(&self.review_dir),
       exclude_dir: canonical(&self.exclude_dir),
       errors_dir: self.errors_dir.as_deref().map(canonical),
     })
@@ -150,7 +139,7 @@ impl Dirs {
   ///
   /// The order is [`Dirs::answers`]' plus `errors/` last, and nothing leans on it:
   /// the two callers create folders and collect orphans, both of which sort or
-  /// ignore the sequence. What matters is that this is the same three folders, plus
+  /// ignore the sequence. What matters is that this is the same two folders, plus
   /// the one that holds no answer.
   pub fn present(&self) -> impl Iterator<Item = &Path> {
     self
@@ -170,18 +159,17 @@ impl Dirs {
       .find(|(_, path)| path.exists())
   }
 
-  /// The three folders that hold an answer about a photo, in the order a search
-  /// should ask them: an exclusion outranks a copy left behind in another folder,
-  /// then acceptance, then the queue.
+  /// The two folders that hold an answer about a photo, in the order a search
+  /// should ask them: an exclusion outranks a copy left behind in the other one.
   ///
-  /// A name really can be in two of them — a hand drags a keeper into `exclude/`
-  /// and a stale copy survives where the run left it — and then the answer is the
+  /// A name really can be in both — a hand drags a keeper into `exclude/` and a
+  /// stale copy survives where the run left it — and then the answer is the
   /// exclusion, because exclusion is the only folder someone empties on purpose.
   /// That is a rule, so it is written here once, for [`Dirs::locate`] and
   /// [`Dirs::present`]; `errors/` is absent because it holds no answer. See
   /// [`Folder`].
   pub fn answers(&self) -> impl Iterator<Item = (Folder, &Path)> {
-    [Folder::Exclude, Folder::Final, Folder::Review]
+    [Folder::Exclude, Folder::Final]
       .into_iter()
       .map(|folder| (folder, self.dir_of(folder)))
   }
@@ -190,7 +178,6 @@ impl Dirs {
   pub fn dir_of(&self, folder: Folder) -> &Path {
     match folder {
       Folder::Final => self.final_dir.as_path(),
-      Folder::Review => self.review_dir.as_path(),
       Folder::Exclude => self.exclude_dir.as_path(),
     }
   }
@@ -198,7 +185,7 @@ impl Dirs {
   /// Where a library's two records live: the parent of `exclude/`, whoever
   /// spelled the path.
   ///
-  /// `exclude/`'s parent is the right one of the three — it is the folder whose
+  /// `exclude/`'s parent is the right one of the two — it is the folder whose
   /// contents get deleted on purpose, and the records' whole job is to outlive
   /// them; see [`crate::export`].
   ///
@@ -305,7 +292,6 @@ mod tests {
       paths: Paths {
         sources: vec![],
         final_dir: Some(root.join("final")),
-        review: Some(root.join("review")),
         exclude: Some(exclude.clone()),
         errors: None,
       },
@@ -330,7 +316,7 @@ mod tests {
     assert_eq!(rooted, root);
   }
 
-  /// `--from` re-roots the four folders and nothing else: the names stay the
+  /// `--from` re-roots the three folders and nothing else: the names stay the
   /// operator's, the errors folder appears only when it exists.
   #[test]
   fn a_rooted_library_keeps_the_configured_names() {
@@ -344,7 +330,6 @@ mod tests {
       paths: Paths {
         sources: vec![],
         final_dir: Some(PathBuf::from("/live/keepers")),
-        review: Some(PathBuf::from("/live/review")),
         exclude: Some(PathBuf::from("/live/exclude")),
         errors: Some(PathBuf::from("/live/broken")),
       },
@@ -353,14 +338,13 @@ mod tests {
 
     let dirs = Dirs::from_root(root, &cfg);
     assert_eq!(dirs.final_dir, keepers);
-    assert_eq!(dirs.review_dir, root.join("review"));
     assert_eq!(dirs.exclude_dir, root.join("exclude"));
     assert_eq!(
       dirs.errors_dir.as_deref(),
       Some(broken.as_path()),
       "a backup that has the errors folder is swept for it"
     );
-    assert_eq!(dirs.present().count(), 4);
+    assert_eq!(dirs.present().count(), 3);
 
     // A backup with no errors folder is a library that never had one, not a
     // missing sweep.
@@ -374,7 +358,7 @@ mod tests {
 
   /// The order [`Dirs::answers`] asks the folders in *is* the audit's precedence
   /// rule, so it is asserted rather than left to the shape of a list: a photo
-  /// dragged into `exclude/` while a copy of it survives in another folder is an
+  /// dragged into `exclude/` while a copy of it survives in `final/` is an
   /// exclusion, and reading it the other way round files a veto back into the
   /// library.
   #[test]
@@ -382,7 +366,6 @@ mod tests {
     let tmp = TempDir::new("order");
     let dirs = Dirs {
       final_dir: tmp.0.join("final"),
-      review_dir: tmp.0.join("review"),
       exclude_dir: tmp.0.join("exclude"),
       errors_dir: None,
     };
@@ -410,7 +393,7 @@ mod tests {
 
     // `present` walks in `answers`' order and nothing depends on that — what has
     // to hold is that it covers exactly those folders and nothing else, so a
-    // fourth folder added to one list cannot go missing from the other.
+    // third folder added to one list cannot go missing from the other.
     let mut listed: Vec<&Path> = dirs.present().collect();
     let mut named: Vec<&Path> =
       dirs.answers().map(|(_, dir)| dir).collect();
@@ -422,12 +405,12 @@ mod tests {
     );
   }
 
-  /// A folder's row state, which unlike its `decision` has no second reading:
-  /// `review/` is a state the `decision` column spells, not a status of its own.
+  /// A folder's row state, which unlike its `decision` has no second reading, and
+  /// the reason `Folder` can be two variants now: with the queue gone there is no
+  /// second folder holding a photo that is still in the library.
   #[test]
-  fn two_folders_are_one_status() {
+  fn a_folder_is_one_status() {
     assert_eq!(Folder::Final.status(), Status::Placed);
-    assert_eq!(Folder::Review.status(), Status::Placed);
     assert_eq!(Folder::Exclude.status(), Status::Excluded);
   }
 
