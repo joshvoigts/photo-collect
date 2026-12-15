@@ -91,23 +91,30 @@ impl Status {
     }
   }
 
-  /// What a later run may not requeue and `--re-ask` may not reopen.
+  /// Whether the row already holds the whole answer, so that an ordinary run
+  /// leaves the photo alone.
   ///
   /// Both duplicate statuses because a duplicate was decided by its bytes and
-  /// needs no model. `excluded` is terminal too — a run does not reopen the
-  /// decision — but it is *not* finished: an exclusion is owed a JPEG like a
-  /// keeper is, and [`crate::pipeline::cause`] hands it back when the folder has
-  /// lost one. Everything else is open: `placed` on `--re-ask` or a missing JPEG,
-  /// `error` on a retry, `unsupported` once the build can decode it, and `gone`
-  /// the moment its source turns up again.
+  /// needs no model. `placed` and `excluded` are settled in the same sense: the
+  /// row carries the probabilities, the word and the folder, and anything that
+  /// can put the photo back on a queue is outside the status — the JPEG left the
+  /// folder it names (both), the question set grew past the stored answers
+  /// (`placed`), a hand moved the file (both). None of those is the status
+  /// changing its mind, which is why [`crate::pipeline::cause`] answers every one
+  /// of them out of the row instead of out of a model. `error`, `unsupported` and
+  /// `gone` are open in a way none of those are: each is a row that has not
+  /// answered at all, and every one of them is owed another attempt on sight.
   ///
-  /// The hand is deliberately outside this rule. Dragging a JPEG out of
-  /// `exclude/` reopens it, because the folder is an answer the model was never
-  /// given; [`crate::pipeline::cause`] is about what a run does unasked.
+  /// This is one side of an invariant; the other is the queue's own transition
+  /// table, and [`crate::pipeline`] names the test that makes them argue rather
+  /// than drift.
   pub fn is_terminal(self) -> bool {
     matches!(
       self,
-      Status::DupExact | Status::DupNear | Status::Excluded
+      Status::Placed
+        | Status::DupExact
+        | Status::DupNear
+        | Status::Excluded
     )
   }
 
@@ -439,13 +446,22 @@ pub struct Stats {
 /// would hide its afternoon from every later pass while the listing printed it
 /// unnamed: a session nameless for good, and looking healthy.
 ///
-/// Two tables, and both are caches. Step 6 deleted the third — a `meta` table holding
-/// one library-wide value no photo could carry — which is what made the claim in
-/// README's last sentence true rather than nearly true: nothing left in here is
-/// unrecoverable, so `rebuild` needs no arguments and a lost database costs a read
-/// pass plus, with `[occasions].name` off, the labels. The one column a rebuild
-/// cannot re-derive is `landmark`, and that is a small model's guess about a place,
-/// not a fact the library depends on.
+/// Two tables and a scratch pad. The `meta` table is what step 6 deleted and step 7
+/// put back, and the two are not in contradiction: step 6 removed the one value the
+/// photos could not be made to carry — a salt only the operator could produce — and
+/// what goes in here now is the opposite kind of value. Both rows record what the
+/// library was *told*, not what it is: the criteria its stored answers were read
+/// under, and the caption prompt its stored sentences were written under. Neither is
+/// a fact worth recovering, and both are why no flag is needed to reopen old work —
+/// see [`Manifest::meta`] and [`crate::pipeline`]'s reclassification pass.
+///
+/// So README's last sentence needs its exact form again rather than the sweeping
+/// one: a lost database costs a read pass plus the labels plus, until the next run
+/// records them again, the two `meta` rows. Losing them costs re-running arithmetic
+/// that had already been done — reclassifying rows from the answers in the JPEGs, and
+/// re-reading captions the files already carry. It costs no judgement, because every
+/// judgement still travels inside the photo it is about. That is the whole
+/// distinction step 6 was drawing, and these two rows sit on the right side of it.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS photos (
   id          INTEGER PRIMARY KEY,
@@ -473,10 +489,21 @@ CREATE TABLE IF NOT EXISTS occasion_names (
   occasion_id  TEXT PRIMARY KEY,
   name         TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS meta (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS photos_status ON photos(status);
 CREATE INDEX IF NOT EXISTS photos_decision ON photos(decision);
 CREATE INDEX IF NOT EXISTS photos_occasion ON photos(occasion_id);
 "#;
+
+/// The `meta` key holding [`crate::decide::Criteria::fingerprint`]: the criteria the
+/// rows' stored answers were last read under.
+pub const CRITERIA: &str = "criteria";
+/// The `meta` key holding [`crate::describe::PROMPT`]: the prompt the rows' stored
+/// captions were last written under.
+pub const CAPTION_PROMPT: &str = "caption_prompt";
 
 const SELECT_COLS: &str = "src_path, size, mtime_ns, sha256, phash, format, taken_at, status, \
                            decision, answers, near_of, near_dist, out_path, out_bytes, error";
@@ -693,9 +720,10 @@ impl Manifest {
   /// `alt` and `landmark` are absent from the list on purpose, and the
   /// asymmetry is the reason this statement exists: a session id can be
   /// recomputed from the row in milliseconds, and a caption cannot be recomputed
-  /// at all short of paying for another generation. So a touched mtime, a
-  /// `--re-ask`, or a JPEG that went missing and was re-created must not throw
-  /// away the sentence the description pass spent real time writing.
+  /// at all short of paying for another generation. So a touched mtime, a re-ask
+  /// over a question the row never answered, or a JPEG that went missing and was
+  /// re-created must not throw away the sentence the description pass spent real
+  /// time writing.
   pub fn upsert(&self, r: &Record) -> Result<()> {
     let conn = self.conn();
     conn.execute(
@@ -1477,6 +1505,75 @@ impl Manifest {
     Ok(NameCounts { sessions, named })
   }
 
+  /// A library-wide value, or `None` when nothing has recorded one.
+  ///
+  /// Two keys exist ([`CRITERIA`], [`CAPTION_PROMPT`]) and both answer the same
+  /// question about a different column: *what was this library decided under last*.
+  /// They are read once per run, by [`crate::pipeline`], to work out whether any of
+  /// the rows already on disk were decided by something other than the settings in
+  /// front them — which is the question six flags used to have handed in by hand.
+  ///
+  /// `None` is a real answer and not a zero: *never recorded* means no criteria have
+  /// been applied to this library and no caption written under any prompt, which is
+  /// why a missing row means "leave every row alone" rather than "everything is
+  /// current". A database written by `rebuild` is exactly this state, and it is the
+  /// right one for it: the rows it wrote came out of folders, not out of a policy, so
+  /// it has no policy to be stale against.
+  pub fn meta(&self, key: &str) -> Result<Option<String>> {
+    let conn = self.conn();
+    let value = conn
+      .query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        params![key],
+        |r| r.get::<_, String>(0),
+      )
+      .optional()?;
+    Ok(value)
+  }
+
+  /// Record a library-wide value.
+  ///
+  /// The write belongs to whatever pass *finished* the work the key describes —
+  /// reclassification for [`CRITERIA`], the caption pass for [`CAPTION_PROMPT`] — so
+  /// a run that died halfway leaves the old value and does the work again. Both keys
+  /// are caches in the sense the schema's note means: losing one costs a recomputation
+  /// from columns the JPEGs already carry, never a decision.
+  pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+    let conn = self.conn();
+    conn.execute(
+      "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      params![key, value],
+    )?;
+    Ok(())
+  }
+
+  /// Every row the folders hold that has an answer behind it, for the
+  /// reclassification pass.
+  ///
+  /// The two filters are the two halves of "this row was decided by somebody", which
+  /// is the only kind of row the pass may reconsider. Rows with no `answers` are out:
+  /// the size floor excludes by rule and writes no probabilities, and a rebuilt packet
+  /// that lost its `ans=` says nothing about what it was asked — reclassifying either
+  /// would be reading a decision out of an empty column. Duplicate, failed and retired
+  /// rows are out because they hold no folder, so there is nothing to move and no word
+  /// the folders would honour.
+  pub fn folder_rows(&self) -> Result<Vec<Record>> {
+    let conn = self.conn();
+    let (ph, vals) =
+      Status::placeholders(&[Status::Placed, Status::Excluded]);
+    let mut stmt = conn.prepare(&format!(
+      "SELECT {SELECT_COLS} FROM photos \
+             WHERE answers IS NOT NULL AND status IN ({ph}) \
+             ORDER BY src_path"
+    ))?;
+    let rows = stmt
+      .query_map(rusqlite::params_from_iter(vals), row_to_record)?
+      .filter_map(|r| r.ok())
+      .collect();
+    Ok(rows)
+  }
+
   /// Keepers waiting for a caption, oldest first — and oldest-first
   /// really is the order the description pass consumes them, because
   /// `describe::drain` takes from the *front* of the queue, which
@@ -1491,12 +1588,14 @@ impl Manifest {
   /// generation for a photo nobody is going to look at. That is the waste this
   /// step is built to avoid.
   ///
-  /// `all` is `--re-describe`: it drops the `alt IS NULL` test and revisits
-  /// every keeper, which is how a changed prompt reaches a library that was
-  /// captioned under the old one. Note that the JPEG is what is read, not the
-  /// original — the output is already resized and oriented, so a backfill never
-  /// needs the source tree. It is stamped, so `crate::model::Prompt` takes the
-  /// packet off before the bytes go anywhere.
+  /// `all` drops the `alt IS NULL` test and revisits every keeper, and one thing
+  /// sets it: the prompt recorded on the library is not the one in this binary, so
+  /// every sentence in it answers a question nobody is asking any more. See
+  /// [`crate::pipeline`]'s `captions`, which is where that comparison lives. Note
+  /// that the JPEG is what is read, not the original — the output is already
+  /// resized and oriented, so a backfill never needs the source tree. It is
+  /// stamped, so `crate::model::Prompt` takes the packet off before the bytes go
+  /// anywhere.
   pub fn caption_targets(
     &self,
     all: bool,
@@ -1545,8 +1644,8 @@ impl Manifest {
   /// that must: a photo being encoded again is coming off a source that holds no
   /// sentence, and the packet it is written with has to carry the one somebody
   /// paid for, or the file — where a rebuild looks — goes quiet while the column
-  /// goes on claiming a caption and retires the photo from every later
-  /// `--describe`.
+  /// goes on claiming a caption and retires the photo from every later pass that
+  /// would write one.
   ///
   /// `Manifest::captions` reads the column too, and that one is a keyword scan for
   /// `grep`; this is the read that means "what does this row say".
@@ -2179,7 +2278,8 @@ mod tests {
     assert_eq!(queued(true), vec!["/k.jpg"]);
 
     // The resume marker: a keeper whose `alt` is set is not asked again, and
-    // `--re-describe` is precisely the flag that drops that filter.
+    // `all` is precisely the arm that drops that filter — the one a moved prompt
+    // sets.
     let mut twice = keeper.clone();
     twice.src_path = "/k2.jpg".into();
     twice.out_path =
@@ -2195,7 +2295,7 @@ mod tests {
     assert_eq!(
       queued(true).len(),
       2,
-      "--re-describe revisits what has already been described"
+      "the arm a moved prompt sets revisits what has already been described"
     );
     // A row that is not there gets nothing written, and says so: the generation
     // was spent on a photo that left the library.
@@ -2664,8 +2764,8 @@ mod tests {
   ///
   /// This is the outcome the cascade exists to erase. Left `gone`, the keeper stays out
   /// of `stats`, `occasions` and `grep`, shows in a rebuild as a file no live row claims,
-  /// and is not recovered by `--re-ask` either, because the row it was filed against
-  /// was terminal.
+  /// and no later run would have looked at it again: a queue that trusts a `gone` row
+  /// trusts the source is still away, and this source is standing right here.
   #[test]
   fn a_source_that_moved_back_is_not_gone_any_more() {
     let m = mem();

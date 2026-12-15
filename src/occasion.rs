@@ -1292,7 +1292,8 @@ mod tests {
       id_of(&m, "/p/2.jpg").expect("grouped")
     };
 
-    // `--re-ask` style rewrite: the whole row is written fresh.
+    // What a re-ask does: the whole row is written fresh, so the session id is
+    // not on it.
     let (s, t, ns) = shot("/p/2.jpg", b + 1200);
     m.upsert(&Record {
       src_path: s,

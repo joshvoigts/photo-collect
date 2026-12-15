@@ -214,15 +214,29 @@ impl Answers {
     self.0.insert(id.to_string(), p);
   }
 
-  /// The answers a fake model gives: the questions named, everything else never
-  /// asked. Test-only, and enough to place a photo — `classify` reads the excluded
-  /// questions and the ones with no number, and nothing else — which is what lets
-  /// a scenario say *"a blur"* instead of describing sixteen probabilities.
+  /// The answers a fake model gives: the questions named, every other question a
+  /// confident zero.
+  ///
+  /// Test-only, and the only shape a fake that stands where the decision endpoint
+  /// stands may return. A real response cannot be partial — [`parse_answers`]
+  /// refuses one missing any question — so a fake that answered two and had *those*
+  /// stored would leave a library whose every row predates fourteen of the
+  /// questions, and [`Answers::covers_current`] would send each one back to the
+  /// model on every later run. That presents as a fixture bug rather than as what it
+  /// is, which is how the scenario fakes came to be written through here.
+  ///
+  /// Tests that want the sparse shape — a row that predates the question set — say
+  /// so with the JSON they store, not with a fake that under-answers.
   #[cfg(test)]
-  pub(crate) fn named(pairs: &[(&'static str, f64)]) -> Answers {
+  pub(crate) fn complete(pairs: &[(&'static str, f64)]) -> Answers {
     let mut out = Answers::default();
     for (id, p) in pairs {
       out.insert(id, *p);
+    }
+    for q in QUESTIONS {
+      if out.0.get(q.id).is_none() {
+        out.insert(q.id, 0.0);
+      }
     }
     out
   }
@@ -253,6 +267,20 @@ impl Answers {
     hits
       .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     hits.into_iter().map(|(id, _)| id).collect()
+  }
+
+  /// Whether this answer set covers every question asked now.
+  ///
+  /// The test that decides whether a row still has an answer to be read. A row
+  /// asked before a question joined [`QUESTIONS`] does not, and owes that question
+  /// to the model; a row that was never asked at all — the size floor excludes
+  /// without asking — is `None` on the row rather than an empty map, and is
+  /// deliberately *not* the same case. Reading a null `answers` as "covers nothing"
+  /// would put every thumbnail back in the queue on every run for a question it
+  /// can never be given, which is why the caller checks for answers before it
+  /// asks this.
+  pub fn covers_current(&self) -> bool {
+    QUESTIONS.iter().all(|q| self.0.contains_key(q.id))
   }
 
   /// The questions the model failed to answer — the ones whose answer is not a
@@ -380,6 +408,70 @@ pub struct Criteria {
 impl Criteria {
   pub fn new(exclude: Vec<String>, lo: f64) -> Self {
     Self { exclude, lo }
+  }
+
+  /// The criteria spelled out, for the `meta` row that says what a library's stored
+  /// answers were read under.
+  ///
+  /// Not a digest. The row has to answer a second question besides "did the criteria
+  /// move", which is "*what were they* — re-run them over these answers", because
+  /// that is the only way to tell a photo a hand rescued from a photo a moved
+  /// threshold would now throw out ([`crate::pipeline`]'s reclassification pass). A
+  /// hash would settle the first question and be mute on the one that matters.
+  ///
+  /// Spelled as named fields rather than position so a person can read it with a
+  /// plain `sqlite3` prompt and see what their library was decided by. The
+  /// [`QUESTIONS`] list rides along even though it is not a knob: a build that asks a
+  /// sixteenth question has different criteria whether or not the operator changed a
+  /// setting, and the answer recorded for fifteen of them is not an answer about
+  /// sixteen.
+  pub fn fingerprint(&self) -> String {
+    let mut ids: Vec<&str> =
+      self.exclude.iter().map(String::as_str).collect();
+    // Sorted, so excluding the same four in another order is the same criteria and
+    // costs nobody a pass over thirty thousand rows.
+    ids.sort_unstable();
+    ids.dedup();
+    format!(
+      "exclude={} review_lo={} questions={}",
+      ids.join(","),
+      self.lo,
+      QUESTIONS.iter().map(|q| q.id).collect::<Vec<_>>().join(",")
+    )
+  }
+
+  /// The criteria a [`Criteria::fingerprint`] was written under, or `None` when the
+  /// text is not one: a value a hand edited, or a spelling from a build that has
+  /// since changed the format. Nothing is guessed in that case, which is the point —
+  /// reclassification declines rather than deciding with criteria it is inventing.
+  ///
+  /// The `questions=` field is read for nothing. It is there to make the text change
+  /// when the question set does; the criteria themselves are the exclusion list and
+  /// the floor, and a retired question id in the list simply stops matching, since
+  /// [`Answers::judged`] reads current questions only.
+  pub fn from_fingerprint(text: &str) -> Option<Self> {
+    let mut exclude: Option<Vec<String>> = None;
+    let mut lo: Option<f64> = None;
+    for field in text.split_whitespace() {
+      let (key, value) = field.split_once('=')?;
+      match key {
+        "exclude" => {
+          exclude = Some(
+            value
+              .split(',')
+              .filter(|id| !id.is_empty())
+              .map(str::to_string)
+              .collect(),
+          );
+        }
+        "review_lo" => lo = Some(value.parse().ok()?),
+        // `questions` and anything a later build adds are read for nothing, and
+        // refused for nothing: a field this build does not use is not evidence that
+        // the two it does use are missing.
+        _ => {}
+      }
+    }
+    Some(Self::new(exclude?, lo?))
   }
 
   /// The excluded questions this photo answered, strongest first: the only

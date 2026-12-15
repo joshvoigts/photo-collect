@@ -149,8 +149,9 @@ impl Identity {
 /// It decides what gets *written*, and nothing else: reading a file keys on which
 /// lines are present, so a library stamped under one form reads correctly under
 /// any other. Worth knowing which writes those are: a caption pass merges into the
-/// packet it found rather than replacing it, so `--describe` never adopts a newly
-/// configured form. Tightening a library means a re-encode — `--re-ask`.
+/// packet it found rather than replacing it, so the writing model never adopts a
+/// newly configured form. Only a re-encode does, and the queue re-encodes a photo it
+/// has a reason to touch — a changed form reaches a library one new photo at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(try_from = "String")]
 pub enum IdentityForm {
@@ -688,7 +689,7 @@ fn parse(text: &str) -> Result<Option<Provenance>> {
       // readable rather than unreadable. That covers `dir=` and `name=`, the
       // digested-folder form this build no longer writes: a file holding them says
       // nothing it can be asked about rather than something wrong, and a re-encode
-      // (`--re-ask`) writes it in whichever form is configured now.
+      // writes it in whichever form is configured now.
       _ => {}
     }
   }
@@ -1056,7 +1057,7 @@ pub fn splice_app1(jpeg: &[u8], block: &[u8]) -> Result<Vec<u8>> {
 ///
 /// This is what keeps "the model never sees provenance" true without a flag
 /// threaded through three call sites. It matters most for the captioner, whose
-/// bytes come off `out_path`: without it a `--re-describe` request would be built
+/// bytes come off `out_path`: without it a recaptioning request would be built
 /// out of a source path, and would hand the model its own previous answer to copy.
 ///
 /// Bytes that were never stamped come back as they went in, without a copy. One
@@ -1109,9 +1110,9 @@ pub struct Restamped {
 /// One packet per file, always: [`splice_app1`] replaces whatever EXIF APP1 was
 /// there rather than joining it. For the files this tool writes that is never in
 /// play, and it is the behaviour the README promises — no camera metadata survives
-/// an output. But it means pointing `--describe` at a folder of camera JPEGs swaps
-/// their EXIF for ours, GPS and makernote included, which is worth knowing before
-/// the run rather than after.
+/// an output. But it means a caption written onto a JPEG this tool did not write
+/// swaps that file's EXIF for ours, GPS and makernote included, which is worth
+/// knowing before the run rather than after.
 ///
 /// Worth knowing before fields are added: `parse` ignores keys it does not know, so
 /// a rewrite by an older build drops them. That is why a new field means a new
@@ -1165,8 +1166,8 @@ pub fn write_stamped(path: &Path, jpeg: &[u8]) -> Result<()> {
 /// **It keeps the file's own form.** A packet that says `src=` gets a new whole
 /// path, and one that says nothing stays saying nothing; `[output] identity` is not
 /// consulted, because a file's form is told by the file. Tightening a library is
-/// still a re-encode (`--re-ask`) and nothing here takes that decision away from
-/// the operator — least of all as a side effect of a directory rename.
+/// still a re-encode, and nothing here takes that decision away from the operator —
+/// least of all as a side effect of a directory rename.
 ///
 /// **It writes nothing when it has nothing to say.** A packet in the `none` form
 /// claims nothing about where the photo came from, so there is nothing to correct;

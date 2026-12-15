@@ -61,7 +61,7 @@ A row that names a folder and has no JPEG in it is owed one, and owed it in the 
 
 Two placement rules is what that asymmetry cost — plus the exception in the audit that had to know it, plus a record beside the photos whose only job was to survive the deletion of the thing it recorded. One rule is: **a target that is not there is made.** Re-creating one is a decode and an encode and no model call at all, because the folder, the word and the probabilities are all in the row. Space is reclaimed by deleting the *original*, which this tool never touches.
 
-The content hash is what makes the reuse honest. A source whose bytes moved is a different photo, and the stored answers describe the old one, so a row is only re-rendered when its `sha256` still matches the file it is being written from. `--re-ask` is the one flag whose meaning is that the record itself is in doubt, and it is the only one that goes back to the model instead of to the row.
+The content hash is what makes the reuse honest. A source whose bytes moved is a different photo, and the stored answers describe the old one, so a row is only re-rendered when its `sha256` still matches the file it is being written from. The one case where the *record* rather than the file is in doubt is a row whose answers do not cover the questions this build asks — and it is the only reason a run goes back to a model instead of to the row.
 
 ### Why the word in the row is copied rather than recomputed
 
@@ -73,7 +73,7 @@ Which makes one thing load-bearing: *which* row a refill reads. A renamed folder
 
 A row that says `placed` is only skipped while its JPEG is actually there. Files you move or delete by hand are re-created on the next run instead of being quietly missing forever. What a run prints follows the folders for the same reason: `placed 15 (keep 4 · exclude 11)` counts where the photos ended up, not what the database believes about them.
 
-Failing never costs you work already done either: a photo placed on an earlier run keeps its JPEG and keeps its row — the run overwrites the failure and the reason onto the row it already had, and gives back its slot in the dedup index so its burst-mates are not filed as duplicates of a photo that was never placed. What it does change is the row's status, and that is a real disagreement for as long as it lasts: the file is standing in `final/` and the row calls the photo unfinished. Nothing merges the two behind your back, which is why `rebuild --dry-run` prints the pair as `unfiled` and names `--retry-errors` as the way to settle it.
+Failing never costs you work already done either: a photo placed on an earlier run keeps its JPEG and keeps its row — the run overwrites the failure and the reason onto the row it already had, and gives back its slot in the dedup index so its burst-mates are not filed as duplicates of a photo that was never placed. What it does change is the row's status, and that is a real disagreement for as long as it lasts: the file is standing in `final/` and the row calls the photo unfinished. Nothing merges the two behind your back, which is why `rebuild --dry-run` prints the pair as `unfiled` — and why it no longer has to name a flag to settle it, because a failed row is asked again on the next run whether anybody remembers or not.
 
 ## Why re-running is cheap: the cache key and the cascade
 
@@ -85,7 +85,7 @@ The manifest keys every source file by `(path, size, mtime)`. That is a cache, a
 | the source's path | the same hash, the row that owns the JPEG follows it, and the packet is rewritten. No re-encode, no model call |
 | the bytes, or nothing matched | the real pass: decode, encode, decide |
 
-The hash is asked only of a file that is here because its row's cache key moved. `--re-ask`, an undecided keeper, a missing JPEG, a photo that errored: those are answers a matching hash cannot give, and they are never talked out of the work.
+The hash is asked only of a file that is here because its row's cache key moved. A row whose answers predate the questions, a missing JPEG, a photo that errored: those are answers a matching hash cannot give, and they are never talked out of the work.
 
 The middle row is the one that used to be a silent loss — the renamed folder, where the dedup index answered to the row under the old path and the photo was filed `dup_exact` of a row the same run then retired.
 
@@ -113,7 +113,7 @@ What a rebuild indexes is what a packet can actually say. The `dup=` lines answe
 
 ## Why a build with fewer decoders never costs a photo
 
-Either optional feature only ever adds. A build with one decoder fewer never undoes what a build with it placed: a photo already sitting in `final/` keeps its JPEG, its decision and its capture time when a stripped binary walks over it, `--re-ask` included. That flag requeues every placed row, so without this rule it would hand every HEIC and every RAW in the library to a decoder that is not there — which is a fact about the reader rather than about the photo.
+Either optional feature only ever adds. A build with one decoder fewer never undoes what a build with it placed: a photo already sitting in `final/` keeps its JPEG, its decision and its capture time when a stripped binary walks over it. Which needed saying out loud, because a placed row is looked at again whenever its stored answers predate the questions this build asks — and the note about a missing decoder never takes a photo back, so a stripped run that reached a HEIC for some other reason still leaves the HEIC alone rather than handing it to a decoder that is not there. That is a fact about the reader rather than about the photo.
 
 `unsupported` is therefore the one manifest status that describes the *binary*, and the reason its row writes `format`: "which decoder was missing" is the question a later run has to ask to know that a HEIC row waits on `heic` and a RAW row on `raw`. `ingest` retries each exactly when this build can decode it, so rebuilding with the feature is the whole migration — no import, no re-index.
 
@@ -123,7 +123,7 @@ And the count of what is waiting lives in the rows, not in the run that noticed 
 
 ## Why `status` is a type
 
-Seven values are the whole vocabulary — `placed`, `dup_exact`, `dup_near`, `unsupported`, `error`, `gone`, `excluded` — and they are `manifest::Status`, with `is_terminal` and `is_groupable`, rather than seven strings each caller was supposed to remember. The terminal rules (the two duplicates and `excluded` are never requeued, never reopened by `--re-ask`) are enforced by the compiler instead of by prose. Which two of them name a folder is the other half, and it lives on the folder side instead — `dirs::Folder::of_status`, the exact inverse of `Folder::status` — because "this row is a folder's row" is what decides both whether `rebuild --dry-run` may report a missing file and where a refilled JPEG goes. The column is unchanged: still the same TEXT `sqlite3` has always answered to.
+Seven values are the whole vocabulary — `placed`, `dup_exact`, `dup_near`, `unsupported`, `error`, `gone`, `excluded` — and they are `manifest::Status`, with `is_terminal` and `is_groupable`, rather than seven strings each caller was supposed to remember. The terminal rules are a claim about the type rather than prose: `placed`, the two duplicates and `excluded` hold an answer, and what puts one back on a queue is something outside the status — the JPEG left the folder it names, the question set grew past the stored answers, a hand moved the file. `unsupported`, `error` and `gone` have not answered at all, and every one of them is owed another attempt on sight. The queue's own transition table and `is_terminal` are asserted against each other, so an eighth status that neither of them mentions fails a test instead of quietly defaulting. Which two of them name a folder is the other half, and it lives on the folder side instead — `dirs::Folder::of_status`, the exact inverse of `Folder::status` — because "this row is a folder's row" is what decides both whether `rebuild --dry-run` may report a missing file and where a refilled JPEG goes. The column is unchanged: still the same TEXT `sqlite3` has always answered to.
 
 A row whose `status` this build has no name for is reported as `unread row` and left exactly as it is — not weighed by `stats`, not grouped into an occasion, not retired as `gone`, not moved. Nor does one of them stop a run: reading such a row fails, so `ingest` asks which rows it cannot read once, up front, steps over those and finishes the rest of the library. A stale value a retired build left behind costs a run a photo, not the run.
 
@@ -135,7 +135,7 @@ Because stamping then touches no pixel data: re-stamping a file is not re-compre
 
 ### Why the models are never sent any of it
 
-The packet goes in on the way to disk. `[model].url` can name a machine that is not yours, so the bytes POSTed for a decision — and the bytes `--describe` reads back off `out_path` — are the JPEG with no EXIF segment in them at all.
+The packet goes in on the way to disk. `[model].url` can name a machine that is not yours, so the bytes POSTed for a decision — and the bytes the caption pass reads back off `out_path` — are the JPEG with no EXIF segment in them at all.
 
 ### Why nothing about the camera survives
 
@@ -153,7 +153,7 @@ Both remaining forms spell their claim in full, so neither can go stale between 
 
 ### Why a file's identity form is read from the file, not from config
 
-Whichever form a file was written in is told by the keys inside it, never by what config currently says, so changing `[output].identity` moves the library forward lazily: files keep what they say until they are rewritten for a reason that already existed. Worth knowing which rewrites those are — a caption pass merges into the packet already in the file, so `--describe` never adopts a newly configured form, while `--re-ask` re-encodes from the source and does.
+Whichever form a file was written in is told by the keys inside it, never by what config currently says, so changing `[output].identity` moves the library forward lazily: files keep what they say until they are rewritten for a reason that already existed. Worth knowing which rewrites those are — a caption pass merges into the packet already in the file, so it never adopts a newly configured form, while a re-encode off the source does: a source whose bytes moved, a JPEG that is gone, a question nobody was asked.
 
 ### Why `none` costs a rebuild its exact duplicates
 
@@ -183,7 +183,7 @@ Five rules follow from that:
 
 The answers for a keeper whose file is gone. `landmark`. And, for a photo with no JPEG of its own — a duplicate its keeper answers for — the numbers of the source file itself: its size, its mtime, and the format it was read as.
 
-A session's name is no longer on this list, which is what step 5 was for: the grouping comes back because it is a function of `taken_at`, and the label comes back off the categories and captions the recovered rows carry, with `[occasions].name` on. It costs one short generation per afternoon rather than nothing, which is the difference between a name and the rest of what survives — so a rebuild of a library with the key *off* ends unnamed, and says nothing about it, exactly as a run with `--describe` off ends uncaptioned.
+A session's name is no longer on this list, which is what step 5 was for: the grouping comes back because it is a function of `taken_at`, and the label comes back off the categories and captions the recovered rows carry, with `[occasions].name` on. It costs one short generation per afternoon rather than nothing, which is the difference between a name and the rest of what survives — so a rebuild of a library with the key *off* ends unnamed, and says nothing about it, exactly as a library with `[describe].enabled` off ends uncaptioned.
 
 A content hash does survive, because the keeper's list carries one for every copy it stands for. A failure is the other case: it wrote no file, so after a rebuild the library has no row for that photo at all, and the next ingest walks its source and asks about it from the beginning — the free retry, and the reason a recovery does not fill in a to-do item nobody made. Nothing outside a photo's own file ever read those sources, so nothing can say what they were; the next ingest re-meets each one, puts the row back the way it was, and costs one read per photo and no model call.
 
@@ -273,9 +273,9 @@ Cost is a different order of magnitude from the decision pass: a decision reques
 
 ### Why `NULL` is the resume marker
 
-`photos.alt` is nullable and NULL means *never asked*, the same rule as `answers` and `occasion_id`. Kill the run, start it again, it picks up where it stopped, working the oldest photos first so a backfill you interrupt has covered your history rather than last weekend. A generation that fails leaves the photo exactly as it was and adds one to the failure count, which is what makes the next `--describe` try it again rather than treating it as finished.
+`photos.alt` is nullable and NULL means *never asked*, the same rule as `answers` and `occasion_id`. Kill the run, start it again, it picks up where it stopped, working the oldest photos first so a backfill you interrupt has covered your history rather than last weekend. A generation that fails leaves the photo exactly as it was and adds one to the failure count, which is what makes the next run try it again rather than treating it as finished — and it is why the prompt on record is only written once the pass has come back.
 
-A *reprocess* — a touched mtime, a `--re-ask`, a JPEG deleted and re-created — does not cost you the caption either: the ingest's `upsert` writes the columns the ingest owns and leaves the two it does not.
+A *reprocess* — a touched mtime, a question nobody was asked, a JPEG deleted and re-created — does not cost you the caption either: the ingest's `upsert` writes the columns the ingest owns and leaves the two it does not.
 
 ### Why a wrong server costs eight requests, not the library
 
@@ -323,9 +323,26 @@ Whichever one a worker reached first, not the sharpest or the earliest shot. Mak
 - Connection trouble, 429 and 5xx are retried up to three times per photo; a 4xx is our payload's fault and is not retried. Read and connect timeouts are set, so a stalled server costs a recorded error instead of parking a worker forever.
 - `/v1/systemone` reads label probabilities, so llama-server may need `--logprobs-mode raw_logprobs`, and we send `"state": null` with the image as the whole state — some checkpoints reject a null state. Either one wrong fails *every* photo rather than a few, which is why the README asks you to confirm both with one `curl` before a long run.
 
+### Why the run stops asking after eight photos in a row
+
+Three attempts per photo is patience; eight photos is trust, and the second one is what makes the first safe. Because a failed row is retried on every run — which is the whole point of it — a run with nothing to say about its endpoint would retry a dead one forever: three attempts per photo, plus the sleeps between them, plus whatever the connect timeout costs, every night, over a library that was never going to be decided. So the queue stops at eight in a row and the command exits non-zero.
+
+**Consecutive rather than total is the design**, and the reason is which failure costs anything. A server misconfigured from the first photo is found by the first eight whatever the rule says, and costs eight requests. The one that costs days is the endpoint that dies at photo twenty thousand — an OOM, a rebooted box, a share that went to sleep under the weights — and a counter that any early success disarms can never see it. Since a photo essentially cannot refuse this request (it arrives decoded, resized and oriented, and the request carries no path), a run of failures describes the endpoint however healthy its first hour was. The rule re-arms too: an endpoint that recovers resets the count, and one that dies again trips it again.
+
+Two things do not move the count, and both matter. A photo that never reached a model — re-rendered from its own row, answered by its content hash, excluded by the size floor — leaves it alone, because eight undecodable files are a fact about eight files, and a queue of refills read as "successes" would hide a dead server forever while the same queue read as "failures" would stop a run that was asking nothing. And a failure that is not the endpoint's — a source that would not decode — is not counted either, since there is no request to save.
+
+Stopping is a stop and not an abort: the run finishes, refreshes the occasions and stamps the clusters it can, and skips only the two passes that spend generations, because a run that stopped deciding has not finished deciding — the same reason captions already run last. Nothing is written for the photos left in the queue, so they have no rows, no files, and nothing to tidy before the retry.
+
+**A streak with an empty queue behind it is not a stop.** Eight in a row with the queue drained means the endpoint is down and every photo still got its attempt; what a stop *reports* is how many photos are owed and why the captions were skipped, and with nothing owed both halves of that sentence are false. So the streak has to leave something behind to be a stop at all — the failures are on the summary as `errors`, each printed beside its own path — and the captions run over a library that was decided as far as it could be. The distinction is invisible to a single-worker run whose queue is longer than eight, which is why the test that pins it (`a_streak_that_ends_the_queue_is_not_a_stop`) is exactly eight photos long.
+
 ## Migrations are one-way doors
 
-Every answer is stored per photo in one `answers` column as JSON, so tuning thresholds later is a manifest query rather than a re-run, and changing the question set is a code change rather than a schema migration. A row whose stored numbers name a question this build no longer asks simply claims nothing: a `pet` row asked when the question was `wildlife` has no `pet` in `stats` until `ingest --re-ask` asks it the set the build uses.
+Every answer is stored per photo in one `answers` column as JSON, so tuning thresholds later is arithmetic over a manifest query rather than a re-run, and changing the question set is a code change rather than a schema migration. Neither needs a flag to reach a library that was decided under the old rules, and the two cases cost different things:
+
+- **A moved threshold or a changed exclusion list** re-runs the stored probabilities of every photo that has any, and moves the rows that land differently — no model, and no photo re-encoded unless its folder changes. The run prints both numbers: what it moved, and what it left because a hand had been there first — and prints nothing when both are zero, since a nudge that moved no photo is not a finding and the line's tail claims a hand that touched none. See the reclassification pass in `pipeline.rs` for how the folder and the criteria on record tell those two apart.
+- **A question that was never asked** is the one case arithmetic cannot answer, so exactly the rows whose stored answers do not cover it go back to the model — and nothing else does. A row holding no answers at all was never a candidate for the question set, so it is never queued for one.
+
+A row whose stored numbers name a question this build no longer asks simply claims nothing: a `pet` row asked when the question was `wildlife` has no `pet` in `stats` until a run asks it the set the build uses, which it does on its own, on the next run, because that row's answers do not cover the questions.
 
 What *is* a one-way door is a change to the columns themselves: a binary from before one expects the columns it wrote and will not open the file afterwards. Copy `db.sqlite3` before the first run of a new build if you want the option of going back. It is cheap — the manifest is one file, and it holds provenance, not photos.
 

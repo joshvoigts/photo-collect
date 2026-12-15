@@ -574,7 +574,7 @@ mod tests {
   /// The preamble's invariant, stated once, for both models: a `Prompt` cannot
   /// hold a packet, so no request can carry one. This is the assertion standing
   /// between a config change and thirty thousand source paths leaving the machine
-  /// — and between a `--re-describe` and a model handed its own last answer to
+  /// — and between a recaptioning and a model handed its own last answer to
   /// copy.
   #[test]
   fn a_prompt_cannot_be_built_out_of_a_stamped_jpeg() {
@@ -742,7 +742,7 @@ mod tests {
       "an ordinary library wants nothing, which is the one answer that is not an \
        error"
     );
-    for asked in ["--describe", "[occasions].name"] {
+    for asked in ["[describe].enabled", "[occasions].name"] {
       let err = refused(&[asked]);
       assert!(err.contains(asked), "{err}");
       assert!(err.contains("[describe].url"), "{err}");
@@ -752,15 +752,20 @@ mod tests {
     // Both asking, one refusal naming both: satisfying one key does not answer
     // the other, and an error quoting only the first sends a person away with a
     // run that still fails on the second.
-    let err = refused(&["--describe", "[occasions].name"]);
-    assert!(err.contains("--describe and [occasions].name"), "{err}");
+    let err = refused(&["[describe].enabled", "[occasions].name"]);
+    assert!(
+      err.contains("[describe].enabled and [occasions].name"),
+      "{err}"
+    );
     assert!(err.contains(" need "), "{err}");
 
     let set = Describe {
       url: Some("http://127.0.0.1:8080".into()),
       ..Default::default()
     };
-    assert!(Http::wanted(&set, &["--describe"]).unwrap().is_some());
+    assert!(Http::wanted(&set, &["[describe].enabled"])
+      .unwrap()
+      .is_some());
   }
 
   #[test]

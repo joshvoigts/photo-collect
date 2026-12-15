@@ -40,7 +40,7 @@ There are two folders, and you can write to either. A model exclusion goes to `e
 
 A failure gets no folder, and that is deliberate: "the model did not answer" is not an answer about the photo, so there is nothing to file. The source is untouched, the reason is on the row, `stats` lists the failures with it, and the next run asks again.
 
-- The model's probabilities are left untouched by your moves. A `decision` that disagrees with the answers behind it is how you see where you overruled it, and how `--re-ask` knows to warn you before overwriting it.
+- The model's probabilities are left untouched by your moves. A `decision` that disagrees with the answers behind it is how you see where you overruled it — and it is what the criteria check reads when a threshold moves, so an overrule is the one thing a config change does not sweep away.
 - Both gestures work, and neither costs a model call. `exclude → final` is a rescue and `final → exclude` is a veto; the row keeps the probabilities either way, so the disagreement stays visible in the file that travels with the photo.
 - **One rule about deleted files: a target that is not there is made.** Both folders are the record, so a missing JPEG in either is a hole in the record rather than a tidied-up one, and the next run encodes it again — from the row, without asking the model. Space is reclaimed by deleting the *original*, which this tool never touches.
 - One exclusion the tool makes without asking anyone: a photo whose long side is under `[output].min_long_side` (default 640, judged on the original before any resize; `0` turns the rule off) is a thumbnail, not a photograph. It goes to `exclude/` with `too small: 600x800` as its reason. Drag it into `final/` and the next run leaves it a keeper.
@@ -61,13 +61,18 @@ A failure gets no folder, and that is deliberate: "the model did not answer" is 
 | flag | effect |
 |---|---|
 | `--dry-run` | report what would be processed, touch nothing |
-| `--retry-errors` | re-attempt files that errored on a previous run |
-| `--re-ask` | ask the model again about photos it already decided, and overwrite what it said. This is how a new question set or a retuned threshold reaches a library ingested under the old one |
-| `--describe` | write alt text for keepers afterwards, with the `[describe]` model. `--re-describe` includes ones already described |
 | `--workers N` | worker threads (default: one per CPU) |
 | `--source`, `--final`, `--exclude`, `--server`, `--model`, `--identity` | override the matching config value for this run |
 
-Two things about `--re-ask`: it deliberately does not touch exclusions or duplicates, because re-asking is about the *questions* and a photo that is out was not put there by the model alone; and it overwrites a photo you rescued by hand, so it counts those first and warns you — `warning: 43 of the photos queued hold a decision that disagrees with the answers behind it`.
+That is all of them, and it is deliberate. Every other reason a photo goes back to the model is read off the library rather than typed in, because a flag is a thing somebody has to remember to pass at three in the morning:
+
+- **A failure is asked again on every run.** A photo whose last attempt failed has nothing on its row to retry *from* — no folder, no decision, no probabilities — so there is nothing to lose by asking once more, and a library whose server was down overnight should not wait for a remembered flag.
+- **…and a run stops asking after eight photos in a row get no answer.** Because a failure is retried forever, an unreachable `[model].url` would otherwise be retried forever too — three attempts per photo, and the sleeps between them, on every run, for a library that was never going to be decided. So the run stops and says so, and exits non-zero. What makes it a *streak* rather than a total is the failure worth catching: a server misconfigured from the first photo costs eight requests either way, but one that dies at photo twenty thousand (an OOM, a rebooted box, a share that went to sleep under the weights) has already succeeded, and a counter any early success disarms can never see it coming. Eight photos in a row getting no answer is about the endpoint, not the photos — they arrive decoded, resized and oriented, and the request carries no path. The photos left in the queue are never opened, so they have no rows and nothing to tidy: restart the server and run the same command. A run that stops this way also skips the captions and the session names, since a run that stopped deciding has not finished deciding.
+- **A question nobody was asked goes back.** Add a question to the model and the next run queues exactly the keepers whose stored answers do not cover it, and nothing else. A row that holds no answers was never a candidate for the question set — the size floor excludes without asking — so it is never queued for an answer it could not be given.
+- **A criteria change re-reads the library instead of re-asking it.** Take a category off `exclude_categories` or move `review_lo` and the next run re-runs every photo's stored probabilities against the new rules and moves the rows that changed, calling no model. It prints what it did and what it refused to do: `criteria: 341 rows reclassified · 12 left alone (a hand decided them, and the folder keeps their word)` — and prints nothing at all when both numbers are zero, because a threshold nudge that moved no photo is not news. The rows left alone are the ones standing where the *criteria on record* would not have put them, which is exactly what a person in a file manager looks like — so the old "this will overwrite your decisions" warning is now a count printed afterwards, and there is nothing to warn about.
+- **Captions are a config key.** `[describe].enabled` is the whole switch, and the library says which keepers still have no sentence. Nothing needs passing beside it when the prompt changes, either: the prompt the captions were written under is stored beside them, so a new binary recaptions a library once and then leaves it. (The prompt is compiled in, so that day is always a new binary's.)
+
+Of those four, only a criteria change reaches `exclude/`, and only the exclusions nobody argued with: a photo standing where the criteria *of the day* would not have put it is a photo a person filed, and the guard leaves it exactly where they left it. A new question never reaches `exclude/` at all — a photo that is out may be out because you put it there, and no question is evidence against that. Moving an exclusion back into the library is what a *folder* says, by dragging its JPEG into `final/`.
 
 `ingest` needs a model to decide with: `[model].url`, or `--server`. There is no flag that converts a library without one, because there is no folder left to put the undecided results in honestly. `--dry-run` is the run that asks for nothing and so needs nothing.
 
@@ -81,6 +86,13 @@ cascade: 41 renamed · 306 re-keyed
 ```
 
 An idle run ends `nothing to do · 3140 rows this build cannot read` when a stripped binary is sitting on formats it can't decode — it never says nothing is left to do when the build is what's short.
+
+A run that stopped asking says so under its summary, last on the screen because it is the thing to act on, and exits non-zero:
+
+```
+scanned 34104 · queued 34104 · placed 0 (keep 0 · exclude 0) · dup_exact 0 · dup_near 0 · small 0 · unsupported 0 · errors 8 · gone 0
+stopped: 8 photos in a row got no answer from the decision model, so the other 34096 wait for the next run — as do the captions and the session names · check [model].url and [model].name; each reason is printed above, beside its own path
+```
 
 `stats` reads the same library back out:
 
@@ -99,7 +111,7 @@ names: 397 of 412 sessions named (from their own categories and captions; [occas
 identity: plain (what the next run writes; files already stamped keep their own form)
 ```
 
-Nothing lists photos waiting on you, because nothing is: the pile you would work through is `exclude/`, and every file in it carries the probabilities that put it there. A failure is the one thing with no file to look at, so `stats` prints it with the reason the row recorded — and the original is always one `open` away. (The exception is a `--re-ask` that could not reach the model: the photo keeps the JPEG an earlier run placed, so `rebuild --dry-run` reports it as `unfiled` — the file says keeper, the row says unfinished — and `ingest --retry-errors` is what squares them.)
+Nothing lists photos waiting on you, because nothing is: the pile you would work through is `exclude/`, and every file in it carries the probabilities that put it there. A failure is the one thing with no file to look at, so `stats` prints it with the reason the row recorded — and the original is always one `open` away. (The exception is a run that could not reach the model over a photo an earlier run had already placed: the photo keeps its JPEG, so `rebuild --dry-run` reports it as `unfiled` — the file says keeper, the row says unfinished — and the next `ingest` squares the two, because a failed row is asked again on every run.)
 
 ## Auditing
 
@@ -115,10 +127,10 @@ The two reads differ in cost and not in vocabulary, because they are the same re
 | `disagrees` | the file's `sha=`, `phash=` or source identity contradicts its row |
 | `unstamped` | the file holds no packet, so nothing in it vouches for it |
 | `unreadable` | it could not tell, and says why |
-| `unfiled` | a failed row's JPEG is still standing in a folder; `--retry-errors` is what asks again |
+| `unfiled` | a failed row's JPEG is still standing in a folder; the next run asks again |
 | `unread row` | the row's `status` holds something this build has no name for |
 
-Everything but `disagrees`, `unstamped` and `unreadable` is settled by `ingest` — which files the photo where it stands, or re-creates the JPEG it owes — or by a `rebuild`, which writes the rows the folders imply. Those three are left to a hand on purpose: a file whose own bytes contradict the manifest is not a thing to guess at. "No packet" is evidence about a photo; "I could not read it" is evidence about the read — a share that timed out is not a folder of unprovenanced files. A disagreement is settled by your hand, or by `ingest --re-ask`, which re-encodes from the source and writes a fresh packet.
+Everything but `disagrees`, `unstamped` and `unreadable` is settled by `ingest` — which files the photo where it stands, or re-creates the JPEG it owes — or by a `rebuild`, which writes the rows the folders imply. Those three are left to a hand on purpose: a file whose own bytes contradict the manifest is not a thing to guess at. "No packet" is evidence about a photo; "I could not read it" is evidence about the read — a share that timed out is not a folder of unprovenanced files. A disagreement is settled by your hand, or by deleting the JPEG it is standing behind: a folder's row with no file is a row owed one, and the next run writes the packet again from the source.
 
 ## Configure
 
@@ -160,6 +172,11 @@ name = false                              # label each session, from its own pho
 # count = 8                               # omitted or 0 = one per CPU
 
 # [describe]                              # a SECOND model: a vision-language model that can write
+# enabled = false                         # write alt text for keepers at the end of every `ingest`.
+#                                         # The whole switch: the library says which keepers have no
+#                                         # sentence, and the prompt its captions were written under
+#                                         # is stored beside them, so a changed prompt recaptions
+#                                         # everything once with nothing passed on the command line.
 # url = "http://192.0.2.50:8080"        # deliberately not defaulted from [model].url
 # name = "lfm-vl"
 # workers = 4                             # match this to llama-server's --parallel
@@ -169,7 +186,7 @@ Notes worth reading once:
 
 - `sources` takes as many roots as you have drives, shares, or import folders, and they are **one library**: dedup is global. A root nested inside another is walked once. A root that could not be scanned — unmounted, asleep, or mounted-but-empty — is skipped with a warning and its rows are left alone, so the drives that *are* there still get ingested and nothing is recorded as deleted.
 - `exclude_categories = []` excludes nothing by content; only the size floor still applies. A typo there fails at startup, naming the known questions.
-- Taking a category *off* `exclude_categories` changes what happens to the next receipt, not the four hundred already in `exclude/`. The way to get those back is to drag them into `final/`.
+- Taking a category *off* `exclude_categories`, or moving `review_lo`, reaches the library you already have. The next run re-reads the stored probabilities of every photo that has any and moves the rows the new rules place differently — arithmetic, no model — and prints both halves of what it did: `criteria: 341 rows reclassified · 12 left alone`. What it leaves alone is every photo standing where the criteria *of the day* would not have put it, which is a gesture made in a file manager, and that keeps your word.
 
 ## The model servers
 
@@ -210,7 +227,7 @@ Why sixteen independent questions rather than one multiple choice, and why exclu
 | tag | what |
 |---|---|
 | `DateTimeOriginal`, `DateTimeDigitized` | the capture time the filename is spelled from |
-| `ImageDescription` | the caption, once `--describe` has written one |
+| `ImageDescription` | the caption, once `[describe].enabled` has written one |
 | `Software` | `photo-collect` and the version that wrote the file |
 | `UserComment` | a line-oriented `key=value` packet: `pc=1`, `fmt=`, `size=`, `mtime=`, `w=` and `h=` (the source's pixels, before any resize), `sha=`, `phash=`, `taken=`, the source identity, `ans=` (the model's probabilities as JSON), and one `dup=` line per source folded in by dedup |
 
@@ -278,15 +295,24 @@ Why sessions are derived rather than asked, why the naming pass never overwrites
 
 ## Captions and search
 
-Sixteen yes/no questions cannot say anything that isn't one of those sixteen, so alt text is a second model on the same server:
+Sixteen yes/no questions cannot say anything that isn't one of those sixteen, so alt text is a second model on the same server. Turning it on is one config key:
 
-```sh
-photo-collect ingest --describe          # every keeper never described
-photo-collect ingest --re-describe       # every keeper again, for a changed prompt
-photo-collect ingest --dry-run --describe  # how big that job is, generating nothing
+```toml
+[describe]
+enabled = true                            # keepers with no caption, at the end of every ingest
+url = "http://192.0.2.50:8080"
 ```
 
-The purpose is accessibility first: alt text for a screen reader, and a sentence that survives a photo being emailed somewhere its filename can't follow. The pass is opt-in because it generates tokens, it runs over keepers only, and it runs last — captioning the pile about to be excluded is pure waste. `photos.alt` is its own resume marker, and a backfill works oldest-first so an interrupted sweep covers your history rather than last weekend. The prompt refuses to guess at names, brands, or relationships. Read a dozen captions of your own photos before trusting it: an invented detail gets read aloud to someone who cannot see the photo.
+```sh
+photo-collect ingest --dry-run            # how big that job is, generating nothing
+photo-collect ingest                      # the captions, at the end of the run
+```
+
+The purpose is accessibility first: alt text for a screen reader, and a sentence that survives a photo being emailed somewhere its filename can't follow. The pass is opt-in — a config key rather than a flag, because it generates tokens and nobody can say in advance what a library will cost — it runs over keepers only, and it runs last: captioning the pile about to be excluded is pure waste.
+
+Two things decide which keepers get a sentence, and both are read off the library. `photos.alt` is the resume marker, so an ordinary run describes only the keepers that have none, and a backfill works oldest-first so an interrupted sweep covers your history rather than last weekend. And the prompt the captions were written under is recorded beside them: when the prompt in this binary is not the one on record, every sentence in the library is a reply to something nobody is asking, so the next run queues them all — once. (The prompt is compiled in, so that day is a new binary's.) A `rebuild` is deliberately not such a day: it recovers captions out of the JPEGs, which carry the sentences but not the question that asked for them, and re-paying for readable ones is the expensive direction to guess.
+
+The prompt refuses to guess at names, brands, or relationships. Read a dozen captions of your own photos before trusting it: an invented detail gets read aloud to someone who cannot see the photo.
 
 ```sh
 photo-collect grep sandcastle dusk

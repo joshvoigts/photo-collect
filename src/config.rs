@@ -66,8 +66,9 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 #                                         # "none" does not undo itself, because the paths are already inside every
 #                                         # JPEG written and inside every one mailed, while "none" then "plain"
 #                                         # costs a re-encode to buy back something that library never had.
-#                                         # (`--re-ask` re-encodes and re-stamps; a caption pass merges into the
-#                                         # packet already in the file, so it never adopts a newly configured form.)
+#                                         # (Only a re-encode re-stamps, and a caption pass merges into
+#                                         # the packet already in the file, so it never adopts a newly
+#                                         # configured form.)
 #                                         # There is no middle setting on purpose: a form that hashed part of the
 #                                         # path and wrote the rest in the clear would make the database as
 #                                         # permanent as the photos, because a hashed folder cannot be turned
@@ -95,12 +96,18 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
                                          # by hand outlives the next run.
 
 # [describe]
+# enabled = false                        # write alt text for keepers at the end of every `ingest`.
+#                                         # The switch for the whole pass: there is no flag, because a
+#                                         # run either keeps the library captioned or does not, and the
+#                                         # library says which keepers have no sentence yet. Changing
+#                                         # the prompt in the binary recaptions everything once — the
+#                                         # prompt on record is stored beside the captions it wrote.
 # url = "http://192.0.2.50:8080"       # a SECOND model: a vision-language model that can write,
 #                                         # served by the same llama-server binary. Deliberately not
 #                                         # defaulted to [model].url — d1-2B reads probabilities and
 #                                         # has no generative head to answer with, so pointing this
-#                                         # at it produces nothing useful. Required by ingest
-#                                         # --describe and by [occasions].name: the two passes that
+#                                         # at it produces nothing useful. Required when this section
+#                                         # is enabled, and by [occasions].name: the two passes that
 #                                         # need sentences written.
 # name = "lfm-vl"                        # sent as the request's "model", which a request without
 #                                         # one is rejected for. A server that loaded one model
@@ -309,9 +316,10 @@ pub struct Occasions {
   /// A bool rather than a flag because a name is a cache entry like the session id
   /// beside it: derived, cheap to redo, and there whether a run was told to make
   /// it or not. What the bool is paying for is the request — one short generation
-  /// per session that has no label yet — which is the same reason `--describe` is
-  /// opt-in, and why turning this on without `[describe].url` is refused at
-  /// startup rather than discovered once per afternoon.
+  /// per session that has no label yet — which is the same reason
+  /// `[describe].enabled` is off by default, and why turning this on without
+  /// `[describe].url` is refused at startup rather than discovered once per
+  /// afternoon.
   pub name: bool,
 }
 
@@ -337,8 +345,18 @@ impl Default for Occasions {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Describe {
-  /// Absent means `--describe` refuses at startup rather than failing once per
-  /// photo.
+  /// Whether captions are written at all. This is the whole switch: there is no flag
+  /// to ask for the pass photo by photo, because a run either keeps the library
+  /// captioned or it does not, and the library itself says which keepers still have no
+  /// sentence ([`crate::pipeline`]'s `captions`).
+  ///
+  /// Off by default because this is the one pass measured in hours rather than
+  /// seconds, and the one whose cost cannot be read off the library in advance.
+  /// Turning it on is a decision about a model, not about a run, so it belongs in the
+  /// file that says what the machine has running on it.
+  pub enabled: bool,
+  /// Absent means `[describe].enabled` refuses at startup rather than failing once
+  /// per photo.
   pub url: Option<String>,
   /// Sent as the request's `model`, like `[model].name`: llama-server's
   /// OpenAI-compatible layer rejects a request that omits it.
@@ -359,6 +377,7 @@ pub struct Describe {
 impl Default for Describe {
   fn default() -> Self {
     Self {
+      enabled: false,
       url: None,
       name: "lfm-vl".into(),
       workers: 4,
@@ -487,7 +506,7 @@ impl Config {
       );
     }
     // `[describe].url` being unset is a legitimate state — nothing is described
-    // unless `--describe` is passed — so `run` is what refuses that pairing.
+    // unless `[describe].enabled` is on — so `run` is what refuses that pairing.
     // What is checked here is the two things that would fail on every single
     // photo instead: a URL with the wrong scheme, and a worker count that makes
     // the pass impossible to start.
@@ -573,7 +592,7 @@ mod tests {
     assert_eq!(c.occasions.gap_hours, 4.0);
     assert_eq!(c.occasions.min_photos, 5);
     // Naming costs a request, so it is not on until it is asked for — the same
-    // bargain `--describe` strikes.
+    // bargain `[describe].enabled` strikes.
     assert!(
       !c.occasions.name,
       "a default run asks the writing model about nothing"
@@ -604,6 +623,7 @@ mod tests {
             min_photos = 12
             name = true
             [describe]
+            enabled = true
             url = "http://host:8081"
             name = "lfm2-vl-1p6b"
             workers = 2
@@ -626,6 +646,7 @@ mod tests {
     assert_eq!(c.occasions.gap_hours, 1.5);
     assert_eq!(c.occasions.min_photos, 12);
     assert!(c.occasions.name);
+    assert!(c.describe.enabled, "the switch is a config key");
     assert_eq!(c.describe.url.unwrap(), "http://host:8081");
     assert_eq!(c.describe.name, "lfm2-vl-1p6b");
     assert_eq!(c.describe.workers, 2);
@@ -640,11 +661,12 @@ mod tests {
   fn the_description_model_is_absent_until_it_is_configured() {
     let c: Config =
       toml::from_str("[paths]\nsources = [\"/a\"]").unwrap();
+    assert!(!c.describe.enabled, "no captions until asked for");
     assert_eq!(c.describe.url, None);
     assert_eq!(c.describe.name, "lfm-vl");
     assert_eq!(c.describe.workers, 4);
     // An unset url is a library that has never been captioned, so `validate`
-    // passes: `run` is what refuses the pairing with `--describe`.
+    // passes: `run` is what refuses enabled-without-a-writer.
     assert!(c.validate().is_ok());
     // A typo in the section fails loudly, because a misspelled `url` would look
     // exactly like a library nobody has described.

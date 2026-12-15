@@ -204,11 +204,11 @@ pub enum Finding {
   /// A failed run's photo whose JPEG is still standing in a folder: the source path,
   /// and the folder it is standing in.
   ///
-  /// `mark_error` records the failure and moves nothing else, so a `--re-ask` that
-  /// could not reach the model leaves the JPEG a successful run placed years ago
-  /// sitting in `final/` under a row that calls the photo unfinished. Nothing merges
-  /// those and nothing should: a run that failed to ask must not re-decide the photo,
-  /// and the failure has to stay a to-do item. But `ls` says keeper, the row says
+  /// `mark_error` records the failure and moves nothing else, so a run that could
+  /// not reach the model leaves the JPEG a successful run placed years ago sitting
+  /// in `final/` under a row that calls the photo unfinished. Nothing merges those
+  /// and nothing should: a run that failed to ask must not re-decide the photo, and
+  /// the failure has to stay a to-do item. But `ls` says keeper, the row says
   /// failure, and the command whose whole job is where those two disagree reporting
   /// *nothing* would be reporting an agreement it never looked for.
   ///
@@ -905,16 +905,16 @@ impl Report {
     if left.iter().any(|f| !f.needs_a_hand()) {
       parts.push(
         "run `photo-collect rebuild` to write the rows the folders describe, or \
-         `photo-collect ingest` to apply the moves and re-create the files; add \
-         --retry-errors to ask again about the ones whose rows call them unfinished"
+         `photo-collect ingest` to apply the moves and re-create the files — an \
+         ordinary run asks again about any photo whose last attempt failed"
           .to_string(),
       );
     }
     if left.iter().any(|f| f.needs_a_hand()) {
       parts.push(
         "a file that disagrees about its own source is not fixed by a rebuild: \
-         `exiftool -UserComment <file>` prints what the JPEG claims, and \
-         `ingest --re-ask` is what writes a fresh packet from the source"
+         `exiftool -UserComment <file>` prints what the JPEG claims, and deleting \
+         that JPEG is what has `ingest` write the packet again from the source"
           .to_string(),
       );
     }
@@ -970,6 +970,16 @@ impl Report {
 /// has been written whole: this is the tool reached for when a manifest has gone wrong,
 /// so the one failure it is not allowed to have is destroying the thing it is
 /// rebuilding from.
+///
+/// The two `meta` values go with the old database, because a new one has no rows: the
+/// criteria the library was last read under, and the prompt its captions were written
+/// under. Neither is recovered, and neither wants to be. The next `ingest` finds no
+/// criteria on record and takes the one path that cannot wrong a library — record the
+/// current ones, move nothing — which is correct here rather than a gap, because a
+/// rebuilt row's `decision` is what its folder said and a recovery has no business
+/// second-guessing that. Captions come back out of the JPEGs, so a missing prompt is
+/// read as "nothing on record to have moved" rather than as a reason to pay for thirty
+/// thousand generations.
 ///
 /// `writer` is `[describe].url`, and it is only reached with `[occasions].name` on: a
 /// rebuilt library names its own sessions out of the categories and captions that came
@@ -1033,9 +1043,11 @@ pub fn run(
     bail!(
       "nothing in the output folders carries provenance, so there is nothing \
        to rebuild from — refusing to write an empty manifest over a library \
-       this tool cannot see. {} files were read. Files written before \
-       provenance existed want `ingest --re-ask`, which re-encodes and stamps \
-       them; a folder that is empty or misconfigured is the other answer.",
+       this tool cannot see. {} files were read. A file written before \
+       provenance existed holds nothing to read back, so those want a run over \
+       the sources with the outputs moved aside, which writes them again with \
+       their packets. A folder that is empty or misconfigured is the other \
+       answer.",
       packets.len(),
     );
   }
@@ -1161,11 +1173,12 @@ fn write_row(manifest: &Manifest, record: &Record) -> Result<()> {
 /// the answers instead of from the folder. That is not a cosmetic difference — it
 /// rewrites every hand overrule in a library back into the model's own opinion: a
 /// receipt somebody rescued into `final/` comes back as a keeper the model wanted
-/// excluded, which is (i) the one signal `--re-ask` counts and warns about before
-/// overwriting a person's work, (ii) the difference between `exclude(blur)` and `keep`
-/// in the row's `decision` column, and (iii) a keeper that drops out of the caption
-/// queue, whose `alt` is then sitting on a row nothing describes any more. A recovery
-/// is not allowed to edit the decisions it was sent to preserve.
+/// excluded, which is (i) exactly the disagreement the reclassification pass is built
+/// to tell apart — see [`crate::pipeline`], whose guard reads the folder against the
+/// criteria recorded when it was filled, (ii) the difference between `exclude(blur)`
+/// and `keep` in the row's `decision` column, and (iii) a keeper that drops out of the
+/// caption queue, whose `alt` is then sitting on a row nothing describes any more. A
+/// recovery is not allowed to edit the decisions it was sent to preserve.
 fn row(found: &Found<'_>, src: &str, cfg: &Config) -> Record {
   let prov = found.prov;
   let said = prov
@@ -1395,7 +1408,7 @@ mod tests {
   use super::*;
   use crate::config::{Paths, Workers};
   use crate::dirs::canonical;
-  use crate::pipeline::{self, Captions};
+  use crate::pipeline::{self};
   use crate::provenance::IdentityForm;
   use image::codecs::jpeg::JpegEncoder;
   use image::RgbImage;
@@ -1490,12 +1503,7 @@ mod tests {
     std::fs::write(path, buf).unwrap();
   }
 
-  const OFF: pipeline::Options = pipeline::Options {
-    retry_errors: false,
-    dry_run: false,
-    re_ask: false,
-    captions: Captions::Off,
-  };
+  const OFF: pipeline::Options = pipeline::Options { dry_run: false };
 
   /// `photo-collect rebuild` over the configured folders. No arguments and no
   /// writer: every test here leaves `[occasions].name` off, which is the default,

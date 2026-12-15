@@ -65,7 +65,7 @@ const PHOTOS: [&str; 10] = [
 /// - `wobbly.jpg` — inside the band, so out on a wobble rather than on an objection,
 ///   and the reason `exclude/` holds two kinds of no. The rescue a hand makes.
 /// - `blur.jpg`, `receipt.jpg` — the model's exclusions, one of which a hand
-///   rescues: the pair an ordinary run must not undo and `--re-ask` must.
+///   rescues: the pair a moved criteria has to tell apart and get right.
 /// - `thumb.jpg` — under the size floor, so excluded by rule before a request for it
 ///   is ever built.
 /// - `portrait-copy.jpg` — byte-identical to a keeper: what the content hash answers
@@ -158,6 +158,25 @@ impl Library {
     writer: Option<&dyn Writer>,
   ) -> Result<Summary> {
     self.sc.judged(&self.cfg, opts, writer)
+  }
+
+  /// One run with the caption pass on.
+  ///
+  /// That is a config key and not a flag, so the key is set for the run and taken
+  /// back after it: every other run in the box has no writer in the room, and
+  /// `[describe].enabled` with nobody to ask is refused — correctly, since the
+  /// alternative is a run that stored no captions and said nothing about it. The box
+  /// is a script of an operator's evening, and an operator does not leave a
+  /// thirty-thousand-photo generation pass on for a run that only meant to settle
+  /// three folder drags.
+  fn captioned(
+    &mut self,
+    writer: Option<&dyn Writer>,
+  ) -> Result<Summary> {
+    self.cfg.describe.enabled = true;
+    let out = self.run(OFF, writer);
+    self.cfg.describe.enabled = false;
+    out
   }
 
   /// What `photo-collect rebuild --dry-run` prints: the folders, the rows and the
@@ -563,15 +582,7 @@ fn a_library_survives_losing_its_manifest() {
 
   // ── The first run: ten photos, each one a different rule. ────────────────
   let captions = lib.caption();
-  let first = lib
-    .run(
-      Options {
-        captions: Captions::Missing,
-        ..OFF
-      },
-      Some(&captions),
-    )
-    .unwrap();
+  let first = lib.captioned(Some(&captions)).unwrap();
   assert_eq!(first.scanned, 10);
   assert_eq!(
     first.skipped_roots, 1,
@@ -663,18 +674,21 @@ fn a_library_survives_losing_its_manifest() {
   lib.move_file("receipt.jpg", Folder::Final);
   lib.move_file("portrait.jpg", Folder::Exclude);
 
-  // ── The second run: it settles the folders and asks nobody anything. ─────
+  // ── The second run: it settles the folders and asks about one photo. ──────
   let before_moves = lib.contents();
   let second = lib.run(OFF, None).unwrap();
   assert_eq!(
-    second.todo, 0,
-    "a folder move is not a decision to redo"
+    second.todo, 1,
+    "a folder move is not a decision to redo — the one photo queued is \
+     `dodgy.jpg`, retried because a failed target is a missing one"
   );
   assert_eq!(
     lib.sc.asked(),
-    6,
-    "and nothing reached the model to find out what three drags already said"
+    7,
+    "and nothing reached the model to find out what three drags already said: \
+     the sixth question and the seventh are the same refused photo, asked again"
   );
+  assert_eq!(second.errors, 1, "asked again, and failed again");
   assert_eq!(
     lib.contents(),
     before_moves,
@@ -714,14 +728,33 @@ fn a_library_survives_losing_its_manifest() {
     lib.sc.row("portrait-reexport.jpg").status,
     Status::DupNear
   );
+  // The rescue is exactly the shape the reclassification guard exists to leave
+  // alone: the folder says `keep`, the probabilities still say *receipt*, and both
+  // are true at once. What holds that apart from a threshold that moved is the
+  // recorded criteria, and `moving_the_criteria_does_not_undo_a_rescue` runs the
+  // guard over this box; what matters here is the raw material, which has to survive
+  // into the JPEG too or a rebuilt library stops honouring a hand it never saw.
   let criteria = lib.cfg.model.criteria();
-  assert!(
-    overruled_by_a_hand(&lib.sc.row("receipt.jpg"), &criteria),
-    "a receipt a person kept is the disagreement --re-ask counts and warns about"
+  let calls = |name: &str| {
+    Answers::from_json(
+      lib.sc.row(name).answers.as_deref().unwrap_or_default(),
+    )
+    .map(|a| decide::classify(&a, &criteria))
+  };
+  assert_eq!(calls("receipt.jpg"), Some(Decision::Exclude));
+  assert_eq!(
+    lib.sc.row("receipt.jpg").decision.as_deref(),
+    Some("keep"),
+    "the model's objection is on the row under a folder that overruled it"
   );
-  assert!(
-    !overruled_by_a_hand(&lib.sc.row("blur.jpg"), &criteria),
-    "and the exclusion nobody argued with is not"
+  assert_eq!(
+    calls("blur.jpg"),
+    Some(Decision::Exclude),
+    "and the exclusion nobody argued with is in the folder its answers name"
+  );
+  assert_eq!(
+    lib.sc.row("blur.jpg").decision.as_deref(),
+    Some("exclude")
   );
 
   // A session name: the one value in this database that used to be unrecoverable,
@@ -904,9 +937,10 @@ fn a_library_survives_losing_its_manifest() {
   );
   assert_eq!(
     lib.sc.asked(),
-    7,
-    "one more question in three runs, and it is the only one the library could \
-     not answer out of its own files"
+    8,
+    "two more questions in three runs, and they are the same refused photo \
+     asked once per run: it owns no file, so a rebuild had nothing to recover, \
+     and everything else the library was asked out of its own rows and JPEGs"
   );
   assert_eq!(
     drift(&before, &lib.columns()),
@@ -927,8 +961,8 @@ fn a_library_survives_losing_its_manifest() {
   //
   // One described keeper rather than three, which is the fixture and not a loss: of
   // the three photos `final/` holds now only `sunset.jpg` was ever captioned, and
-  // `wobbly.jpg` and `receipt.jpg` — rescued by hand two minutes ago — are the next
-  // `--describe`'s work.
+  // `wobbly.jpg` and `receipt.jpg` — rescued by hand two minutes ago — are what the
+  // next run with `[describe].enabled` writes.
   assert_eq!(
     lib.captions(),
     (3, 1, 0),
@@ -949,126 +983,96 @@ fn a_library_survives_losing_its_manifest() {
   );
 }
 
-/// The pair step 1 proved over one photo, inside a library that holds the rest of a
-/// library.
+/// The guard at the size it matters, over a shelf that holds every shape a library
+/// holds.
 ///
-/// "A run never undoes a hand move, and `--re-ask` always does" is cheap to believe
-/// about one rescued photo. It is a different claim about a shelf with duplicates on
-/// it, because each of the other things a library holds is a second answer to "what
-/// happens to it on a re-ask": the two copies folded into a keeper that is about to be
-/// re-encoded, the sentence a caption pass paid for and put in that keeper's file, the
-/// photo the model refused, and the exclusion nobody argued with. This is where "it
-/// re-asked one photo" becomes "it re-asked the four hundred I rescued", and where each
-/// of those four shows what it does.
+/// Ten photos and one config edit: `review_lo` goes up, so nothing the model
+/// objected to any more. Four rows disagree with the new criteria and they split
+/// exactly down the line the guard is drawn on — the one photo the model excluded and
+/// nobody argued with comes in, and the two rescues and the veto stay exactly where
+/// the person left them. Nothing about those four reaches a model to find that out
+/// (the run's single call is `dodgy.jpg`, which owes a JPEG either way). This is the
+/// guard at library size, where the folders are the evidence; the one moved and the
+/// three left to a hand are counted and printed by the pass itself, asserted there by
+/// `reclassifying_moves_the_rows_the_criteria_moved_and_not_the_others`.
 ///
-/// Note what is *not* reopened. `--re-ask` revisits placed photos, and the read has
-/// already turned a rescued photo into a placed one — but a photo that is in `exclude/`
-/// stays there, because re-asking is about the questions and a veto is not an answer to
-/// one. So one of the three gestures below survives a re-ask and two do not, and that
-/// is the whole asymmetry the warning printed before the run exists to say out loud.
-/// Step 2 changed what happens to that survivor's *file*, not its folder: an exclusion
-/// that has lost its JPEG gets it back, and `--re-ask` still never re-decides it.
+/// What makes the split provable rather than lucky is that `receipt.jpg`,
+/// `wobbly.jpg` and `blur.jpg` carry answers that classify the *same way* under the
+/// recorded criteria, and end up in two different folders. A rule that only compared
+/// `decision` against `answers` — all the retired `--re-ask` warning could do —
+/// cannot tell those four apart at all, so it had to warn instead of promising. The
+/// folder, read against the criteria that were in force when it was filled, can.
 #[test]
-fn re_asking_a_library_hands_the_last_word_back_to_the_model() {
-  let lib = Library::new();
+fn moving_the_criteria_does_not_undo_a_rescue() {
+  let mut lib = Library::new();
   let captions = lib.caption();
-  lib
-    .run(
-      Options {
-        captions: Captions::Missing,
-        ..OFF
-      },
-      Some(&captions),
-    )
-    .unwrap();
+  lib.captioned(Some(&captions)).unwrap();
 
   // Two rescues and one veto, settled by an ordinary run.
   lib.move_file("receipt.jpg", Folder::Final);
   lib.move_file("wobbly.jpg", Folder::Final);
   lib.move_file("portrait.jpg", Folder::Exclude);
   lib.run(OFF, None).unwrap();
-  let criteria = lib.cfg.model.criteria();
-  let overruled =
-    |name: &str| overruled_by_a_hand(&lib.sc.row(name), &criteria);
-  assert!(
-    overruled("receipt.jpg") && overruled("wobbly.jpg"),
-    "both rescues are the disagreement `--re-ask` counts and warns about"
-  );
+  let before = lib.shelves();
   let asked = lib.sc.asked();
-  let caption = packet(&lib, "sunset.jpg")
-    .alt
-    .clone()
-    .expect("sunset.jpg was described");
 
-  let again = lib.run(RE_ASKING, None).unwrap();
+  // Nothing the default list objected to any more.
+  lib.cfg.model.review_lo = 1.0;
+  lib.run(OFF, None).unwrap();
+
   assert_eq!(
-    lib.sc.asked() - asked,
-    3,
-    "the three placed photos and nothing else: an exclusion, a duplicate, a \
-     thumbnail and a failure are not reconsidered, and `--re-ask` is not \
-     `--retry-errors` either"
-  );
-  assert_eq!(
-    again.todo, 3,
-    "and the queue said the same thing before it spent anything"
+    lib.sc.asked(),
+    asked + 1,
+    "and the one call is `dodgy.jpg`, which owes a JPEG whatever the criteria \
+     say: nothing about the four rows below reached a model, because their \
+     probabilities were already on the rows"
   );
   assert_eq!(
     lib.shelves(),
     vec![
-      ("blur.jpg", "exclude"),
+      // The model's own exclusion, and the only one the new criteria move in.
+      ("blur.jpg", "final"),
       ("dodgy.jpg", "none"),
-      // The veto: terminal, never queued, exactly where the hand left it.
+      // The veto: the recorded criteria kept it, and so does the run.
       ("portrait.jpg", "exclude"),
       ("portrait-copy.jpg", "none"),
       ("portrait-reexport.jpg", "none"),
-      // Both rescues, undone: the model gets the last word, which is what
-      // the warning above is the operator's chance to refuse. `wobbly.jpg` went
-      // out on a wobble and comes back out on the same one.
-      ("receipt.jpg", "exclude"),
+      // Both rescues, untouched: same answers as `blur.jpg`, opposite outcome,
+      // because a hand is what put them here.
+      ("receipt.jpg", "final"),
       ("scan.cr2", "none"),
       ("sunset.jpg", "final"),
+      // No answers at all: the floor's row is not the arithmetic's to read.
       ("thumb.jpg", "exclude"),
-      ("wobbly.jpg", "exclude"),
-    ]
+      ("wobbly.jpg", "final"),
+    ],
+    "the folders before were {before:?}"
   );
+
+  // The moved photo's JPEG travelled with its row, or the next `rebuild` would move
+  // the row straight back out of the folder the pass had just chosen.
+  let moved = lib.sc.row("blur.jpg");
+  assert_eq!(moved.status, Status::Placed);
+  assert_eq!(moved.decision.as_deref(), Some("keep"));
   assert!(
-    !overruled("receipt.jpg") && !overruled("wobbly.jpg"),
-    "and the evidence of the overrule goes with it: decision and answers agree \
-     again, so no later reader can tell the two apart"
+    Path::new(moved.out_path.as_deref().unwrap()).exists(),
+    "the file is where the row says it is"
   );
-  // The two copies were folded into a keeper that is in `exclude/` and was not
-  // re-encoded, so nothing about them moves either: a duplicate is a fact about
-  // bytes, and no flag makes the bytes different.
+  // And the criteria are on record, so the pass is over: a second run re-prints
+  // nothing, re-moves nothing and re-encodes nothing.
+  let contents = lib.contents();
+  lib.run(OFF, None).unwrap();
   assert_eq!(
-    lib.sc.row("portrait-copy.jpg").status,
-    Status::DupExact
-  );
-  assert_eq!(
-    lib.sc.row("portrait-reexport.jpg").status,
-    Status::DupNear
-  );
-  // `sunset.jpg` *was* re-encoded, from a source that holds no caption: the row
-  // keeps the sentence (`upsert` has no `alt` in it), and the file has to keep it
-  // too, or the library loses the one fact in it that cannot be recomputed while a
-  // column goes on claiming it — which also retires the photo from every later
-  // `--describe`, since `alt` is that pass's resume marker.
-  assert_eq!(
-    packet(&lib, "sunset.jpg").alt.as_deref(),
-    Some(caption.as_str()),
-    "a re-ask re-writes a keeper's packet, not its caption"
-  );
-  assert_eq!(
-    lib.captions(),
-    (1, 1, 1),
-    "and the row still says so: one keeper left, still described, still claiming \
-     its landmark — neither caption column is in `upsert`, which is the half of \
-     this the file had to learn"
+    lib.contents(),
+    contents,
+    "the same criteria twice move nothing and re-encode nothing"
   );
 }
 
-/// There is no queue, which is not the same as there being nothing to look at: a photo
-/// whose answer was a wobble is excluded *by* that wobble, keeps its probabilities in
-/// the file beside it, and is not asked about again by anything short of `--re-ask`.
+/// There is no queue, which is not the same as there being nothing to look at: a
+/// photo whose answer was a wobble is excluded *by* that wobble, keeps its
+/// probabilities in the file beside it, and is not asked about again — only a
+/// question it never answered, or a hand on its JPEG, takes it back.
 ///
 /// What this replaces is the bug the retired plan has on record. A `review` standing in
 /// `review/` meant "where the model left it" to one reader and "a look that is owed" to
@@ -1098,13 +1102,15 @@ fn a_wobble_is_an_answer_and_nobody_asks_again() {
       .unwrap();
   let second = lib.run(OFF, None).unwrap();
   assert_eq!(
-    second.todo, 0,
-    "an exclusion is terminal, wobble or not"
+    second.todo,
+    1,
+    "an exclusion is terminal, wobble or not — the one item on the list is the \
+     refused photo, which is owed a JPEG on every run"
   );
   assert_eq!(
     lib.sc.asked(),
-    asked,
-    "and nothing was asked to find that out"
+    asked + 1,
+    "and that one question is `dodgy.jpg`'s: nothing was asked about the wobble"
   );
   let row = lib.sc.row("wobbly.jpg");
   assert_eq!(row.status, Status::Excluded);
@@ -1154,15 +1160,7 @@ fn a_wobble_is_an_answer_and_nobody_asks_again() {
 fn a_third_frame_moves_the_size_the_keeper_quotes() {
   let mut lib = Library::new();
   let captions = lib.caption();
-  lib
-    .run(
-      Options {
-        captions: Captions::Missing,
-        ..OFF
-      },
-      Some(&captions),
-    )
-    .unwrap();
+  lib.captioned(Some(&captions)).unwrap();
   assert_eq!(
     lib.stale_sizes(),
     Vec::<String>::new(),
@@ -1173,13 +1171,15 @@ fn a_third_frame_moves_the_size_the_keeper_quotes() {
   let third = lib.run(OFF, None).unwrap();
   assert_eq!(
     (third.scanned, third.dup_exact, third.todo),
-    (11, 1, 1),
-    "one new source, answered by a content hash, and nothing else queued"
+    (11, 1, 2),
+    "one new source, answered by a content hash, and the refused photo asked \
+     again because a failed target is a missing one"
   );
   assert_eq!(
     lib.sc.asked(),
-    6,
-    "which costs no inference: the keeper already speaks for those bytes"
+    7,
+    "the new copy costs no inference — the keeper already speaks for those bytes — \
+     and the sixth is `dodgy.jpg`, retried on every run"
   );
   assert_eq!(
     packet(&lib, "portrait.jpg").dup.len(),
@@ -1428,8 +1428,9 @@ fn one_reader_reports_the_same_drift_at_both_costs() {
   );
   assert_eq!(
     lib.sc.asked(),
-    6,
-    "and none of it reached the model: three drags, a hide, a hole, a foreign file \
-     and a lying packet, all answered out of the rows and the packets"
+    7,
+    "and only the refused photo reached the model, retried because a failed \
+     target is a missing one: three drags, a hide, a hole, a foreign file and a \
+     lying packet, all answered out of the rows and the packets"
   );
 }

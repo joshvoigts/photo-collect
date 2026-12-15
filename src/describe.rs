@@ -275,14 +275,14 @@ pub struct Pass {
   /// Captions written this run.
   pub described: usize,
   /// Keepers whose file already said exactly what the model said, so no JPEG was
-  /// rewritten. `--re-describe` over a library whose prompt has not moved is all
-  /// of these and none of the writing, which is the number that proves it: the pass
-  /// that can rewrite the library is the one that should never change it without
-  /// meaning to.
+  /// rewritten. A recaptioning over a prompt nobody changed is all of these and
+  /// none of the writing, which is the number that proves it: the pass that can
+  /// rewrite the library is the one that should never change it without meaning
+  /// to.
   pub unchanged: usize,
   /// Photos whose generation failed. Their rows are untouched — `alt` is still
-  /// NULL — so the next `--describe` tries them again, which is the only reason a
-  /// failure here is recoverable rather than permanent.
+  /// NULL — so the next run with `[describe].enabled` tries them again, which is
+  /// the only reason a failure here is recoverable rather than permanent.
   pub failed: usize,
   /// Captions generated for a photo that left the library while it was being
   /// described. The write found no row: nothing is wrong, but the GPU time was
@@ -340,7 +340,11 @@ impl Pass {
 /// on the field answers 404 to. Spent one photo at a time that is days of
 /// inference producing nothing, and every one of those failures leaves `alt`
 /// NULL, so the next run queues the entire library again.
-const ABORT_AFTER: usize = 8;
+///
+/// `pub(crate)` rather than private because the deciding model's pass in
+/// [`crate::pipeline`] stops on the same count: two passes, two rules, one number
+/// worth arguing about in one place.
+pub(crate) const ABORT_AFTER: usize = 8;
 
 /// Whether the pass has proved the endpoint useless rather than merely unlucky.
 ///
@@ -473,8 +477,8 @@ where
 }
 
 /// Describe every keeper that has never been described — or, with `all`, every
-/// keeper at all, which is `--re-describe` and the way a changed prompt reaches a
-/// library captioned under the old one.
+/// keeper at all, which is what a changed prompt produces: the sentences on record
+/// are answers to a question nobody is asking any more.
 ///
 /// The rows are already placed and already in a folder by the time this runs, and it
 /// writes two columns plus the caption into the JPEG itself — the only pass in the
@@ -619,11 +623,12 @@ pub fn run(
 /// `try_process` discarding an old output only once the new one has landed.
 ///
 /// And the bytes are compared before they are written, which is the cluster pass's
-/// rule adopted here: `--re-describe` exists to push a changed prompt through a
-/// library, and a library whose prompt has *not* changed should come out of it
-/// exactly as it went in. Restamping a packet that already says this produces the
-/// same bytes, so "same bytes" is the honest test of "nothing to say", and the one
-/// that cannot be fooled by a caption that merely looks the same length.
+/// rule adopted here: the whole reason a prompt is recorded on the library is to
+/// push a changed one through it, and a library whose prompt has *not* changed
+/// should come out of a pass exactly as it went in. Restamping a packet that
+/// already says this produces the same bytes, so "same bytes" is the honest test of
+/// "nothing to say", and the one that cannot be fooled by a caption that merely
+/// looks the same length.
 fn describe_one(
   writer: &dyn Writer,
   out_path: &str,
@@ -977,11 +982,11 @@ mod tests {
     );
   }
 
-  /// `--re-describe` over a prompt that has not moved: every generation paid for,
-  /// not one JPEG rewritten, and the line says so rather than printing a number of
-  /// writes that never happened.
+  /// A pass that queued every keeper — the prompt moved — and got the same
+  /// sentence back: every generation paid for, not one JPEG rewritten, and the
+  /// line says so rather than printing a number of writes that never happened.
   #[test]
-  fn a_re_describe_that_changed_its_own_mind_says_so() {
+  fn a_pass_that_changed_its_own_mind_says_so() {
     let line = Pass {
       described: 3402,
       unchanged: 3402,
@@ -1285,7 +1290,7 @@ mod tests {
         &m,
         // Built the way a run builds one, so the fixture is testing the client
         // that ships rather than a constructor nothing calls.
-        &Http::wanted(&cfg, &["--describe"])
+        &Http::wanted(&cfg, &["[describe].enabled"])
           .unwrap()
           .expect("the fixture sets [describe].url"),
         &cfg,
@@ -1305,8 +1310,8 @@ mod tests {
       "the pool stopped rather than working through the queue: {asked} of \
        {TARGETS} keepers were sent"
     );
-    // Nothing was written, so the next `--describe` starts from here rather
-    // than having to be told to try again.
+    // Nothing was written, so the next run starts from here rather than having
+    // to be told to try again.
     assert_eq!(m.caption_counts().unwrap().described, 0);
     assert_eq!(m.caption_targets(false).unwrap().len(), TARGETS);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -1390,7 +1395,7 @@ mod tests {
       };
       let pass = run(
         &m,
-        &Http::wanted(&cfg, &["--describe"])
+        &Http::wanted(&cfg, &["[describe].enabled"])
           .unwrap()
           .expect("the fixture sets [describe].url"),
         &cfg,

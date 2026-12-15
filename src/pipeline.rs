@@ -16,7 +16,9 @@ use crate::decode;
 use crate::decode::Format;
 use crate::describe;
 use crate::dirs::{canonical, Dirs, Folder};
-use crate::manifest::{HashIndex, Manifest, Record, Status};
+use crate::manifest::{
+  HashIndex, Manifest, Record, Status, CAPTION_PROMPT, CRITERIA,
+};
 #[cfg(test)]
 use crate::model::FakeJudge;
 use crate::model::{Http, Judge, Prompt, Writer};
@@ -37,33 +39,25 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
-  pub retry_errors: bool,
   pub dry_run: bool,
-  /// Ask the model about photos that were already placed, and overwrite what it
-  /// said. The probabilities are the whole record of why a photo is in the
-  /// library, so this is how a changed question set, or a retuned threshold, is
-  /// applied to a library that was ingested under the old one.
-  pub re_ask: bool,
-  /// Whether to write alt text over the keepers after placement.
-  pub captions: Captions,
 }
 
 /// Which keepers a run describes, if any.
 ///
-/// One field rather than a `--describe` bool and a `--re-describe` bool, because
-/// the second only means "the first, without the `never asked yet` filter": as two
-/// flags they would have four combinations and three of them are the same thing,
-/// and the fourth — `--re-describe` alone — would read as a mistake rather than as
-/// the backfill it is.
+/// Nobody asks for this any more: `[describe].enabled` says whether captions are
+/// written at all, and [`manifest::CAPTION_PROMPT`] says whether the ones already
+/// written were written under the prompt now in the binary. [`captions`] reads the
+/// two and answers; the third variant is what a changed prompt produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Captions {
-  /// The default: this run writes no captions.
+  /// `[describe].enabled` is off. The default.
   Off,
   /// Keepers whose `photos.alt` is NULL. The column is its own resume marker, so
   /// this is both the overnight pass and the one that continues it.
   Missing,
-  /// Every keeper: `--re-describe`, which is how a changed prompt reaches a
-  /// library captioned under the old one.
+  /// Every keeper: the prompt in this binary is not the one the library's captions
+  /// were written under, so every sentence on record is an answer to a different
+  /// question.
   All,
 }
 
@@ -128,6 +122,21 @@ pub struct Summary {
   /// without it. The moves among it are applied before this run queues anything, so
   /// what is here is what it found, not what it left.
   pub folders: Recon,
+  /// The run stopped asking the decision model with this many photos still in the
+  /// queue: `None` for every run that asked what it meant to, *and* for a streak
+  /// that arrived after the queue had drained.
+  ///
+  /// A state rather than a count, which is why it is an option and not a number:
+  /// `Some(0)` would be a stop that left nothing behind, and the sentence it feeds
+  /// — how many are owed, and that the captions were skipped for it — would be
+  /// describing a hole the run did not make. It rides on the summary because the
+  /// command needs it too: a stopped run did not do its job, and a nightly ingest
+  /// nobody reads is a nightly ingest that has to say so with its exit status.
+  ///
+  /// The photos left behind are not marked. They were never opened, so their rows
+  /// are exactly what yesterday's run wrote — which is what makes an early stop as
+  /// cheap to recover from as restarting the server and running again.
+  pub stopped: Option<usize>,
 }
 
 impl Summary {
@@ -220,6 +229,33 @@ impl Summary {
     parts.join(" · ")
   }
 
+  /// The line a stopped run prints under its summary, and nothing at all when the
+  /// run asked what it meant to.
+  ///
+  /// This `Option` is also what the command exits non-zero on, so the sentence and
+  /// the status are one decision rather than two that have to be kept in step.
+  ///
+  /// Phrased about the endpoint rather than the photos, because that is what has to
+  /// go and be fixed — a photo essentially cannot refuse this request (it arrives
+  /// decoded, resized and oriented, and carries no path), so eight in a row is a
+  /// fact about `[model].url`. The individual reasons are *not* repeated here: the
+  /// worker printed each one beside its own path as it failed, and a stop is a
+  /// claim about the pattern rather than about any one photo.
+  ///
+  /// The photos left in the queue are named as owed rather than lost, because that
+  /// is what they are: a stopped run wrote nothing for them, so restarting the
+  /// server and running again is the whole recovery.
+  pub fn stopped_line(&self) -> Option<String> {
+    let left = self.stopped?;
+    Some(format!(
+      "stopped: {} photos in a row got no answer from the decision model, so \
+       the other {left} wait for the next run — as do the captions and the \
+       session names · check [model].url and [model].name; each reason is \
+       printed above, beside its own path",
+      describe::ABORT_AFTER
+    ))
+  }
+
   /// Fold a set of counts into the numbers the walk produced.
   ///
   /// `ingest` knows the queue's half of a summary before the workers start and the
@@ -244,6 +280,12 @@ impl Summary {
     self.renamed += counts.renamed;
     self.retouched += counts.retouched;
     self.restamped += counts.restamped;
+    // The one field that is not a count, and so the one that does not add: it
+    // describes the run rather than a number of things it did, and `ingest` writes
+    // it once the workers are in. It is merged anyway because `snapshot` always
+    // hands back `None`, and a field silently missing from here is the failure
+    // this function exists to prevent.
+    self.stopped = self.stopped.or(counts.stopped);
   }
 
   /// The tail a line gets when the run could not scan every root. Empty when it
@@ -313,7 +355,69 @@ impl Counters {
       // The run's own read of the folders, folded in by `ingest`: nothing a worker
       // does belongs in it, and nothing in it belongs to the workers' half.
       folders: Recon::default(),
+      // Likewise the decision model's health, which the workers only *report* —
+      // one number they share, read and written by `ingest`'s own queue loop.
+      stopped: None,
     }
+  }
+}
+
+/// The decision model's health as the workers see it: one number, the photos in a
+/// row that got no answer.
+///
+/// **Consecutive rather than total**, and the reason is which failure this exists to
+/// catch. A server misconfigured from the first photo is discovered by the first
+/// eight whatever the rule says, and costs eight requests. The expensive one is the
+/// endpoint that dies at photo twenty thousand — an OOM, a rebooted box, a share
+/// that went to sleep under the model — and a counter that any early success
+/// disarms can never see it, so the remaining ten thousand photos each pay three
+/// attempts and the sleeps, and the operator finds out two days later. Since a
+/// photo here essentially cannot refuse (it arrives decoded, resized and oriented,
+/// and the request carries no path), a run of failures is a statement about the
+/// endpoint, however healthy its first hour was.
+///
+/// A consequence worth having: the rule *re-arms*. An endpoint that comes back
+/// resets the count, and one that dies again later trips it again.
+///
+/// Only the model's own answer moves it. A photo that never reached a model — under
+/// the size floor, answered by its content hash, re-rendered out of its own row —
+/// leaves the count alone, and that is the whole difference between this counter and
+/// a tally of the queue: eight undecodable files are a fact about eight files, and
+/// a queue of refills must never be read as an endpoint that has started answering.
+#[derive(Default)]
+struct ModelHealth(AtomicUsize);
+
+impl ModelHealth {
+  /// A photo got no answer, after [`crate::model`]'s own retries.
+  ///
+  /// Nothing is kept about *why*: the worker printed the reason beside the photo's
+  /// path when it failed, and this is a rule about a pattern, not a report about a
+  /// photo.
+  fn went_unanswered(&self) {
+    self.0.fetch_add(1, Ordering::Relaxed);
+  }
+
+  /// An answer came, so the streak is over.
+  ///
+  /// Unless the threshold has already been reached, when the count is left standing:
+  /// the run stops on this number, and a worker that was mid-file when it stopped
+  /// must not un-stop it and set the remaining queue loose.
+  fn answered(&self) {
+    let _ = self.0.fetch_update(
+      Ordering::Relaxed,
+      Ordering::Relaxed,
+      |n| (n < describe::ABORT_AFTER).then_some(0),
+    );
+  }
+
+  /// Whether the queue should stop handing out photos.
+  ///
+  /// Overshoot is expected and harmless: `workers` can be between a check and a
+  /// photo, so a stopped run may have asked about as many as `ABORT_AFTER +
+  /// workers - 1` — bounded, and one more reason the count is a rule rather than an
+  /// accounting.
+  fn stopped(&self) -> bool {
+    self.0.load(Ordering::Relaxed) >= describe::ABORT_AFTER
   }
 }
 
@@ -326,6 +430,9 @@ struct Ctx<'a> {
   /// more; the option is here for the tests that drive [`ingest`] directly and are
   /// about the walk, the dedup or the encoding rather than about deciding.
   judge: Option<&'a dyn Judge>,
+  /// The run's view of whether that model is answering at all, shared by every
+  /// worker and read by the queue loop. See [`ModelHealth`].
+  health: &'a ModelHealth,
   counters: &'a Counters,
   final_dir: &'a Path,
   exclude_dir: &'a Path,
@@ -334,8 +441,8 @@ struct Ctx<'a> {
   claimed: &'a Mutex<HashSet<String>>,
   /// What the operator considers a bad photo: the excluded question ids and the
   /// thresholds. Borrowed from the one value [`ingest`] builds, because the
-  /// warning that counts hand overrules and the workers that place photos have to
-  /// be reading the same policy — every `classify` in a run reads this one value.
+  /// reclassification pass above and the workers below have to be reading the same
+  /// policy — every `classify` in a run reads this one value.
   criteria: &'a Criteria,
   /// The source roots this run walked *and* found photos under, canonicalized, or
   /// nothing at all when the scan could not be completed.
@@ -425,20 +532,24 @@ pub fn run(
   };
   // `[describe].url` being unset is a perfectly normal library — nothing is
   // captioned and no session is named unless a setting asks for it — so `validate`
-  // does not require it. This does, because a run that was told to write words and
-  // has no model that can write them is the one configuration where every keeper or
+  // does not require it. This does, because a run that means to write words and has
+  // no model that can write them is the one configuration where every keeper or
   // every afternoon fails. Better one startup error naming the key than thirty
   // thousand identical ones, and better before the ingest has re-encoded anything
   // than after.
   //
-  // `--dry-run` is exempt because the guard's own reasoning does not apply to it: a
-  // dry run makes no requests and so cannot fail once per photo, and quoting what the
-  // pass would cost is the one thing an operator wants *before* they have a server
-  // configured.
+  // Which settings mean that are read off the config alone, and that is the whole
+  // point of `[describe].enabled`: whether this run captions the whole library or
+  // only the keepers nobody has described turns on a `meta` row, which is not known
+  // until the manifest is open, but *whether a writer is needed at all* is known
+  // here and now. `--dry-run` is exempt because the guard's own reasoning does not
+  // apply to it: a dry run makes no requests and so cannot fail once per photo, and
+  // quoting what the pass would cost is the one thing an operator wants *before*
+  // they have a server configured.
   let mut words = Vec::new();
   if !opts.dry_run {
-    if opts.captions != Captions::Off {
-      words.push("--describe");
+    if cfg.describe.enabled {
+      words.push("[describe].enabled");
     }
     if cfg.occasions.name {
       words.push("[occasions].name");
@@ -473,9 +584,12 @@ pub(crate) fn keep_everything(
     opts,
     state_path,
     // A real number rather than a gap: an unanswered question excludes whatever
-    // the list says.
+    // the list says. `complete`, because a fake standing where the decision
+    // endpoint stands answers every question — a sparse one would leave every row in
+    // the library looking like it predates the question set, which is the one thing
+    // that still sends a placed photo back to be asked.
     Some(&FakeJudge(|_: &[u8]| {
-      Ok(Answers::named(&[("blur", 0.02)]))
+      Ok(Answers::complete(&[("blur", 0.02)]))
     })),
     None,
   )
@@ -568,6 +682,23 @@ pub(crate) fn ingest(
     }
   }
 
+  // The run's one `Criteria`, which the workers borrow too: a reclassified row and
+  // the photo a worker places are the same policy's two answers, and must not be read
+  // off two builds of it.
+  let criteria = cfg.model.criteria();
+  // Then the criteria themselves, which may have moved since the rows on disk were
+  // read under anything. This is the pass that makes six flags unnecessary: it
+  // re-derives a decision from the probabilities already stored, moves the JPEGs that
+  // follow from it, and leaves every row a hand touched alone. It runs after the
+  // folders have been settled for exactly that reason — a gesture is what a
+  // reclassification has to tell itself apart from, and the read is what spells the
+  // gesture out.
+  if let Some(moved) =
+    reclassify(&manifest, &dirs, &criteria, &planned, opts.dry_run)?
+  {
+    println!("{}", moved.line());
+  }
+
   let walked = walk::walk_roots(&roots);
   if !walked.unreadable.is_empty() {
     eprintln!(
@@ -645,13 +776,6 @@ pub(crate) fn ingest(
       unreadable.len()
     );
   }
-  // How many of the photos about to be re-asked carry a hand overrule, which is
-  // the number `--re-ask` is about to overwrite — see [`overruled_by_a_hand`].
-  // The run's one `Criteria`, which the workers borrow too: a warning about
-  // overruled photos and the placements those photos landed under are the same
-  // policy's two answers, and must not be read off two builds of it.
-  let criteria = cfg.model.criteria();
-  let mut overruled = 0usize;
   // Move files out of the walk: cloning a &Found clones the reference, which
   // would borrow walked.files into the 'static worker closures.
   for f in walked.files {
@@ -672,30 +796,11 @@ pub(crate) fn ingest(
     // The reason a file is queued travels with it: rule 2 is allowed to answer a
     // file that is here because its row's cache key moved, and never one that is
     // here because the operator asked for something.
-    let why = cause(row.as_ref(), &f, opts);
+    let why = cause(row.as_ref(), &f);
     seen.push(key);
     if why != Cause::Skip {
-      if opts.re_ask
-        && row
-          .as_ref()
-          .is_some_and(|r| overruled_by_a_hand(r, &criteria))
-      {
-        overruled += 1;
-      }
       todo.push((f, why));
     }
-  }
-  // Said out loud rather than refused, because the flag's whole reason to exist is
-  // a library recorded under settings that have changed, and the same disagreement
-  // is what that looks like in a row. What it can also look like is forty receipts
-  // somebody rescued by hand — so the count is the operator's to act on, printed
-  // before the run spends an afternoon on it, and `--dry-run` says it too.
-  if overruled > 0 {
-    eprintln!(
-      "warning: {overruled} of the photos queued hold a decision that \
-       disagrees with the answers behind it — a hand overrule, or answers from \
-       before the thresholds moved; --re-ask overwrites both sides"
-    );
   }
 
   let mut summary = Summary {
@@ -708,7 +813,7 @@ pub(crate) fn ingest(
 
   if opts.dry_run {
     println!("{}", summary.preview());
-    preview_captions(&manifest, opts.captions)?;
+    preview_captions(&manifest, cfg)?;
     return Ok(summary);
   }
 
@@ -754,7 +859,7 @@ pub(crate) fn ingest(
     // A run with nothing to *process* is the common way a caption pass gets
     // started — the library is already ingested, and tonight's job is the
     // captions — so this path runs it too, the same way it refreshes occasions.
-    describe_keepers(&manifest, writer, cfg, opts.captions)?;
+    describe_keepers(&manifest, writer, cfg)?;
     name_sessions(&manifest, cfg, writer)?;
     return Ok(summary);
   }
@@ -772,6 +877,7 @@ pub(crate) fn ingest(
   let counters = Arc::new(Counters::default());
   let done = Arc::new(AtomicUsize::new(0));
   let claimed = Arc::new(Mutex::new(HashSet::new()));
+  let health = Arc::new(ModelHealth::default());
 
   let workers = cfg.worker_count();
   let total = todo.len();
@@ -805,6 +911,7 @@ pub(crate) fn ingest(
       let counters = Arc::clone(&counters);
       let done = Arc::clone(&done);
       let claimed = Arc::clone(&claimed);
+      let health = Arc::clone(&health);
       let cfg = cfg.clone();
       let final_dir = dirs.final_dir.clone();
       let exclude_dir = dirs.exclude_dir.clone();
@@ -815,6 +922,7 @@ pub(crate) fn ingest(
           manifest: &manifest,
           index: &index,
           judge,
+          health: &health,
           counters: &counters,
           final_dir: &final_dir,
           exclude_dir: &exclude_dir,
@@ -823,6 +931,15 @@ pub(crate) fn ingest(
           scanned: &scanned,
         };
         loop {
+          // Before taking the next photo, not after finishing one: the whole point
+          // of stopping is the requests that never get sent, and a worker that
+          // checked when it put a photo down would still pick up another. Whatever
+          // is left in the queue stays there — unopened, and therefore unchanged —
+          // which is what makes a stopped run recoverable by restarting the server
+          // and running the same command again.
+          if health.stopped() {
+            break;
+          }
           let next = queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -858,6 +975,22 @@ pub(crate) fn ingest(
   })?;
 
   summary.absorb(counters.snapshot());
+  // The stop, if there was one, and how much of the queue it left. Read here rather
+  // than counted by the workers, because the queue is the only record of what was
+  // never started — and by now every worker has finished, so the number is exact,
+  // and it is the number that matters: not how many photos failed, but how many are
+  // still waiting.
+  //
+  // An emptied queue is not a stop, though the streak may well have been real. The
+  // sentence this line feeds says how many photos are owed and skips the two passes
+  // that spend generations because a run that stopped deciding has not finished
+  // deciding; with the queue drained both halves are false. Eight failures at the
+  // very tail are on the summary line as `errors`, each printed beside its own path
+  // as it happened, and the captions run over a library that was decided as far as
+  // there was any deciding to do.
+  let left = queue.lock().unwrap_or_else(|e| e.into_inner()).len();
+  let stopped = health.stopped() && left > 0;
+  summary.stopped = stopped.then_some(left);
   // Retirements, now that the cascade has had its say: a row whose source turned up
   // under another name was moved by the pass above and is in `seen` under the new
   // one, so nothing here retires it.
@@ -872,39 +1005,71 @@ pub(crate) fn ingest(
   // they read the JPEGs the workers just placed, and a run that has not finished
   // deciding should not spend the night describing photos that the decision (or a
   // human moving the file tomorrow) is about to throw out.
-  describe_keepers(&manifest, writer, cfg, opts.captions)?;
-  // …and the names after them, which is the only order that can be right: a
-  // session's label is made of the captions under it, so a pass that ran first
-  // would spend a thin label on every afternoon of a library it was about to be
-  // given the words for. A name is never re-derived once it stands, so a label
-  // named off two category names because the captions arrived after it is a
-  // label that stays thin — which is the one ordering mistake this pass could
-  // make, and the reason the cheap-looking order is not a free one.
-  // [`a_label_is_named_off_the_captions_of_its_own_run`] reads back the brief it
-  // was actually handed.
-  name_sessions(&manifest, cfg, writer)?;
+  //
+  // A run that stopped asking has *by definition* not finished deciding, so the two
+  // passes that spend generations are skipped rather than run over a library that is
+  // mid-decision. Both of them write caches that the next run rebuilds — `alt` and
+  // the session labels are their own resume markers — so skipping costs nothing but
+  // the hours, which is precisely what the stop was for. The cheap passes above
+  // still run: they are row arithmetic, and they are what leaves the library
+  // coherent for the run after the one that failed.
+  if !stopped {
+    describe_keepers(&manifest, writer, cfg)?;
+    // …and the names after them, which is the only order that can be right: a
+    // session's label is made of the captions under it, so a pass that ran first
+    // would spend a thin label on every afternoon of a library it was about to be
+    // given the words for. A name is never re-derived once it stands, so a label
+    // named off two category names because the captions arrived after it is a
+    // label that stays thin — which is the one ordering mistake this pass could
+    // make, and the reason the cheap-looking order is not a free one.
+    // [`a_label_is_named_off_the_captions_of_its_own_run`] reads back the brief it
+    // was actually handed.
+    name_sessions(&manifest, cfg, writer)?;
+  }
   Ok(summary)
 }
 
-/// What `--describe` would spend, quoted without spending it.
+/// Which keepers this run describes, if any: the one reading of `[describe].enabled`
+/// and of the prompt the library's captions were written under.
 ///
-/// The caption pass is the only part of a run measured in hours, and it is
-/// opt-in because nobody can say in advance what it will cost, which is a poor
-/// reason to have to choose blind. Two reads against an already-open manifest:
-/// no inference, no writes.
+/// `[describe].enabled` is the switch, because the pass is the only part of a run
+/// measured in hours and nobody can say in advance what it will cost. The `meta` row
+/// is why nothing has to be passed beside it: a caption is an answer to a particular
+/// question, and when the question in this binary is not the one on record, every
+/// sentence in the library is a reply to something nobody is asking. Reading that off
+/// the library rather than off a flag is what makes a prompt change reach a captioned
+/// library without anybody remembering to say so — and what makes it happen exactly
+/// once.
 ///
-/// The queue is keepers as the manifest has them *now*. A dry run applies no
-/// folder moves, so a rescue dragged out of `exclude/` would add to this number —
-/// hence "as recorded" rather than a promise about the run that follows.
-fn preview_captions(
-  manifest: &Manifest,
-  captions: Captions,
-) -> Result<()> {
-  if captions == Captions::Off {
+/// An absent row is *never captioned*, which is `Missing` and not `All`: there is no
+/// prompt on record to have moved, and paying for thirty thousand generations on the
+/// strength of a missing row is the expensive direction to guess. A `rebuild` is how a
+/// library gets there — it recovers captions out of the JPEGs, which carry the
+/// sentences but not the prompt that asked for them, and the files being readable is
+/// exactly what makes re-paying for them the wrong guess.
+fn captions(manifest: &Manifest, cfg: &Config) -> Result<Captions> {
+  if !cfg.describe.enabled {
+    return Ok(Captions::Off);
+  }
+  let written = manifest.meta(CAPTION_PROMPT)?;
+  Ok(match written.as_deref() {
+    Some(prompt) if prompt != describe::PROMPT => Captions::All,
+    _ => Captions::Missing,
+  })
+}
+
+/// What a caption pass would spend, quoted without spending it.
+///
+/// Two reads against an already-open manifest: no inference, no writes. The queue is
+/// keepers as the manifest has them *now*. A dry run applies no folder moves, so a
+/// rescue dragged out of `exclude/` would add to this number — hence "as recorded"
+/// rather than a promise about the run that follows.
+fn preview_captions(manifest: &Manifest, cfg: &Config) -> Result<()> {
+  let want = captions(manifest, cfg)?;
+  if want == Captions::Off {
     return Ok(());
   }
-  let queued =
-    manifest.caption_targets(captions == Captions::All)?.len();
+  let queued = manifest.caption_targets(want == Captions::All)?.len();
   let counts = manifest.caption_counts()?;
   println!(
     "captions: {queued} keepers queued · {} of {} have alt text (keepers as \
@@ -915,7 +1080,7 @@ fn preview_captions(
   Ok(())
 }
 
-/// Write alt text over the keepers, if this run was asked to.
+/// Write alt text over the keepers, if `[describe].enabled` says to.
 ///
 /// After placement and after the folders have been settled, so what gets a
 /// caption is what is actually in `final/` right now — including keepers placed
@@ -926,9 +1091,9 @@ fn describe_keepers(
   manifest: &Manifest,
   writer: Option<&dyn Writer>,
   cfg: &Config,
-  captions: Captions,
 ) -> Result<()> {
-  if captions == Captions::Off {
+  let want = captions(manifest, cfg)?;
+  if want == Captions::Off {
     return Ok(());
   }
   // Asking for captions with no model that can write them is refused by [`run`],
@@ -941,17 +1106,210 @@ fn describe_keepers(
   let Some(writer) = writer else {
     bail!(
       "the caption pass was asked for with no writer: `ingest` takes one \
-       whenever `captions` is on"
+       whenever `[describe].enabled` is on"
     );
   };
   let pass = describe::run(
     manifest,
     writer,
     &cfg.describe,
-    captions == Captions::All,
+    want == Captions::All,
   )?;
+  // The prompt this library's captions were written under, recorded only once the
+  // pass has finished: it is the whole of "has the prompt moved", and recording it
+  // before the work would turn one interrupted night into captions that are never
+  // revisited. A pass that gave up bails above and leaves the old value standing, so
+  // the next run queues the same keepers again.
+  manifest.set_meta(CAPTION_PROMPT, describe::PROMPT)?;
   println!("{}", pass.line());
   Ok(())
+}
+
+/// Whether the criteria in this config are the ones the library's rows were read
+/// under, and if not, what to do about it.
+///
+/// The whole reason no flag reopens old work. The probabilities are on every row that
+/// was ever asked, so applying a changed exclusion list or a moved floor to thirty
+/// thousand photos is arithmetic — one indexed read, one `classify` each, and a rename
+/// for the ones that change folder. No model is called, and no library has to be
+/// deleted to change one's mind.
+///
+/// # The guard
+///
+/// The row's `decision` cannot say who wrote it, and `decision` disagreeing with the
+/// answers behind it is what *both* a moved threshold and a hand look like. The
+/// recorded criteria break the tie, and that is why `meta` holds them spelled out
+/// rather than hashed ([`crate::decide::Criteria::fingerprint`]): the folder a row
+/// stands in is compared against the folder the **recorded** criteria would have put
+/// it in. Agree, and nothing but a config change explains the difference the *new*
+/// criteria now make, so the row moves. Disagree, and a person moved that JPEG —
+/// because the only thing that rewrites a `decision` away from what the criteria of
+/// the day produced is the folder read — so it is left exactly where they put it.
+///
+/// That is the folder rule applied honestly rather than a heuristic about it, and it
+/// is what turns `--re-ask`'s old "this will overwrite your decisions" prompt into a
+/// count printed afterwards: the run cannot overwrite a hand's work, so there is
+/// nothing to warn about, only something to report.
+///
+/// # The two states that decline
+///
+/// No recorded criteria means nothing has been read under anything yet, and an
+/// unparseable one means the value is not this build's. Both record the current
+/// criteria and change no row. A `rebuild` is the common way to arrive at the first,
+/// and it is the right answer for it: a rebuilt row's `decision` is what its *folder*
+/// said, which is precisely the record a reclassification must not second-guess. What
+/// that costs is any drift that predates the lost database, and it is a debt to the
+/// folders either way — a rebuild is not allowed to move a photo out of the folder it
+/// was just read out of.
+///
+/// # What a moved row's JPEG does
+///
+/// A row whose file is live is renamed into the other folder: the folder is the
+/// record, so leaving the file behind would be a decision the next `rebuild` unmade.
+/// A row whose file is not live keeps the path it has and takes the new status, and
+/// the run's own queue then re-places it — `output_missing` makes it work, and
+/// `process_one` renders into whatever folder the row's status now names. Both arms
+/// end with the file and the folder agreeing, which is the only thing this pass is
+/// for.
+#[derive(Debug, PartialEq)]
+struct Reclassified {
+  /// Rows moved into the other folder.
+  moved: usize,
+  /// Rows left where a hand put them.
+  hands: usize,
+}
+
+impl Reclassified {
+  /// The line the pass prints: the number that proves the guard ran, and the number
+  /// that says how many times it held.
+  fn line(&self) -> String {
+    format!(
+      "criteria: {} rows reclassified · {} left alone (a hand decided \
+       them, and the folder keeps their word)",
+      self.moved, self.hands
+    )
+  }
+}
+
+/// The pass, or `None` when it has nothing to report: no criteria recorded yet, a
+/// recorded value that is not this build's, or criteria that moved without moving a
+/// row and without meeting a gesture. All three leave the current criteria recorded;
+/// the first two change no row, which is the right answer for a fresh library and for
+/// a rebuilt one, and none of the three has a count worth printing.
+fn reclassify(
+  manifest: &Manifest,
+  dirs: &Dirs,
+  criteria: &Criteria,
+  planned: &HashMap<String, Move>,
+  dry_run: bool,
+) -> Result<Option<Reclassified>> {
+  let today = criteria.fingerprint();
+  let recorded = manifest.meta(CRITERIA)?;
+  if recorded.as_deref() == Some(today.as_str()) {
+    return Ok(None);
+  }
+  let Some(before) =
+    recorded.as_deref().and_then(Criteria::from_fingerprint)
+  else {
+    if !dry_run {
+      manifest.set_meta(CRITERIA, &today)?;
+    }
+    return Ok(None);
+  };
+  let mut out = Reclassified { moved: 0, hands: 0 };
+  for r in manifest.folder_rows()? {
+    let Some(answers) =
+      r.answers.as_deref().and_then(Answers::from_json)
+    else {
+      continue;
+    };
+    // Where the row stands. On a dry run nothing has been applied yet, so a photo a
+    // hand moved this very run still looks finished to its row — the planned move is
+    // folded in here for the same reason the queue folds it in.
+    let here = planned
+      .get(r.src_path.as_str())
+      .map(|mv| mv.folder)
+      .or_else(|| Folder::of_status(r.status));
+    let Some(here) = here else { continue };
+    if place_for(decide::classify(&answers, &before)) != here {
+      out.hands += 1;
+      continue;
+    }
+    let now = decide::classify(&answers, criteria);
+    let into = place_for(now);
+    if into == here {
+      continue;
+    }
+    out.moved += 1;
+    if dry_run {
+      continue;
+    }
+    // The name travels with the photo, and the row has to follow it to wherever it
+    // landed: [`rename_into`] only numbers a name when the destination already holds
+    // that name for somebody else, so writing the unnumbered one back would leave
+    // this row pointing at another photo's JPEG — and believing it, since the path
+    // it names really does exist — while the file that actually moved stands
+    // unclaimed for a rebuild to find.
+    let dest = match r.out_path.as_deref() {
+      Some(old) if Path::new(old).exists() => {
+        rename_into(Path::new(old), dirs.dir_of(into))?
+      }
+      // The file is gone: the path still moves, so the row claims the folder it now
+      // belongs to and the queue below finds the JPEG missing and writes it there.
+      Some(old) => dirs
+        .dir_of(into)
+        .join(Path::new(old).file_name().unwrap_or_default()),
+      // A folder row that names no file keeps naming none. `output_missing` reads an
+      // empty path as a photo owed a JPEG, which is exactly what this is; the
+      // alternative is a path under the new folder that nothing wrote.
+      None => PathBuf::new(),
+    };
+    manifest.set_state(
+      &r.src_path,
+      into.status(),
+      Some(now.as_str()),
+      &dest.to_string_lossy(),
+    )?;
+  }
+  if !dry_run {
+    manifest.set_meta(CRITERIA, &today)?;
+  }
+  // A pass with nothing to report prints nothing: both numbers are zero, and the
+  // tail of the line goes on about a hand that decided them. The criteria are
+  // recorded above either way, which is all such a run owed — a nudged `review_lo`
+  // that moved no row and met no gesture is not news, and printing it would make
+  // the next real criteria change one line more to scroll past.
+  Ok((out.moved + out.hands > 0).then_some(out))
+}
+
+/// Rename `from` into `dir` under a name nothing else in it holds, and return the
+/// path it landed under.
+///
+/// The name a photo already has is the name it keeps — a reclassification is not a
+/// reason for a JPEG to be unfindable by the filename somebody last saw. Only a
+/// collision in the destination forces a number onto it, which is the same
+/// [`naming::variant`] rule a fresh placement follows.
+///
+/// The return value is the answer to "where is this photo's file", and the only
+/// such answer: a caller that recomputes the plain name instead describes a file
+/// that belongs to whatever else was standing there.
+fn rename_into(from: &Path, dir: &Path) -> Result<PathBuf> {
+  let stem = from
+    .file_stem()
+    .map(|s| s.to_string_lossy().into_owned())
+    .unwrap_or_default();
+  let stem = stem.strip_suffix(".jpg").unwrap_or(&stem);
+  let mut n = 1u32;
+  loop {
+    let path = dir.join(naming::variant(stem, n));
+    if !path.exists() {
+      std::fs::rename(from, &path).with_context(|| {
+        format!("moving {} to {}", from.display(), path.display())
+      })?;
+      return Ok(path);
+    }
+    n += 1;
+  }
 }
 
 /// Settle the occasions on the way out of every run that could have changed the
@@ -1056,10 +1414,12 @@ fn stamp_clusters(manifest: &Manifest, cfg: &Config) -> Result<()> {
 ///
 /// `Reask` exists because one kind of work is not like the others. Every other
 /// reason a file is queued can be answered out of the row: its probabilities, its
-/// folder, the hash that says these are still the bytes it was written for. Only
-/// `--re-ask` says that record is the thing in doubt, so it is the one `Cause` that
-/// throws a stored answer away. Every other arm reaches the model only where there is
-/// no answer to keep — no row, no hash match, or a status that names no folder.
+/// folder, the hash that says these are still the bytes it was written for. `Reask`
+/// is the one case where the record is the thing in doubt — a keeper asked under a
+/// question set that has since grown — so it is the one `Cause` that throws a stored
+/// answer away. It is read off the row now, not off a flag: `Answers::covers_current`
+/// is what "this answer predates the questions" means, and a row that owes a question
+/// owes it to every run until somebody answers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cause {
   /// Nothing to do: the row's cache key matches the file and its state is terminal.
@@ -1070,14 +1430,34 @@ enum Cause {
   Cache,
   /// A retry, or a JPEG that is not there: real work, none of it a new question.
   Work,
-  /// The operator asked the model again. The one reason a stored answer does not
-  /// settle the matter.
+  /// The row's answers predate the questions it is being asked. The one reason a
+  /// stored answer does not settle the matter.
   Reask,
+}
+
+/// Whether a row was answered under the questions asked now.
+///
+/// The test that replaces `--re-ask`, and it needs no config: the row's own
+/// probabilities are keyed by question id, so a build that added a question can see
+/// which rows never answered it. Only a row that *has* answers is asked; a row with
+/// none was never a candidate for the question set at all — the size floor excludes
+/// without asking, and a rebuilt packet that ran out of room dropped its `ans=` — so
+/// reading a gap there as a debt would queue every thumbnail on earth, forever, for an
+/// answer it can never be given.
+fn owes_answers(r: &Record) -> bool {
+  r.answers
+    .as_deref()
+    .and_then(Answers::from_json)
+    .is_some_and(|a| !a.covers_current())
 }
 
 /// Decide whether a found file needs (re)processing, given its manifest row, and
 /// say *why* it does.
-fn cause(row: Option<&Record>, f: &Found, opts: Options) -> Cause {
+///
+/// No flag reaches this function, and that is the point of step 7: every reason a
+/// file is on the list is read out of the row and the disk, so an ordinary run applies
+/// the config it was given to the library it was pointed at.
+fn cause(row: Option<&Record>, f: &Found) -> Cause {
   let Some(r) = row else {
     // Never seen: new, or the same photo turned up under a name the manifest has
     // not heard. Rule 2 gets the first look at either.
@@ -1099,7 +1479,14 @@ fn cause(row: Option<&Record>, f: &Found, opts: Options) -> Cause {
         Cause::Work
       }
     }
-    Status::Error => opts.retry_errors,
+    // A failure is a missing target, which is what `rsync` does with one: asked
+    // again on every run, no flag, no ceremony. There is nothing on the row to
+    // retry *from* — no folder, no decision, no answers — so the only question is
+    // whether the model answers this time, and a library whose server was down for a
+    // week should not need somebody to remember that. What a failure must not do is
+    // keep its claim on the dedup index, and `process_file` has always given that
+    // back; that is the whole of the danger this rule used to be warned about.
+    Status::Error => true,
     // A build that could not decode this file recorded it as unsupported. What
     // repays the row is a different *binary* rather than a different run, so it
     // is owed another attempt exactly when this build can read what the row
@@ -1138,11 +1525,16 @@ fn cause(row: Option<&Record>, f: &Found, opts: Options) -> Cause {
     // `a_placed_row_with_no_decision_is_not_work` is what keeps that arm from
     // coming back to chase one that cannot exist.
     Status::Placed => {
-      // `--re-ask` leaves under a `Cause` of its own, because it is the one
-      // reason a row's stored answer is not the answer wanted. Every other way
-      // out of here re-renders what the row already decided; see
-      // [`crate::decide`] and the re-render in `process_one`.
-      if opts.re_ask {
+      // A row whose answers do not cover the current questions leaves under a
+      // `Cause` of its own, because it is the one reason a row's stored answer is
+      // not the answer wanted. Every other way out of here re-renders what the row
+      // already decided; see [`crate::decide`] and the re-render in `process_one`.
+      //
+      // Note which rows are *not* reopened. A threshold or exclusion list that moved
+      // is not here at all — that is the reclassification pass, arithmetic over the
+      // answers, and it never reaches a model. Only a question that was never asked
+      // can send a placed photo back, because only then is there no answer to read.
+      if owes_answers(r) {
         return Cause::Reask;
       }
       output_missing(r)
@@ -1154,6 +1546,11 @@ fn cause(row: Option<&Record>, f: &Found, opts: Options) -> Cause {
     // hash that says these are still the bytes it was written for. Re-creating it
     // therefore asks nobody anything, which is a claim about the *row* and needs
     // `process_one` to be holding the right one — see `Moved::Renamed`.
+    //
+    // It is also why a new question does not reach an exclusion, when a placed row
+    // gets asked one: a photo that is out may be out because a person put it there,
+    // and no question is evidence against that. Moving an exclusion back into the
+    // library is what a *folder* says, by dragging the JPEG into `final/`.
     Status::Excluded => output_missing(r),
     // Nothing left is owed anything: these are the terminal statuses, and a
     // duplicate has no file of its own to be missing. The assertion is what keeps
@@ -1183,41 +1580,12 @@ fn cause(row: Option<&Record>, f: &Found, opts: Options) -> Cause {
   }
 }
 
-/// Whether a row's `decision` disagrees with the `answers` sitting behind it.
-///
-/// Two things leave that mark, and a row alone cannot tell them apart: a hand
-/// moved the JPEG and the read settled the folder it landed in (`decision`
-/// follows the folder, the model's probabilities never move), and answers
-/// recorded under `[model]` settings that have since moved. Both readings are
-/// honest here, because this counts a thing about to be *overwritten* rather than
-/// decides anything: with `--re-ask` the number is what a person needs in order to
-/// stop the run, and it is the one place the difference between the two costs them
-/// something.
-///
-/// A row with no decision — an undecided keeper, a photo the size floor excluded
-/// by rule — has nothing to disagree with and is never counted.
-fn overruled_by_a_hand(r: &Record, criteria: &Criteria) -> bool {
-  let (Some(decision), Some(answers)) =
-    (r.decision.as_deref(), r.answers.as_deref())
-  else {
-    return false;
-  };
-  let Some(a) = Answers::from_json(answers) else {
-    return false;
-  };
-  decide::classify(&a, criteria).as_str() != decision
-}
-
 /// Whether a found file needs (re)processing at all: [`cause`] with the reason
 /// flattened away. The queue asks for the reason; the tests below ask for the
 /// bool, and this is where the two questions meet.
 #[cfg(test)]
-fn needs_processing(
-  row: Option<&Record>,
-  f: &Found,
-  opts: Options,
-) -> bool {
-  cause(row, f, opts) != Cause::Skip
+fn needs_processing(row: Option<&Record>, f: &Found) -> bool {
+  cause(row, f) != Cause::Skip
 }
 
 /// The manifest says this photo was placed, but the file is not there. Statting
@@ -1243,8 +1611,9 @@ fn output_present(r: &Record) -> bool {
 /// same bytes, the dedup index answered to the row under the *old* path, and the
 /// photo was filed `dup_exact` of a row that `mark_gone` then retired — leaving the
 /// JPEG in `final/` owned by a `gone` row, invisible to `stats`, `occasions` and
-/// `grep`, and unrecoverable by `--re-ask` because duplicate rows are terminal. One
-/// read and one `UPDATE` is the whole cost of not losing it.
+/// `grep`, and beyond every later run — a duplicate row is terminal, so nothing
+/// would have looked at it again. One read and one `UPDATE` is the whole cost of not
+/// losing it.
 ///
 /// Two things have to be true, and each one is a way this could otherwise be
 /// wrong:
@@ -1547,10 +1916,11 @@ fn process_one(
   // this photo is owed another attempt (see [`cause`]).
   if !format.supported() {
     // Unless the row already holds a photo. `previous` is a JPEG this library
-    // has and the row points at, and this run only reached here because
-    // `--re-ask` or a missing copy asked it to look at the photo again — not to
-    // take it back. Recording `unsupported` would overwrite the decision, the
-    // capture time and the hashes, since `upsert` replaces every column an ingest
+    // has and the row points at, and this run only reached here because the row
+    // owed something — an answer that predates the questions, a copy that went
+    // missing — and an owed photo is looked at again, not taken back. Recording
+    // `unsupported` would overwrite the decision, the capture time and the
+    // hashes, since `upsert` replaces every column an ingest
     // owns, and answering `None` would have [`try_process`] delete the JPEG along
     // with them.
     //
@@ -1739,9 +2109,9 @@ fn process_one(
     // cannot throw one away — that is why `upsert` has no `alt` in its column list
     // — and putting it on the row but not in the file strands the fact twice over:
     // the file, where a rebuild looks, would say nothing, and the column would go
-    // on claiming a sentence, which retires the photo from every later
-    // `--describe`, since that column is the pass's resume marker. It is a second
-    // read of the row, and a deliberate one: `row_to_record` leaves `alt` out of
+    // on claiming a sentence, which retires the photo from every later caption
+    // pass, since that column is the pass's resume marker. It is a second read of
+    // the row, and a deliberate one: `row_to_record` leaves `alt` out of
     // every fetch on purpose, so this column is asked for by name or not at all.
     alt: ctx.manifest.caption_of(key)?,
     ..Default::default()
@@ -1761,9 +2131,10 @@ fn process_one(
   // probabilities behind it would read the person back out of the record.
   //
   // The content hash is what makes the reuse honest: a source whose bytes moved is
-  // a different photo, and the old answers describe the old one. `--re-ask` is the
-  // other way out, and the only flag whose meaning is that the record is the thing
-  // in doubt.
+  // a different photo, and the old answers describe the old one. A row whose
+  // answers predate the questions is the other way in, and the only reason a run
+  // treats the *record* rather than the file as the thing in doubt — which is why
+  // it alone takes the re-rendered answer away (`Cause::Reask`).
   let re_render: Option<(&Record, Folder)> = match cause {
     Cause::Reask => None,
     _ => answering
@@ -1782,12 +2153,25 @@ fn process_one(
       None,
     )
   } else if let Some(judge) = ctx.judge {
-    // The one place a photo is handed to a model. `Prompt` takes the provenance
+    // The one place a photo is handed to a model — and so the one place the run can
+    // learn that its endpoint has stopped answering. `Prompt` takes the provenance
     // off in its constructor, so this is also the one place a source path could
     // have left the machine, and cannot.
     let prompt = Prompt::photo(&jpeg)
       .context("asking the model about a photo")?;
-    let a = judge.ask(&prompt)?;
+    let a = match judge.ask(&prompt) {
+      Ok(a) => {
+        ctx.health.answered();
+        a
+      }
+      // Reported, then handed up unchanged: the failure is recorded on the row by
+      // the caller exactly as it always was, and this is only the run noticing that
+      // it has now happened to eight photos in a row.
+      Err(e) => {
+        ctx.health.went_unanswered();
+        return Err(e);
+      }
+    };
     let d = decide::classify(&a, ctx.criteria);
     (place_for(d), Some(d.as_str().to_string()), Some(a), None)
   } else {
@@ -1990,39 +2374,14 @@ mod tests {
   /// Makes one temp dir per call, so no two tests can share a tree.
   static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 
-  /// Every flag off. Everything below is one departure from it, which is what keeps
-  /// a new flag from meaning an edit in six places — and what makes an option that
-  /// *should* have been on in one of them visible as the exception it is.
-  ///
-  /// Note what is *not* here: whether a run asks a model. That is not a flag any
-  /// more — `run` requires `[model].url` — so a test says which by how it enters:
-  /// through [`run`], which has a judge, or through [`undecided`], which has none.
-  const OFF: Options = Options {
-    retry_errors: false,
-    dry_run: false,
-    re_ask: false,
-    captions: Captions::Off,
-  };
-  const RETRYING: Options = Options {
-    retry_errors: true,
-    ..OFF
-  };
-  const RE_ASKING: Options = Options {
-    re_ask: true,
-    ..OFF
-  };
-  /// A run asked for the overnight pass. The fixtures never have a
-  /// `[describe].url`, so what these tests exercise is the pass being *off* —
-  /// `run` refuses the combination long before it reaches the pass.
-  const DESCRIBING: Options = Options {
-    captions: Captions::Missing,
-    ..OFF
-  };
-  /// `--describe --dry-run`: asked what it would cost, not asked to pay.
-  const PRICING_DESCRIBING: Options = Options {
-    dry_run: true,
-    ..DESCRIBING
-  };
+  /// The one flag there is now: a run that writes. Every other behaviour step 7 used
+  /// to take from a flag comes out of the library and the config instead, so a test
+  /// that wants one says so by changing a row or a `[model]` key rather than by
+  /// naming an option — which is the whole point of the step, and it means the queue
+  /// cannot be driven one way by a flag and another way by the state.
+  const OFF: Options = Options { dry_run: false };
+  /// The same run, priced and not run: reads everything, writes nothing.
+  const DRY: Options = Options { dry_run: true };
 
   /// `photo-collect rebuild --dry-run`: the folders, the rows and the packets
   /// compared, and nothing written. What the `check` command was, now that one
@@ -2151,36 +2510,38 @@ mod tests {
 
   #[test]
   fn new_files_are_processed() {
-    assert!(needs_processing(None, &found(1, 1), OFF));
+    assert!(needs_processing(None, &found(1, 1)));
   }
 
-  /// The transition table in one place: every status, every flag that can move
-  /// an answer, and what the queue makes of the file.
+  /// The transition table in one place: every status, and what the queue makes of
+  /// the file when its JPEG is there and when it is not.
   ///
   /// The shape *is* the rule, and until now it was only implied — `gone` is the
   /// one row that is never `Skip` (a source that came back is always somebody's
-  /// question, and the only question left is whether the bytes did), `error` is
-  /// the one row a flag moves by itself, and the rows that say `Skip` in every
-  /// column are exactly the terminal ones. That last sentence is the assertion
-  /// at the bottom, read out of the table rather than written beside the enum,
-  /// which is what makes the type and the machine argue instead of drift.
+  /// question, and the only question left is whether the bytes did), and the rows
+  /// that say `Skip` with their JPEG in place are exactly the terminal ones. That
+  /// last sentence is the assertion at the bottom, read out of the table rather than
+  /// written beside the enum, which is what makes the type and the machine argue
+  /// instead of drift.
+  ///
+  /// There is no flag axis, and that is the point: an earlier version of this table
+  /// had one column per flag that could reopen a decided photo, and every column was
+  /// a *choice the operator had to remember to make*. Now `error` is owed in every
+  /// row, and the one thing that can still send a placed photo back to the model is a
+  /// gap in its own answers — which is a fact about the row rather than a column
+  /// here, so it gets a test of its own
+  /// (`a_placed_row_whose_answers_predate_the_questions_goes_back`).
   ///
   /// Read `excluded` next to `placed` and the row this plan turns on is visible:
   /// both have their JPEG, both are left alone; both have lost it, both are owed
-  /// one. The difference is only what the next pass does with the row it has —
-  /// `placed` under `--re-ask` asks again, and nothing asks about an exclusion.
+  /// one. A threshold that moved is not on this table either: that is the
+  /// reclassification pass, and it moves rows without the queue ever seeing them.
   #[test]
-  fn the_queue_table_answers_every_status_under_every_flag() {
+  fn the_queue_table_answers_every_status() {
     let dir = TempDir::new("cause");
     let present = dir.0.join("a.jpg");
     std::fs::write(&present, b"a jpeg").unwrap();
     let missing = dir.0.join("not-here.jpg");
-    let flags: [(&str, Options); 3] = [
-      ("an ordinary run", OFF),
-      ("--retry-errors", RETRYING),
-      ("--re-ask", RE_ASKING),
-    ];
-    let always = |c| [c, c, c];
     // Whether this build can decode what a row recorded as undecodable is a
     // fact about the binary rather than about the library, so the expectation
     // asks the same question `cause` asks — of the row's `format`, below —
@@ -2190,27 +2551,25 @@ mod tests {
     } else {
       Cause::Skip
     };
-    let on_retry = [Cause::Skip, Cause::Work, Cause::Skip];
-    let on_re_ask = [Cause::Skip, Cause::Skip, Cause::Reask];
-    // A keeper whose JPEG is gone is re-rendered on an ordinary run and asked
-    // afresh under `--re-ask`; `--retry-errors` has nothing to do with it.
-    let keeper_gone = [Cause::Work, Cause::Work, Cause::Reask];
-    let table: Vec<(Status, [Cause; 3], [Cause; 3])> = vec![
+    let table: Vec<(Status, Cause, Cause)> = vec![
       // A keeper that has its JPEG is finished; one that has lost it is not,
       // because outputs get moved and deleted by hand and `placed` has no other
       // way to notice.
-      (Status::Placed, on_re_ask, keeper_gone),
-      (Status::DupExact, always(Cause::Skip), always(Cause::Skip)),
-      (Status::DupNear, always(Cause::Skip), always(Cause::Skip)),
-      (Status::Unsupported, always(heic), always(heic)),
-      (Status::Error, on_retry, on_retry),
+      (Status::Placed, Cause::Skip, Cause::Work),
+      (Status::DupExact, Cause::Skip, Cause::Skip),
+      (Status::DupNear, Cause::Skip, Cause::Skip),
+      (Status::Unsupported, heic, heic),
+      // A failed target is a missing target: owed on every run, because there is
+      // nothing on the row to retry *from* and no flag worth trusting somebody to
+      // remember at three in the morning.
+      (Status::Error, Cause::Work, Cause::Work),
       // `gone` is the row that answers about the *source*: a JPEG that survived
       // is re-keyed by a hash, and one that went missing with the source is owed
       // a re-encode whatever the cache key says.
-      (Status::Gone, always(Cause::Cache), always(Cause::Work)),
+      (Status::Gone, Cause::Cache, Cause::Work),
       // Terminal in the sense that its answer stands, and live in the sense that
       // its file is a target: `exclude/` is the record of what is out.
-      (Status::Excluded, always(Cause::Skip), always(Cause::Work)),
+      (Status::Excluded, Cause::Skip, Cause::Work),
     ];
 
     let at = |status: Status, out: &Path| Record {
@@ -2225,48 +2584,52 @@ mod tests {
         .then(|| Format::Heic.to_string()),
       // Decided, because `placed` is also being tested for the JPEG that is
       // not there, and a row with nothing on either side of it would blur the
-      // two.
+      // two. No `answers`, which is the ordinary row's shape for the purposes
+      // of this table: nothing was asked of it that it has not already said.
       decision: Some(Decision::Keep.as_str().into()),
       out_path: Some(out.to_string_lossy().into_owned()),
       ..Default::default()
     };
     for (status, with_jpeg, without) in &table {
-      for (i, &(name, opts)) in flags.iter().enumerate() {
-        for (want, out, said) in [
-          (with_jpeg, present.as_path(), "still"),
-          (without, missing.as_path(), "no longer"),
-        ] {
-          let row = at(*status, out);
-          assert_eq!(
-            cause(Some(&row), &found(1, 1), opts),
-            want[i],
-            "a {status} row whose jpeg is {said} on disk, on {name}"
-          );
-        }
+      for (want, out, said) in [
+        (with_jpeg, present.as_path(), "still"),
+        (without, missing.as_path(), "no longer"),
+      ] {
+        let row = at(*status, out);
+        assert_eq!(
+          cause(Some(&row), &found(1, 1)),
+          *want,
+          "a {status} row whose jpeg is {said} on disk"
+        );
       }
     }
 
     // The invariant, read out of the table above. `unsupported` is set aside on
     // purpose, and the reason is worth the sentence: in a build without the
-    // decoder it skips under every flag and is still not terminal, because what
-    // repays it is a different binary rather than a different run.
-    let from_the_table: Vec<&str> = table
+    // decoder it skips and is still not terminal, because what repays it is a
+    // different binary rather than a different run.
+    let mut from_the_table: Vec<&str> = table
       .iter()
       .filter(|(status, with_jpeg, _)| {
-        *status != Status::Unsupported
-          && with_jpeg.iter().all(|c| *c == Cause::Skip)
+        *status != Status::Unsupported && *with_jpeg == Cause::Skip
       })
       .map(|(s, ..)| s.as_str())
       .collect();
-    let from_the_type: Vec<&str> = Status::ALL
+    let mut from_the_type: Vec<&str> = Status::ALL
       .iter()
       .filter(|s| s.is_terminal())
       .map(|s| s.as_str())
       .collect();
+    // Compared sorted. Terminality is a set property, and a table reordered to read
+    // better is not the queue disagreeing with the type — an assertion that fails
+    // over the order would report the rule broken when only the prose moved.
+    from_the_table.sort_unstable();
+    from_the_type.sort_unstable();
     assert_eq!(
       from_the_table, from_the_type,
       "`is_terminal` and the queue have to agree about which photos a run \
-       leaves alone"
+       leaves alone: the table says {from_the_table:?}, the type says \
+       {from_the_type:?}"
     );
   }
 
@@ -2284,25 +2647,20 @@ mod tests {
   #[test]
   fn unchanged_terminal_files_are_skipped() {
     for s in [Status::DupExact, Status::DupNear] {
-      assert!(!needs_processing(
-        Some(&row(s, 1, 1)),
-        &found(1, 1),
-        OFF
-      ));
+      assert!(!needs_processing(Some(&row(s, 1, 1)), &found(1, 1)));
     }
   }
 
+  /// A failed target is a missing target, which is what `rsync` does with one.
+  /// There is no flag on this rule because there is nothing on the row to retry
+  /// *from*: no folder, no decision, no answers. The point of asserting it is that
+  /// an error row cannot be left in the library looking finished — `stats` prints
+  /// the reason off the same row, and the next run asks again.
   #[test]
-  fn errors_respect_the_flag() {
-    assert!(!needs_processing(
-      Some(&row(Status::Error, 1, 1)),
-      &found(1, 1),
-      OFF
-    ));
+  fn an_error_row_is_asked_again_on_every_run() {
     assert!(needs_processing(
       Some(&row(Status::Error, 1, 1)),
-      &found(1, 1),
-      RETRYING
+      &found(1, 1)
     ));
   }
 
@@ -2310,126 +2668,456 @@ mod tests {
   fn changed_or_reappeared_files_are_reprocessed() {
     assert!(needs_processing(
       Some(&row(Status::Placed, 2, 1)),
-      &found(1, 1),
-      OFF
+      &found(1, 1)
     )); // size changed
     assert!(needs_processing(
       Some(&row(Status::Placed, 1, 2)),
-      &found(1, 1),
-      OFF
+      &found(1, 1)
     )); // mtime changed
     assert!(needs_processing(
       Some(&row(Status::Gone, 1, 1)),
-      &found(1, 1),
-      OFF
+      &found(1, 1)
     )); // reappeared
   }
 
   /// A `placed` row with no decision is not work — and no such row exists. Every
   /// photo that reaches a folder is asked on the way in, and the size floor
   /// excludes rather than places. This is the guard against re-adding the arm that
-  /// read a missing decision as a debt: the flag used to create such rows is gone,
-  /// so re-encoding one would write the same JPEG back over itself in pursuit of a
-  /// question nobody owes.
+  /// read a missing decision as a debt: re-encoding one would write the same JPEG
+  /// back over itself in pursuit of a question nobody owes.
   #[test]
   fn a_placed_row_with_no_decision_is_not_work() {
     let mut placed = row(Status::Placed, 1, 1);
     placed.decision = None;
     assert!(
-      !needs_processing(Some(&placed), &found(1, 1), OFF),
+      !needs_processing(Some(&placed), &found(1, 1)),
       "an undecided row is left alone, not churned"
     );
-    // A decided photo stays decided, and neither is reopened without being
-    // asked for.
+    // A decided photo stays decided, and neither is reopened without a reason
+    // written on the row.
     placed.decision = Some("keep".into());
-    assert!(!needs_processing(Some(&placed), &found(1, 1), OFF));
+    assert!(!needs_processing(Some(&placed), &found(1, 1)));
   }
 
-  /// `--re-ask` is how a library ingested under one question set catches up
-  /// with the next one: a photo decided last month is not done, it is only
-  /// decided by the questions that were asked then.
+  /// The row that replaces `--re-ask`: a keeper whose stored answers do not cover
+  /// the questions asked now owes the difference, and an ordinary run asks it.
+  ///
+  /// The three shapes on the floor of this rule are the ones that matter, and two of
+  /// them are *not* work. A row with no answers at all is never queued for a missing
+  /// question — the size floor excludes without asking, and a rebuilt packet that ran
+  /// out of room dropped its `ans=` — so reading a NULL as "covers nothing" would put
+  /// every thumbnail in the library back in the queue on every run, forever, for an
+  /// answer it can never be given. And an exclusion is not reopened either: a photo
+  /// that is out may be out because a person put it there, and no new question is
+  /// evidence against that.
   #[test]
-  fn re_asking_revisits_placed_photos_but_not_excluded_ones() {
+  fn a_placed_row_whose_answers_predate_the_questions_goes_back() {
     let mut placed = row(Status::Placed, 1, 1);
     placed.decision = Some("keep".into());
-    assert!(!needs_processing(Some(&placed), &found(1, 1), OFF));
-    assert!(needs_processing(Some(&placed), &found(1, 1), RE_ASKING));
+    // Asked under the current set: nothing is owed.
+    let asked_now: String = decide::QUESTIONS
+      .iter()
+      .map(|q| format!("\"{}\":0.01", q.id))
+      .collect::<Vec<_>>()
+      .join(",");
+    placed.answers = Some(format!("{{{asked_now}}}"));
+    assert!(
+      !needs_processing(Some(&placed), &found(1, 1)),
+      "answers that cover the questions settle the matter"
+    );
 
-    // An exclusion is not reopened: `--re-ask` changes what the model is asked,
-    // and a photo that is out was not put there by the model alone. What it *is*
-    // owed, like any folder row, is its JPEG — which is `cause`'s business and
-    // not this flag's, and is what `an_exclusion_is_re_written_but_never_re_decided`
-    // and the queue table below say together.
-    for s in [Status::Excluded, Status::DupExact, Status::DupNear] {
-      assert!(
-        !needs_processing(
-          Some(&row(s, 1, 1)),
-          &found(1, 1),
-          RE_ASKING
-        ),
-        "{s} is not reopened by --re-ask"
-      );
-    }
+    // One question short of covering them — the shape a build that added a question
+    // leaves every existing row in.
+    placed.answers = Some("{\"blur\":0.01}".into());
+    assert!(
+      needs_processing(Some(&placed), &found(1, 1)),
+      "a keeper asked under eleven questions owes the twelfth"
+    );
+
+    // Never asked at all: not a debt, and not queued.
+    placed.answers = None;
+    assert!(
+      !needs_processing(Some(&placed), &found(1, 1)),
+      "a photo nobody ever asked is not chased for an answer it cannot be given"
+    );
+
+    // An exclusion is terminal even with a gap in its answers, and the reason is
+    // the folder: `exclude/` holds a person's veto as well as a model's no, and a
+    // new question cannot argue with either.
+    let mut excluded = row(Status::Excluded, 1, 1);
+    excluded.decision = Some("exclude".into());
+    excluded.answers = Some("{\"blur\":0.01}".into());
+    assert!(
+      !needs_processing(Some(&excluded), &found(1, 1)),
+      "an exclusion is not reopened by a question it never answered"
+    );
   }
 
-  /// The shape a hand overrule leaves in a row, and the only one: `decision`
-  /// follows the folder a JPEG was dragged into, the probabilities never move.
-  /// `--re-ask` counts these before it overwrites both sides of them, because it
-  /// is the one command that can erase forty rescues on an afternoon's
-  /// reasonable assumption that it was only re-reading the library.
+  /// The criteria fingerprint, and the two things it has to be.
+  ///
+  /// It has to *move* when a knob moves — otherwise a changed `[model]` never reaches
+  /// the library, which is the whole feature — and it has to *come back* as the
+  /// criteria it was written from, because the reclassification guard works by
+  /// re-running yesterday's decision over today's answers. A hash would satisfy the
+  /// first and be silent on the second, which is why this asserts the round trip
+  /// rather than a length.
   #[test]
-  fn an_overrule_is_a_decision_that_disagrees_with_its_answers() {
-    let criteria = Criteria::new(vec!["blur".into()], 0.3);
-    let decided = |decision: &str, answers: &str| Record {
-      decision: Some(decision.into()),
-      answers: Some(answers.into()),
-      ..Default::default()
+  fn the_criteria_are_spelled_so_they_can_be_read_back() {
+    let today = Criteria::new(
+      decide::DEFAULT_EXCLUDE
+        .iter()
+        .map(|id| id.to_string())
+        .collect(),
+      0.35,
+    );
+    let spelled = today.fingerprint();
+    assert_eq!(
+      Criteria::from_fingerprint(&spelled)
+        .expect("readable")
+        .fingerprint(),
+      spelled,
+      "the spelling round-trips, so a run can re-decide as the old one did"
+    );
+    // The same list in another order is the same criteria: nobody owes a pass over
+    // thirty thousand rows for having typed the four names in a different order.
+    let reordered = Criteria::new(
+      ["sensitive", "blur", "screenshot", "document"]
+        .iter()
+        .map(|id| id.to_string())
+        .collect(),
+      0.35,
+    );
+    assert_eq!(reordered.fingerprint(), spelled);
+    // The two knobs that mean something, and the question set, which is not a knob
+    // but changes the answer just the same.
+    assert_ne!(
+      Criteria::new(vec!["blur".into()], 0.35).fingerprint(),
+      spelled
+    );
+    assert_ne!(
+      Criteria::new(today_objects(&spelled), 0.5).fingerprint(),
+      spelled
+    );
+    // Junk is refused rather than guessed at, which is what lets a hand-edited row
+    // make the pass decline instead of invent a policy.
+    assert!(Criteria::from_fingerprint("exclude=blur").is_none());
+    assert!(Criteria::from_fingerprint("nonsense").is_none());
+  }
+
+  /// The excluded ids out of a fingerprint, for the assertion above that only the
+  /// floor moved. Reading them back rather than retyping them keeps the test about
+  /// the number.
+  fn today_objects(spelled: &str) -> Vec<String> {
+    let field = spelled
+      .split_whitespace()
+      .find(|f| f.starts_with("exclude="))
+      .unwrap_or("exclude=");
+    field["exclude=".len()..]
+      .split(',')
+      .filter(|s| !s.is_empty())
+      .map(str::to_string)
+      .collect()
+  }
+
+  /// The guard, run over a library with every shape a hand can leave behind.
+  ///
+  /// `moved` is the feature: the criteria loosened, and the photo the model itself
+  /// excluded comes back into `final/` for the price of a rename and one `UPDATE`,
+  /// with no model called. `hands` is the guard: the rescued photo sits in `final/`
+  /// over answers that say otherwise, and the pass leaves it exactly where the person
+  /// put it. The two look identical to a rule that only reads `decision` — which is
+  /// what the old `--re-ask` warning was, and why it had to warn instead of
+  /// promising. Comparing the **folder** against what the *recorded* criteria would
+  /// have produced tells them apart, and this is the number the plan asks for.
+  #[test]
+  fn reclassifying_moves_the_rows_the_criteria_moved_and_not_the_others(
+  ) {
+    let fx = Fixture::new("reclassify");
+    let manifest = Manifest::open(&fx.db).unwrap();
+    let dirs = Dirs {
+      final_dir: fx.f.clone(),
+      exclude_dir: fx.x.clone(),
     };
-    // The model said blur and the library has a blur in `exclude/`: nothing was
-    // overruled, and a re-ask that re-confirms it costs a photo's worth of
-    // nothing but the truth.
-    assert!(!overruled_by_a_hand(
-      &decided("exclude", "{\"blur\":0.95}"),
-      &criteria
-    ));
-    // Somebody dragged that same photo out of `exclude/`, the read settled
-    // `final/`, and the row is the only place the disagreement still exists.
-    assert!(overruled_by_a_hand(
-      &decided("keep", "{\"blur\":0.95}"),
-      &criteria
-    ));
-    // A row the model never answered has nothing to disagree with: a word with no
-    // numbers beside it, and numbers with no word, are both facts about a run
-    // rather than a judgement a person overruled.
-    assert!(
-      !overruled_by_a_hand(
-        &Record {
-          decision: Some("keep".into()),
-          answers: None,
-          ..Default::default()
-        },
-        &criteria
-      ),
-      "an answer that was never given cannot be contradicted"
+    // Loosened: an answer of 0.5 used to be an objection and now is not.
+    let before = Criteria::new(vec!["blur".into()], 0.3);
+    let after = Criteria::new(vec!["blur".into()], 0.6);
+    manifest.set_meta(CRITERIA, &before.fingerprint()).unwrap();
+    let answers = "{\"blur\":0.5}";
+
+    // The model's own exclusion, sitting where the model put it.
+    let moved_out = fx.x.join("20240714-143022_aaaa.jpg");
+    std::fs::write(&moved_out, b"a jpeg").unwrap();
+    manifest
+      .upsert(&Record {
+        src_path: "/x/model.jpg".into(),
+        size: 1,
+        mtime_ns: 1,
+        status: Status::Excluded,
+        decision: Some("exclude".into()),
+        answers: Some(answers.into()),
+        out_path: Some(moved_out.to_string_lossy().into_owned()),
+        ..Default::default()
+      })
+      .unwrap();
+
+    // The same answer, rescued by a hand: the folder read wrote `keep` over the
+    // probabilities, which never moved.
+    let rescued = fx.f.join("20240714-143023_bbbb.jpg");
+    std::fs::write(&rescued, b"a jpeg").unwrap();
+    manifest
+      .upsert(&Record {
+        src_path: "/x/rescued.jpg".into(),
+        size: 1,
+        mtime_ns: 1,
+        status: Status::Placed,
+        decision: Some("keep".into()),
+        answers: Some(answers.into()),
+        out_path: Some(rescued.to_string_lossy().into_owned()),
+        ..Default::default()
+      })
+      .unwrap();
+
+    // And the thumbnail: no answers, so nothing to re-read it under.
+    manifest
+      .upsert(&Record {
+        src_path: "/x/thumb.jpg".into(),
+        size: 1,
+        mtime_ns: 1,
+        status: Status::Excluded,
+        decision: None,
+        error: Some("too small: 40x40".into()),
+        out_path: Some(
+          fx.x.join("thumb.jpg").to_string_lossy().into_owned(),
+        ),
+        ..Default::default()
+      })
+      .unwrap();
+
+    let pass =
+      reclassify(&manifest, &dirs, &after, &HashMap::new(), false)
+        .unwrap()
+        .expect("the criteria had moved");
+    assert_eq!((pass.moved, pass.hands), (1, 1), "{}", pass.line());
+
+    // The file travelled with the row, or the next `rebuild` would have moved the
+    // row straight back.
+    assert!(!moved_out.exists(), "the exclusion's old path is empty");
+    let now = manifest.get("/x/model.jpg").unwrap().unwrap();
+    assert_eq!(now.status, Status::Placed);
+    assert_eq!(now.decision.as_deref(), Some("keep"));
+    assert_eq!(
+      now.out_path.as_deref(),
+      Some(fx.f.join("20240714-143022_aaaa.jpg").to_string_lossy().as_ref()),
+      "same name, other folder: a reclassification is not a reason a file becomes \
+       hard to find"
     );
+
+    let kept = manifest.get("/x/rescued.jpg").unwrap().unwrap();
+    assert_eq!(kept.status, Status::Placed, "the rescue stands");
+    assert!(rescued.exists(), "and so does its file, untouched");
     assert!(
-      !overruled_by_a_hand(
-        &Record {
-          decision: None,
-          answers: Some("{\"blur\":0.95}".into()),
-          ..Default::default()
-        },
-        &criteria
-      ),
-      "a rule that placed a photo is not a decision a person could overrule"
+      manifest.get("/x/thumb.jpg").unwrap().is_some(),
+      "a row with no answers is left out of it entirely"
     );
-    // A reply that cannot be read says something about the read, which is the
-    // same rule that keeps the report from calling an unreadable file an unstamped
-    // one: it warns about nothing rather than about the wrong thing.
-    assert!(!overruled_by_a_hand(
-      &decided("keep", "{not json"),
-      &criteria
-    ));
+
+    // And the criteria are recorded, so the pass does not run twice — the second one
+    // has nothing to report and prints nothing.
+    assert_eq!(
+      reclassify(&manifest, &dirs, &after, &HashMap::new(), false)
+        .unwrap()
+        .as_ref(),
+      None,
+      "the same criteria twice is not a second pass"
+    );
+  }
+
+  /// The collision [`rename_into`] exists for, and the row following the photo into
+  /// the name it actually landed under.
+  ///
+  /// Two folders holding one name is rare — the name is a capture second plus 32 bits
+  /// of perceptual hash — but the destination already holding it is precisely the
+  /// case the helper numbers a name to escape, and the row's `out_path` is the only
+  /// place that answer is kept. Write the plain name back and three things go wrong
+  /// at once: the row points at a JPEG belonging to another photo, it *believes* it
+  /// holds its own (the path it names really exists, so `output_missing` calls the
+  /// photo finished and no later run corrects it), and the file that really moved is
+  /// left for a rebuild to find standing in a folder no row claims.
+  #[test]
+  fn a_reclassified_photo_takes_the_name_it_landed_under() {
+    let fx = Fixture::new("reclassify-collision");
+    let manifest = Manifest::open(&fx.db).unwrap();
+    let dirs = Dirs {
+      final_dir: fx.f.clone(),
+      exclude_dir: fx.x.clone(),
+    };
+    let before = Criteria::new(vec!["blur".into()], 0.3);
+    let after = Criteria::new(vec!["blur".into()], 0.6);
+    manifest.set_meta(CRITERIA, &before.fingerprint()).unwrap();
+
+    let name = "20240714-143022_aaaa.jpg";
+    let excluded = fx.x.join(name);
+    std::fs::write(&excluded, b"the excluded jpeg").unwrap();
+    // The same name, already standing in the destination, from another photo.
+    std::fs::write(fx.f.join(name), b"another photo").unwrap();
+    manifest
+      .upsert(&Record {
+        src_path: "/x/model.jpg".into(),
+        size: 1,
+        mtime_ns: 1,
+        status: Status::Excluded,
+        decision: Some("exclude".into()),
+        answers: Some("{\"blur\":0.5}".into()),
+        out_path: Some(excluded.to_string_lossy().into_owned()),
+        ..Default::default()
+      })
+      .unwrap();
+
+    reclassify(&manifest, &dirs, &after, &HashMap::new(), false)
+      .unwrap()
+      .expect("the criteria had moved");
+
+    let row = manifest.get("/x/model.jpg").unwrap().unwrap();
+    let dest = PathBuf::from(row.out_path.as_deref().unwrap());
+    assert_eq!(dest.parent(), Some(fx.f.as_path()));
+    assert_ne!(
+      dest.file_name().unwrap().to_string_lossy(),
+      name,
+      "numbered, because the plain name was somebody else's"
+    );
+    assert_eq!(
+      std::fs::read(&dest).unwrap(),
+      b"the excluded jpeg",
+      "the row names the file it actually moved"
+    );
+    assert!(!excluded.exists(), "and the old folder let it go");
+    assert_eq!(
+      std::fs::read(fx.f.join(name)).unwrap(),
+      b"another photo",
+      "the photo that was standing there keeps its own file"
+    );
+  }
+
+  /// A criteria change that moved no row and met no hand prints nothing.
+  ///
+  /// The easy way to reach it: a library of keepers and a nudged `review_lo`. The
+  /// pass runs, and the line it would print ends by attributing rows to a hand that
+  /// touched none of them — `criteria: 0 rows reclassified · 0 left alone (a hand
+  /// decided them, and the folder keeps their word)`. Recording the criteria is the
+  /// whole of what such a run owes, and it does that; the number that proves the
+  /// guard ran is only worth printing when there is one.
+  #[test]
+  fn a_criteria_change_that_moves_nothing_says_nothing() {
+    let fx = Fixture::new("criteria-noop");
+    let manifest = Manifest::open(&fx.db).unwrap();
+    let dirs = Dirs {
+      final_dir: fx.f.clone(),
+      exclude_dir: fx.x.clone(),
+    };
+    let stale = Criteria::new(vec!["blur".into()], 0.3);
+    manifest.set_meta(CRITERIA, &stale.fingerprint()).unwrap();
+    manifest
+      .upsert(&Record {
+        src_path: "/x/a.jpg".into(),
+        size: 1,
+        mtime_ns: 1,
+        status: Status::Placed,
+        decision: Some("keep".into()),
+        answers: Some("{\"blur\":0.1}".into()),
+        out_path: Some(
+          fx.f.join("a.jpg").to_string_lossy().into_owned(),
+        ),
+        ..Default::default()
+      })
+      .unwrap();
+
+    assert_eq!(
+      reclassify(
+        &manifest,
+        &dirs,
+        &Criteria::new(vec!["blur".into()], 0.9),
+        &HashMap::new(),
+        false
+      )
+      .unwrap()
+      .as_ref(),
+      None,
+      "an answer nobody objected to is not moved by raising the floor"
+    );
+    assert_eq!(
+      manifest.meta(CRITERIA).unwrap().unwrap(),
+      Criteria::new(vec!["blur".into()], 0.9).fingerprint(),
+      "and the new criteria are on record all the same"
+    );
+  }
+
+  /// Both halves of the criteria line, and the reason the second one is on it.
+  ///
+  /// The plan asks for the number that proves the guard ran, and `moved` alone is
+  /// the number that would have been printed before the guard existed: `hands` is
+  /// the part that says *why* a row stayed, which is what an operator weighing a
+  /// threshold change actually wants. `main` prints the line without condition, so
+  /// this is the only place its wording is checked.
+  #[test]
+  fn the_criteria_line_prints_both_halves_of_the_guard() {
+    let line = Reclassified {
+      moved: 341,
+      hands: 12,
+    }
+    .line();
+    assert!(line.contains("341 rows reclassified"), "{line}");
+    assert!(line.contains("12 left alone"), "{line}");
+    assert!(line.contains("hand"), "{line}");
+  }
+
+  /// A run that has never recorded criteria records them and changes nothing —
+  /// which is the state a `rebuild` leaves a library in, and the right answer for it
+  /// rather than a hole in it. A rebuilt row's `decision` is what its *folder* said,
+  /// and the folder is the record a reclassification exists to respect; what the run
+  /// gives up is any drift that predates the lost database, which is a debt to the
+  /// folders either way.
+  #[test]
+  fn a_library_with_no_recorded_criteria_is_recorded_and_left_alone()
+  {
+    let fx = Fixture::new("first-criteria");
+    let manifest = Manifest::open(&fx.db).unwrap();
+    let dirs = Dirs {
+      final_dir: fx.f.clone(),
+      exclude_dir: fx.x.clone(),
+    };
+    manifest
+      .upsert(&Record {
+        src_path: "/x/a.jpg".into(),
+        size: 1,
+        mtime_ns: 1,
+        status: Status::Excluded,
+        decision: Some("exclude".into()),
+        answers: Some("{\"blur\":0.5}".into()),
+        out_path: Some(
+          fx.x.join("a.jpg").to_string_lossy().into_owned(),
+        ),
+        ..Default::default()
+      })
+      .unwrap();
+    // The loosest criteria imaginable: everything on the row should want to move, if
+    // the pass were willing to guess what it was decided under.
+    let loose = Criteria::new(vec![], 0.99);
+    assert_eq!(
+      reclassify(&manifest, &dirs, &loose, &HashMap::new(), false)
+        .unwrap()
+        .as_ref(),
+      None,
+      "nothing on record means no reclassification"
+    );
+    assert_eq!(
+      manifest.get("/x/a.jpg").unwrap().unwrap().status,
+      Status::Excluded,
+      "and the row is exactly where it was"
+    );
+    assert_eq!(
+      manifest.meta(CRITERIA).unwrap().as_deref(),
+      Some(loose.fingerprint().as_str()),
+      "but the next run has something to compare against"
+    );
   }
 
   /// A run with no model has nowhere honest to put what it converts: it would
@@ -2462,15 +3150,7 @@ mod tests {
     // A dry run is the exception, and its own reason: it asks nothing of anybody, so
     // it has nothing to require. Pricing a library before a server is standing up is
     // the first thing anyone does with one.
-    let priced = run(
-      &cfg,
-      Options {
-        dry_run: true,
-        ..OFF
-      },
-      &db,
-    )
-    .unwrap();
+    let priced = run(&cfg, DRY, &db).unwrap();
     assert_eq!(
       priced.todo, 1,
       "the one photo, quoted and not touched"
@@ -2535,28 +3215,30 @@ mod tests {
     );
   }
 
-  /// `--describe` needs the model that writes, which is not the one that decides:
-  /// d1-2B reads a probability off one token and has no generative head to answer
-  /// with. Refused at startup, before a single photo is touched, because the
+  /// `[describe].enabled` needs the model that writes, which is not the one that
+  /// decides: d1-2B reads a probability off one token and has no generative head to
+  /// answer with. Refused at startup, before a single photo is touched, because the
   /// alternative is one failure per keeper at the end of a long run.
   #[test]
   fn describing_without_a_description_model_is_refused_up_front() {
     let fx = Fixture::new("no-describe-model");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let mut cfg = fx.config(); // `[describe].url` unset, as it is by default
-                               // A model to decide with, so this is the caption guard being reached rather
-                               // than the one above it. Nothing is asked: the refusal happens first.
+    cfg.describe.enabled = true;
+    // A model to decide with, so this is the caption guard being reached rather
+    // than the one above it. Nothing is asked: the refusal happens first.
     cfg.model.url = Some("http://127.0.0.1:1".into());
-    let err = run(&cfg, DESCRIBING, &fx.db).unwrap_err().to_string();
+    let err = run(&cfg, OFF, &fx.db).unwrap_err().to_string();
     assert!(err.contains("[describe].url"), "{err}");
     assert!(
       !fx.db.exists(),
       "refused before the manifest is opened, not after the work"
     );
-    // The same config without the flag gets as far as the work: the refusal
-    // above is about the flag, not about the library. The model behind that url
-    // is not listening, so the one photo comes back an error rather than a
-    // placement — which is exactly how far a run with no `--describe` gets.
+    // The same config with the key off gets as far as the work: the refusal above is
+    // about the key, not about the library. The model behind that url is not
+    // listening, so the one photo comes back an error rather than a placement — which
+    // is exactly how far a run with captions off gets.
+    cfg.describe.enabled = false;
     let summary = run(&cfg, OFF, &fx.db).unwrap();
     assert_eq!(summary.errors, 1, "it reached a worker");
   }
@@ -2585,21 +3267,14 @@ mod tests {
     // Both settings asking and neither satisfied names both: fixing one does not
     // answer the other, and an error that quotes one key sends a person to the
     // wrong section to find the second still unset.
-    let err = run(&cfg, DESCRIBING, &fx.db).unwrap_err().to_string();
-    assert!(err.contains("--describe"), "{err}");
+    cfg.describe.enabled = true;
+    let err = run(&cfg, OFF, &fx.db).unwrap_err().to_string();
+    assert!(err.contains("[describe].enabled"), "{err}");
     assert!(err.contains("[occasions].name"), "{err}");
 
     // The dry run gets through, because a report writes no rows and so has no
     // sessions to label: the guard's own reason does not reach it.
-    let priced = run(
-      &cfg,
-      Options {
-        dry_run: true,
-        ..OFF
-      },
-      &fx.db,
-    )
-    .unwrap();
+    let priced = run(&cfg, DRY, &fx.db).unwrap();
     assert_eq!(
       priced.todo, 1,
       "the one photo, priced and not processed"
@@ -2669,11 +3344,9 @@ mod tests {
     // than an empty queue to appear to skip.
     cfg.model.url = Some("http://127.0.0.1:1".into());
     cfg.describe.url = Some("http://127.0.0.1:1".into());
+    cfg.describe.enabled = true;
 
-    assert_eq!(
-      run(&cfg, PRICING_DESCRIBING, &fx.db).unwrap().todo,
-      0
-    );
+    assert_eq!(run(&cfg, DRY, &fx.db).unwrap().todo, 0);
     let m = Manifest::open(&fx.db).unwrap();
     let counts = m.caption_counts().unwrap();
     assert_eq!(
@@ -2687,7 +3360,7 @@ mod tests {
     // exists to spare a library one failure per keeper, and a dry run makes
     // none. Pricing a job before a server exists is the point.
     cfg.model.url = None;
-    run(&cfg, PRICING_DESCRIBING, &fx.db).unwrap();
+    run(&cfg, DRY, &fx.db).unwrap();
   }
 
   /// The reason `upsert` writes a list of columns instead of replacing the row,
@@ -2748,20 +3421,18 @@ mod tests {
     placed.out_path = Some(
       "/definitely/not/there/20101031-090053_230e1387.jpg".into(),
     );
-    for opts in [OFF, RETRYING, RE_ASKING] {
-      assert!(
-        needs_processing(Some(&placed), &found(1, 1), opts),
-        "a missing JPEG is restored under every flag"
-      );
-    }
+    assert!(
+      needs_processing(Some(&placed), &found(1, 1)),
+      "a missing JPEG is restored, and nothing had to be asked for that"
+    );
     // With the file present the same row is left alone.
     placed.out_path = None;
-    assert!(!needs_processing(Some(&placed), &found(1, 1), OFF));
+    assert!(!needs_processing(Some(&placed), &found(1, 1)));
   }
 
   /// An exclusion is terminal as a *decision* and live as a *target*, and the two
-  /// halves need spelling out separately because only one of them is a flag's
-  /// business: nothing reopens the answer, and everything rewrites the file.
+  /// halves need spelling out separately because nothing reopens the answer while
+  /// everything rewrites the file.
   #[test]
   fn an_exclusion_is_re_written_but_never_re_decided() {
     let dir = TempDir::new("excluded");
@@ -2777,19 +3448,16 @@ mod tests {
       out_path: Some(out.to_string_lossy().into_owned()),
       ..Default::default()
     };
-    for opts in [OFF, RETRYING, RE_ASKING] {
-      assert_eq!(
-        cause(Some(&excluded(&present)), &found(1, 1), opts),
-        Cause::Skip,
-        "the folder still has the photo, so there is nothing to do"
-      );
-      assert_eq!(
-        cause(Some(&excluded(&absent)), &found(1, 1), opts),
-        Cause::Work,
-        "an exclusion with no JPEG is owed one under {opts:?}, and owed it \
-         without a question asked"
-      );
-    }
+    assert_eq!(
+      cause(Some(&excluded(&present)), &found(1, 1)),
+      Cause::Skip,
+      "the folder still has the photo, so there is nothing to do"
+    );
+    assert_eq!(
+      cause(Some(&excluded(&absent)), &found(1, 1)),
+      Cause::Work,
+      "an exclusion with no JPEG is owed one, and owed it without a question asked"
+    );
   }
 
   /// The one routing rule the folders rest on: two folders, and every answer the
@@ -2816,19 +3484,14 @@ mod tests {
     assert_eq!(
       needs_processing(
         Some(&unsupported(Some("heic"))),
-        &found(1, 1),
-        OFF
+        &found(1, 1)
       ),
       Format::Heic.supported()
     );
     // The same rule read off the row rather than assumed about the one feature
     // that happened to exist first: a RAW waits on `raw`, not on `heic`.
     assert_eq!(
-      needs_processing(
-        Some(&unsupported(Some("raw"))),
-        &found(1, 1),
-        OFF
-      ),
+      needs_processing(Some(&unsupported(Some("raw"))), &found(1, 1)),
       Format::Raw.supported()
     );
     // A row that predates the column being written for this status is owed a
@@ -2836,7 +3499,7 @@ mod tests {
     // skipping it (`process_one` refuses before reading the file) and writes
     // the format down — so the row teaches the next run what it is.
     assert!(
-      needs_processing(Some(&unsupported(None)), &found(1, 1), OFF),
+      needs_processing(Some(&unsupported(None)), &found(1, 1)),
       "a row that will not say what it was is retried, not retired"
     );
   }
@@ -2846,9 +3509,10 @@ mod tests {
   ///
   /// This is the state a library is really in, not a contrivance: a build with
   /// the decoder placed a photo, and the binary now in front of it was built
-  /// without — which the README tells anyone distributing the tool to do. Run
-  /// `--re-ask` on it and every placed row of that format comes back to
-  /// `process_one`, JPEG still live in the folder. Refusing there used to
+  /// without — which the README tells anyone distributing the tool to do. Every
+  /// placed row of that format comes back to `process_one`, JPEG still live in the
+  /// folder — here because the row's answers predate the questions, which is the
+  /// reason an ordinary run revisits a decided photo at all. Refusing there used to
   /// overwrite the decision, the capture time and the hashes (`upsert` replaces
   /// every column an ingest owns) and delete the JPEG with them, because
   /// returning no output is how `try_process` learns the old one is dead.
@@ -2893,7 +3557,7 @@ mod tests {
       })
       .unwrap();
 
-    sc.run(&cfg, RE_ASKING).unwrap();
+    sc.run(&cfg, OFF).unwrap();
 
     assert!(
       keeper.exists(),
@@ -3256,7 +3920,8 @@ mod tests {
     }
 
     /// Change what the model says about a photo already in the library, without
-    /// touching the file: `--re-ask` is about the answer moving, not the photo.
+    /// touching the file: the way to make a re-ask mean something in a test is to
+    /// move the answer, not the photo.
     fn say(
       &mut self,
       name: &str,
@@ -3265,6 +3930,15 @@ mod tests {
       let mut photos = self.photos.lock().unwrap();
       let (_, verdict) = photos.get_mut(name).expect("a known photo");
       *verdict = Verdict::Say(answers);
+    }
+
+    /// The model stops answering one photo that is already in the library: an
+    /// endpoint that goes away between two runs, rather than one that never worked.
+    fn die(&mut self, name: &str) -> &mut Self {
+      let mut photos = self.photos.lock().unwrap();
+      photos.get_mut(name).expect("a known photo").1 = Verdict::Dead;
+      drop(photos);
+      self
     }
 
     /// The config this library is configured for: two folders, one worker, and
@@ -3280,8 +3954,9 @@ mod tests {
       self.judged(cfg, opts, None)
     }
 
-    /// The same run with a description model in the room too: `--describe`,
-    /// driven by whatever the scenario wants said about whatever the pass asks.
+    /// The same run with a description model in the room too: the caller turns
+    /// `[describe].enabled` on and passes whatever the scenario wants said about
+    /// whatever the pass asks.
     fn judged(
       &self,
       cfg: &Config,
@@ -3306,7 +3981,7 @@ mod tests {
           .map(|(_, v)| *v);
         match verdict {
           Some(Verdict::Say(answers)) => {
-            Ok(Answers::named(answers))
+            Ok(Answers::complete(answers))
           }
           Some(Verdict::Dead) => {
             Err(anyhow!("the model refused this photo"))
@@ -3371,6 +4046,21 @@ mod tests {
       }
       panic!("{} is in neither of the two folders", out);
     }
+  }
+
+  /// Whether the manifest holds any row for a photo.
+  ///
+  /// A question the stopped run raises: "left alone" has to mean *not even recorded
+  /// as seen*, or a run that stopped early has been writing claims about photos it
+  /// never opened. `Scenario::row` panics on a missing row, which is right for every
+  /// other test and wrong for this one.
+  fn has_row(sc: &Scenario, name: &str) -> bool {
+    let key = sc.fx.s.join(name).to_string_lossy().into_owned();
+    Manifest::open(&sc.fx.db)
+      .unwrap()
+      .get(&key)
+      .unwrap()
+      .is_some()
   }
 
   /// What a folder holds, sorted: what an operator sees when they open it.
@@ -3558,10 +4248,11 @@ mod tests {
     let kept = sc.row("may.jpg");
     assert_eq!(sc.landed_in("may.jpg"), "final");
     assert_eq!(kept.decision.as_deref(), Some("keep"));
-    assert_eq!(
-      kept.answers.as_deref(),
-      Some("{\"blur\":0.95}"),
-      "the model's word survives the overrule, so the two can be shown apart"
+    let answers = kept.answers.expect("the model was asked");
+    assert!(
+      answers.contains("\"blur\":0.95"),
+      "the model's word survives the overrule, so the two can be shown \
+       apart: {answers}"
     );
     // Nothing was re-encoded to settle it either: the file the run moved is the
     // file the row points at, which is the whole reason accepting a pile is free.
@@ -3572,47 +4263,130 @@ mod tests {
     );
   }
 
-  /// What `--re-ask` does to that same overrule, written down because the plan
-  /// claimed the opposite and the code says otherwise.
+  /// Two photos, one answer, one config change — and the folders they end up in are
+  /// different, which is the whole of the guard.
   ///
-  /// A re-ask revisits every *placed* photo, and the read has already made an
-  /// accepted photo a placed one, so the model gets the last word and the photo
-  /// goes back to `exclude/`. Kept, not fixed: the flag's own reason to exist is a
-  /// library whose stored answers were recorded under settings that have changed,
-  /// and "the row's decision disagrees with its answers" — the only signal a row
-  /// carries — is exactly what *that* looks like too. Refusing to re-ask would
-  /// break the flag to save a rescue nobody asked about. What it has instead is
-  /// `overruled_by_a_hand`: the run counts those photos and says so before it
-  /// spends the afternoon, and `--dry-run` says it too.
+  /// `blur.jpg` is where the model put it and the criteria loosened, so it comes in.
+  /// `may.jpg` carries the *same probabilities* and is standing in `final/` because a
+  /// person dragged it there, and it stays. Nothing is asked of a model about either:
+  /// the answers are on the rows, and the only question left is who put the file where
+  /// it is — which is what comparing the folder against the **recorded** criteria
+  /// answers, and the reason this replaced a flag that could only warn.
   #[test]
-  fn re_asking_hands_the_last_word_back_to_the_model() {
+  fn loosening_the_criteria_lets_the_model_in_and_the_hand_alone() {
     let mut sc = Scenario::new();
     sc.photo("may.jpg", Verdict::Say(BLUR));
+    sc.photo("blur.jpg", Verdict::Say(BLUR));
     let cfg = sc.config();
     sc.run(&cfg, OFF).unwrap();
+    for name in ["may.jpg", "blur.jpg"] {
+      assert_eq!(sc.landed_in(name), "exclude", "{name} as asked");
+    }
+
+    // One of them rescued, and settled by an ordinary run.
     let out = PathBuf::from(sc.row("may.jpg").out_path.unwrap());
     move_to(&out.to_string_lossy(), &sc.fx.f);
     sc.run(&cfg, OFF).unwrap();
     assert_eq!(sc.landed_in("may.jpg"), "final");
-    // Both halves of the warning's condition, in order: the settled overrule is
-    // the thing at risk, and the re-ask is what spends it.
-    let criteria = cfg.model.criteria();
-    assert!(
-      overruled_by_a_hand(&sc.row("may.jpg"), &criteria),
-      "keep over a 0.95 blur is the disagreement `--re-ask` counts and warns about"
-    );
+    let asked = sc.asked();
 
-    sc.run(&cfg, RE_ASKING).unwrap();
+    // Nothing objected to any more.
+    let mut loose = sc.config();
+    loose.model.review_lo = 0.99;
+    sc.run(&loose, OFF).unwrap();
+
+    assert_eq!(
+      sc.landed_in("blur.jpg"),
+      "final",
+      "the model's own exclusion comes back in on the arithmetic alone"
+    );
     assert_eq!(
       sc.landed_in("may.jpg"),
+      "final",
+      "and the rescue is not moved, because the folder already says what the new \
+       criteria say — the pass had to tell the two apart, not just leave both"
+    );
+    assert_eq!(sc.asked(), asked, "and neither cost a model call");
+
+    // The other direction, and the honest limit of the rule. Tightening past both
+    // photos moves both out — including the rescue. The loosening run had already put
+    // that folder and the recorded criteria in agreement, so nothing was left marking
+    // the row as a hand's: the disagreement the guard protects had been settled by the
+    // policy, which is exactly what the operator asked for. A hand is a move, not a
+    // pin.
+    let mut strict = sc.config();
+    strict.model.review_lo = 0.1;
+    sc.run(&strict, OFF).unwrap();
+    for name in ["may.jpg", "blur.jpg"] {
+      assert_eq!(
+        sc.landed_in(name),
+        "exclude",
+        "{name} under the tighter floor: the arithmetic says out, and by now \
+         nothing marks it as a hand's"
+      );
+    }
+
+    // The same drag, made again. Now the folder is what disagrees with the recorded
+    // criteria, so the guard holds with no memory of the first rescue at all — which
+    // is the claim worth making: it is the folders that carry a person's word, and not
+    // a flag or a counter that happens to be set.
+    let out = PathBuf::from(sc.row("may.jpg").out_path.unwrap());
+    move_to(&out.to_string_lossy(), &sc.fx.f);
+    sc.run(&strict, OFF).unwrap();
+    assert_eq!(
+      sc.landed_in("may.jpg"),
+      "final",
+      "a rescue over criteria that still object outlasts the run after it"
+    );
+    assert_eq!(
+      sc.landed_in("blur.jpg"),
       "exclude",
-      "a photo the model called a blur and a person kept goes back out on a \
-       re-ask — see this test's comment"
+      "and the photo nobody argued with still goes where its numbers say"
+    );
+    assert_eq!(
+      sc.asked(),
+      asked,
+      "none of the four runs above reached a model"
+    );
+  }
+
+  /// A question the library was never asked is the one thing that still sends a
+  /// placed photo back to the model, and it costs one question rather than a
+  /// library-wide re-ask.
+  #[test]
+  fn a_question_nobody_was_asked_about_goes_back_to_the_model() {
+    let mut sc = Scenario::new();
+    sc.photo("keeper.jpg", Verdict::Say(KEEP));
+    sc.photo("other.jpg", Verdict::Say(BLUR));
+    let cfg = sc.config();
+    sc.run(&cfg, OFF).unwrap();
+    assert_eq!(sc.asked(), 2);
+    assert_eq!(
+      sc.run(&cfg, OFF).unwrap().todo,
+      0,
+      "answers that cover the questions settle every row"
+    );
+
+    // A build that asks one more question: the rows written before it do not cover
+    // it. Simulated by rewriting one row's answers in the shape an older set left —
+    // the keeper only, so the count below says which row was revisited.
+    let m = Manifest::open(&sc.fx.db).unwrap();
+    let mut stale = sc.row("keeper.jpg");
+    stale.answers = Some("{\"portrait\":0.9}".into());
+    m.upsert(&stale).unwrap();
+    drop(m);
+
+    sc.run(&cfg, OFF).unwrap();
+    assert_eq!(
+      sc.asked() - 2,
+      1,
+      "the row with the gap, and only it: `other.jpg` is terminal and stays that way"
     );
     assert!(
-      !overruled_by_a_hand(&sc.row("may.jpg"), &criteria),
-      "and the evidence of the overrule is gone with it: decision and answers \
-       agree again, so no later reader can tell the two apart"
+      Answers::from_json(sc.row("keeper.jpg").answers.as_deref().unwrap())
+        .expect("readable")
+        .covers_current(),
+      "and the answer it wrote covers the questions, so no run asks again"
     );
   }
 
@@ -3674,9 +4448,9 @@ mod tests {
     );
   }
 
-  /// Retrying one of those is what the error row is for: `--retry-errors` gets the
-  /// photo placed for real once the model answers. Nothing had to be cleaned up
-  /// first, because the failed run left nothing to clean up.
+  /// Retrying one of those is what the error row is for, and it needs no saying: the
+  /// next run asks again and the photo gets placed for real. Nothing had to be
+  /// cleaned up first, because the failed run left nothing to clean up.
   #[test]
   fn a_judge_that_starts_answering_finishes_the_job() {
     let mut sc = Scenario::new();
@@ -3685,7 +4459,7 @@ mod tests {
     assert_eq!(sc.run(&cfg, OFF).unwrap().errors, 1);
 
     sc.say("a.jpg", KEEP);
-    let retried = sc.run(&cfg, RETRYING).unwrap();
+    let retried = sc.run(&cfg, OFF).unwrap();
     assert_eq!(retried.placed, 1);
     assert_eq!(sc.landed_in("a.jpg"), "final");
     assert_eq!(
@@ -3695,8 +4469,321 @@ mod tests {
     );
   }
 
-  /// A photo the model refuses to answer about is retried on the next run, and
-  /// nothing is written for it meanwhile — the two halves of the same promise. A
+  /// A model that answers nothing is not a library full of failures; it is an
+  /// endpoint that is not there, and the run should find that out in eight photos
+  /// rather than thirty thousand.
+  ///
+  /// What the stop is for is the queue it never walks. One photo costs three
+  /// attempts and the sleeps between them, and since a failed row is now retried on
+  /// every run, an unattended ingest against a wrong `[model].url` is days of
+  /// requests producing nothing — and the same days again tomorrow.
+  #[test]
+  fn a_model_that_never_answers_stops_after_eight_photos() {
+    let mut sc = Scenario::new();
+    for n in 1..=10 {
+      sc.photo(&format!("p{n:02}.jpg"), Verdict::Dead);
+    }
+    let cfg = sc.config();
+
+    let run = sc.run(&cfg, OFF).unwrap();
+
+    assert_eq!(
+      run.errors,
+      describe::ABORT_AFTER,
+      "eight photos asked, then the run stopped rather than working through the \
+       library"
+    );
+    assert_eq!(
+      run.stopped,
+      Some(2),
+      "and the two it never started are reported as still owed"
+    );
+    assert_eq!(
+      sc.asked(),
+      describe::ABORT_AFTER,
+      "the number on the rows is the number of requests: it asked about nothing \
+       it did not record"
+    );
+    // Left alone means left alone: not failed, not seen, not a row at all. The
+    // next run against a live server starts them from nothing, which is the whole
+    // reason stopping early is free rather than a run that has to be finished off.
+    for name in ["p01.jpg", "p02.jpg"] {
+      assert!(
+        !has_row(&sc, name),
+        "{name} was never opened, so it has no row claiming it failed"
+      );
+    }
+    for name in ["p03.jpg", "p10.jpg"] {
+      assert_eq!(
+        sc.row(name).status,
+        Status::Error,
+        "{name} was asked"
+      );
+    }
+    assert_eq!(
+      (listing(&sc.fx.f).len(), listing(&sc.fx.x).len()),
+      (0, 0),
+      "and a stopped run leaves no files behind, so there is nothing to tidy \
+       before the next one"
+    );
+  }
+
+  /// A streak that arrives with the queue already drained is not a stop.
+  ///
+  /// Eight photos, every one refused: the streak is real, the endpoint is certainly
+  /// down, and the failures are worth the `errors` they print — but no photo was
+  /// left unstarted, so the sentence explaining how many are still owed and the two
+  /// passes skipped because of it would both describe a hole this run did not make.
+  /// One worker keeps the count exact, which is what makes this a hard assertion
+  /// rather than the arithmetic the four-worker case has to settle for.
+  #[test]
+  fn a_streak_that_ends_the_queue_is_not_a_stop() {
+    let mut sc = Scenario::new();
+    for n in 1..=describe::ABORT_AFTER {
+      sc.photo(&format!("p{n:02}.jpg"), Verdict::Dead);
+    }
+    let cfg = sc.config();
+
+    let run = sc.run(&cfg, OFF).unwrap();
+
+    assert_eq!(
+      run.errors,
+      describe::ABORT_AFTER,
+      "every photo was asked about, and refused"
+    );
+    assert_eq!(
+      sc.asked(),
+      describe::ABORT_AFTER,
+      "the whole queue, because there was nothing else in it"
+    );
+    assert_eq!(
+      run.stopped, None,
+      "and nothing waits for the next run, so nothing says it does"
+    );
+  }
+
+  /// The case a rule that any early success disarms cannot see: a model that
+  /// answers all morning and stops answering at photo nine.
+  ///
+  /// This is why the count is a streak. An endpoint that dies partway through — an
+  /// OOM, a rebooted box, a share that went to sleep under the weights — has
+  /// already succeeded, so "nothing has succeeded" is false for the rest of the run
+  /// and every remaining photo pays three attempts and the sleeps. Since a photo
+  /// essentially cannot refuse this request, eight in a row is about the endpoint no
+  /// matter how well the first hour went.
+  #[test]
+  fn a_model_that_dies_halfway_stops_too() {
+    let mut sc = Scenario::new();
+    // The queue is the walk's sorted list taken from the back, so this is the
+    // first photo handled and the nine below it are the ones that follow.
+    sc.photo("zz-first.jpg", Verdict::Say(KEEP));
+    for n in 1..=9 {
+      sc.photo(&format!("d{n:02}.jpg"), Verdict::Dead);
+    }
+    let cfg = sc.config();
+
+    let run = sc.run(&cfg, OFF).unwrap();
+
+    assert_eq!(
+      run.placed, 1,
+      "the one photo answered before the model went away"
+    );
+    assert_eq!(
+      run.errors,
+      describe::ABORT_AFTER,
+      "and eight in a row after it is the stop, whatever went before"
+    );
+    assert_eq!(
+      run.stopped,
+      Some(1),
+      "the last photo was never opened"
+    );
+    assert_eq!(
+      sc.asked(),
+      describe::ABORT_AFTER + 1,
+      "the keeper plus the eight: the run did not walk the rest of the queue"
+    );
+  }
+
+  /// The other half of the rule, and the one that keeps it honest: failures that
+  /// are *not* consecutive do not add up to a dead endpoint. Every answer resets
+  /// the count, so a run that keeps getting through — even between failures, even
+  /// after more than eight of them in total — finishes its queue.
+  ///
+  /// Written so the two rules disagree: eight failures counted in total, which a
+  /// counter that only counted would have stopped on, and never more than four in a
+  /// row.
+  #[test]
+  fn failures_that_are_not_consecutive_do_not_stop_the_run() {
+    let mut sc = Scenario::new();
+    // Taken from the back, the queue runs p10 … p01, and the keepers sit at p10
+    // and p05: four failures, an answer, four failures.
+    for n in 1..=10 {
+      let verdict = if matches!(n, 5 | 10) {
+        Verdict::Say(KEEP)
+      } else {
+        Verdict::Dead
+      };
+      sc.photo(&format!("p{n:02}.jpg"), verdict);
+    }
+    let cfg = sc.config();
+
+    let run = sc.run(&cfg, OFF).unwrap();
+
+    assert_eq!(
+      run.errors,
+      8,
+      "eight failures — enough to stop a run that counted failures rather than a \
+       streak of them"
+    );
+    assert_eq!(
+      run.stopped, None,
+      "and the run asked about every photo it queued"
+    );
+    assert_eq!(sc.asked(), 10, "all ten, none left behind");
+    assert_eq!(run.placed, 2, "the two that were answered");
+  }
+
+  /// A photo that never reaches a model leaves the count alone, and that is the
+  /// whole difference between this and a tally of the queue.
+  ///
+  /// A queue of refills — every photo re-rendered out of its own row, no request
+  /// sent — is the shape that would fool a rule reading the queue instead of the
+  /// endpoint. Read as successes it would hide a dead server forever; read as
+  /// failures it would stop a run that was asking nothing at all. Neither happens,
+  /// because the count moves only where a photo was actually handed to a model.
+  #[test]
+  fn a_run_that_asks_nothing_never_stops() {
+    let mut sc = Scenario::new();
+    for n in 1..=10 {
+      sc.photo(&format!("p{n:02}.jpg"), Verdict::Say(KEEP));
+    }
+    let cfg = sc.config();
+    sc.run(&cfg, OFF).unwrap();
+
+    // The folders emptied by hand, and the endpoint dead for the run that notices.
+    // Every one of these is owed a JPEG — and a owed JPEG is rendered out of the
+    // row, so this run sends no request whatever.
+    for n in 1..=10 {
+      let name = format!("p{n:02}.jpg");
+      let out = sc.row(&name).out_path.expect("placed");
+      std::fs::remove_file(out).unwrap();
+      sc.die(&name);
+    }
+
+    let run = sc.run(&cfg, OFF).unwrap();
+    assert_eq!(
+      run.placed, 10,
+      "the whole library re-rendered out of its own rows"
+    );
+    assert_eq!(
+      run.errors, 0,
+      "nothing failed, because nothing was asked"
+    );
+    assert_eq!(
+      run.stopped, None,
+      "ten photos with a dead model and no stop: the run asked nothing, so it has \
+       nothing to report about the endpoint"
+    );
+    assert_eq!(
+      sc.asked(),
+      10,
+      "the ten photos of the first run, and none of the second"
+    );
+  }
+
+  /// The shared count is *shared*, which is the only thing a multi-worker scenario
+  /// can prove and the one thing a single-worker one never can.
+  ///
+  /// Ten photos and four workers: a counter that each worker kept for itself would
+  /// want eight failures apiece — thirty-two asks, more photos than a scenario can
+  /// hold, since the fixture's distinct images top out at ten — so a per-thread
+  /// version of this rule would walk all ten and never stop. What a shared counter
+  /// makes observable is that the run asks about *fewer* than ten, and that is the
+  /// only consequence the fixture can show: the queue is barely longer than
+  /// `ABORT_AFTER + workers`, so the bound on the overshoot and the number of photos
+  /// available are nearly the same number.
+  ///
+  /// Hence arithmetic rather than a fixed count. A worker can stand between its check
+  /// and its pop at the moment the eighth failure lands, so the photos left unstarted
+  /// are 0, 1 or 2 by timing; what may not move is that the reported stop and that
+  /// leftover are the same fact, and that eight failures is what it took.
+  #[test]
+  fn the_stopped_count_is_shared_across_workers() {
+    let mut sc = Scenario::new();
+    for n in 1..=10 {
+      sc.photo(&format!("p{n:02}.jpg"), Verdict::Dead);
+    }
+    let mut cfg = sc.config();
+    cfg.workers.count = Some(4);
+
+    let run = sc.run(&cfg, OFF).unwrap();
+
+    assert_eq!(
+      sc.asked(),
+      run.errors,
+      "every ask failed, so the two counts are the same number"
+    );
+    assert!(
+      run.errors >= describe::ABORT_AFTER,
+      "eight in a row is what it takes: {}",
+      run.errors
+    );
+    assert!(
+      run.errors <= describe::ABORT_AFTER + 3,
+      "and at most one more photo per worker: {}",
+      run.errors
+    );
+    // Four workers with ten photos: every one of them can be in flight before the
+    // eighth failure lands, and a run that asked about the whole queue finished, so
+    // it reports no stop at all. See the note on [`Summary::stopped`].
+    let left = 10usize - run.errors;
+    assert_eq!(
+      run.stopped,
+      (left > 0).then_some(left),
+      "a stop is reported exactly when the streak left photos unstarted"
+    );
+  }
+
+  /// The line a stopped run leaves under its summary, and the fact that only a
+  /// stopped run leaves one.
+  ///
+  /// `main` prints this behind an `if let` and exits non-zero on the same `Option`,
+  /// so nothing else in the suite touches the wording — and the wording is the whole
+  /// interface for the rule: how many photos are still owed, which keys to go and
+  /// check, and what else was skipped along with them. A run that stopped and said
+  /// something vague is a run whose operator reads the log for a clue it already had.
+  #[test]
+  fn a_stopped_run_names_the_count_and_the_key() {
+    let line = Summary {
+      stopped: Some(34096),
+      ..Default::default()
+    }
+    .stopped_line()
+    .expect("a stopped run");
+    assert!(
+      line.contains(&format!(
+        "{} photos in a row",
+        describe::ABORT_AFTER
+      )),
+      "{line}"
+    );
+    // The number that is still owed, which is the reason to run it again.
+    assert!(line.contains("34096"), "{line}");
+    // Both keys, because either one on its own is a server that answers nothing:
+    // the address is what answers, the name is what it answers to.
+    assert!(line.contains("[model].url"), "{line}");
+    assert!(line.contains("[model].name"), "{line}");
+    // And the two passes skipped with it, so a library that is still uncaptioned
+    // tomorrow is not a second mystery to chase.
+    assert!(line.contains("captions"), "{line}");
+    assert!(line.contains("session names"), "{line}");
+
+    // Every other run says nothing: an ordinary run's last line is its summary.
+    assert_eq!(Summary::default().stopped_line(), None);
+  }
+
+  /// A photo the model refuses to answer about is retried on the next run, and  /// nothing is written for it meanwhile — the two halves of the same promise. A
   /// failure used to leave a converted JPEG in a third folder, which gave the
   /// library a file whose status could not be read off the folders, and meant a
   /// person who deleted it to tidy up had destroyed the only evidence there was.
@@ -3713,10 +4800,9 @@ mod tests {
     assert_eq!(listing(&sc.fx.f).len(), 1);
     assert_eq!(sc.asked(), 2, "the keeper and the refusal");
 
-    // The refusal is still a to-do item. `--retry-errors` is still the flag that
-    // says so — step 7 takes it away and makes an error row simply live — but
-    // either way the retry asks again and still writes nothing.
-    let again = sc.run(&cfg, RETRYING).unwrap();
+    // The refusal is still a to-do item, and there is no flag about it: a failed
+    // target is a missing target. The retry asks again and still writes nothing.
+    let again = sc.run(&cfg, OFF).unwrap();
     assert_eq!(again.errors, 1, "asked again, and failed again");
     assert_eq!(
       again.todo, 1,
@@ -3734,11 +4820,11 @@ mod tests {
     );
   }
 
-  /// The answers are written into the JPEG as well as the row, and `--re-ask`
-  /// moves both. That is the whole point of the packet: it is what `rebuild` reads
-  /// back when the manifest is gone, so a stale packet is a stale library.
+  /// The answers are written into the JPEG as well as the row, and a re-ask moves
+  /// both. That is the whole point of the packet: it is what `rebuild` reads back
+  /// when the manifest is gone, so a stale packet is a stale library.
   #[test]
-  fn answers_reach_the_jpeg_and_re_ask_overwrites_them() {
+  fn answers_reach_the_jpeg_and_a_re_ask_moves_them() {
     let mut sc = Scenario::new();
     sc.photo("a.jpg", Verdict::Say(KEEP));
     let cfg = sc.config();
@@ -3765,20 +4851,33 @@ mod tests {
     let again = sc.run(&cfg, OFF).unwrap();
     assert_eq!(
       again.todo, 0,
-      "a decided photo is not reopened by an ordinary run"
+      "a decided photo is not reopened by an ordinary run, however the model's mind \
+       would have changed"
     );
 
-    let asked = sc.run(&cfg, RE_ASKING).unwrap();
+    // What does reopen it is a row whose answers predate the questions — the shape a
+    // build that asked a different set leaves behind.
+    let m = Manifest::open(&sc.fx.db).unwrap();
+    let mut stale = sc.row("a.jpg");
+    stale.answers = Some("{\"portrait\":0.9}".into());
+    m.upsert(&stale).unwrap();
+    drop(m);
+    let asked = sc.run(&cfg, OFF).unwrap();
     assert_eq!(
       asked.todo, 1,
-      "--re-ask is how a changed answer reaches a library"
+      "a question nobody answered is what sends a keeper back"
     );
     assert_eq!(sc.landed_in("a.jpg"), "exclude");
     let second = packet(&sc);
-    assert!(second.contains("blur"), "{second}");
+    // The answers it wrote are overwritten, not appended to: `portrait` is still a
+    // key, because a complete answer answers every question, but the number it
+    // carries is the new one. Asserted by the absence of the old verdict rather than
+    // the presence of the new spelling, which would tie the test to whichever key
+    // happens to sort last.
+    assert!(second.contains("\"blur\":0.95"), "{second}");
     assert!(
-      !second.contains("portrait"),
-      "the answers it wrote are overwritten, not appended to: {second}"
+      !second.contains("\"portrait\":0.9"),
+      "the stale verdict is gone, not kept beside the fresh one: {second}"
     );
     assert_eq!(
       second,
@@ -3802,6 +4901,7 @@ mod tests {
     sc.photo("blur.jpg", Verdict::Say(BLUR));
     let mut cfg = sc.config();
     cfg.describe.workers = 1;
+    cfg.describe.enabled = true;
 
     let writer = FakeWriter::new(|_, prompt| {
       let jpeg = prompt.jpeg().expect(
@@ -3810,15 +4910,7 @@ mod tests {
       let mode = mode_of(jpeg);
       Ok(format!("ALT: caption number {mode}\nLANDMARK: none"))
     });
-    sc.judged(
-      &cfg,
-      Options {
-        captions: Captions::Missing,
-        ..OFF
-      },
-      Some(&writer),
-    )
-    .unwrap();
+    sc.judged(&cfg, OFF, Some(&writer)).unwrap();
 
     let keeper = sc.row("keeper.jpg");
     assert_eq!(
@@ -3840,7 +4932,7 @@ mod tests {
       "the decision the caption was written on top of is still in the file"
     );
 
-    // And on the row, which is what the next `--describe` resumes from — the
+    // And on the row, which is what the next caption pass resumes from — the
     // column is the marker, so a pass that wrote the file and not the row would
     // show up here as a keeper still waiting to be described. Landmarks are a
     // column rather than a packet field, and the prompt's `none` is a decline and
@@ -3881,6 +4973,7 @@ mod tests {
     cfg.occasions.min_photos = 2;
     cfg.occasions.name = true;
     cfg.describe.workers = 1;
+    cfg.describe.enabled = true;
 
     let briefs = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = briefs.clone();
@@ -3895,15 +4988,7 @@ mod tests {
           Ok("NAME: two keepers, same afternoon".into())
         }
       });
-    sc.judged(
-      &cfg,
-      Options {
-        captions: Captions::Missing,
-        ..OFF
-      },
-      Some(&writer),
-    )
-    .unwrap();
+    sc.judged(&cfg, OFF, Some(&writer)).unwrap();
 
     assert_eq!(
       writer.asked(),
@@ -4000,15 +5085,7 @@ mod tests {
     std::fs::create_dir_all(&x).unwrap();
 
     // Dry run touches nothing.
-    let dry = run(
-      &cfg,
-      Options {
-        dry_run: true,
-        ..OFF
-      },
-      &db,
-    )
-    .unwrap();
+    let dry = run(&cfg, DRY, &db).unwrap();
     assert_eq!(dry.scanned, 3);
     assert_eq!(dry.todo, 3);
     assert_eq!(dry.placed, 0);
@@ -4312,9 +5389,8 @@ mod tests {
     // The reason survives, because `stats` reads it off the row.
     assert_eq!(m.failures().unwrap().len(), 1);
 
-    // The next run asks again — under `--retry-errors`, which is still the flag
-    // that says so — and this time places it.
-    let retried = keep_everything(&cfg, RETRYING, &fx.db).unwrap();
+    // The next run asks again — there is no flag about it — and this time places it.
+    let retried = keep_everything(&cfg, OFF, &fx.db).unwrap();
     assert_eq!(retried.placed, 1);
     assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 1);
   }
@@ -4350,6 +5426,21 @@ mod tests {
     fx.s.join(name).to_string_lossy().into_owned()
   }
 
+  /// Pretend this photo was answered by an older build: the row keeps everything
+  /// except its probabilities, which go back to the sparse shape a smaller question
+  /// set left.
+  ///
+  /// A decided photo reaching the model is what `--re-ask` used to arrange on
+  /// demand, and the only thing that does it now is a gap between the answers on the
+  /// row and the questions in this build — so every test that wants a placed photo
+  /// asked about again needs this rather than a flag.
+  fn asked_under_an_older_set(fx: &Fixture, name: &str) {
+    let m = Manifest::open(&fx.db).unwrap();
+    let mut row = m.get(&key(fx, name)).unwrap().expect("row");
+    row.answers = Some("{\"blur\":0.01}".into());
+    m.upsert(&row).unwrap();
+  }
+
   /// Move a file's clock without touching its bytes: what a restore that preserved
   /// nothing, a `cp` without `-p`, or a share that re-exported a folder leaves behind.
   fn touch(path: &Path, secs: u64) {
@@ -4366,8 +5457,8 @@ mod tests {
   ///
   /// The whole of the plan's cheapness claim, and the one that would be silently lost
   /// by a rule that fired on `Work` as well as on `Cache` — which is also why
-  /// `--re-ask` still re-encodes: an operator who asked for a new decision is not
-  /// answered by a matching hash.
+  /// `Cause::Reask` is the one cause that ignores a matching hash: when it is the
+  /// *record* that is in doubt, an answer for the old question set is no answer.
   #[test]
   fn touching_a_source_re_keys_it_rather_than_re_encoding_it() {
     let fx = Fixture::new("touched");
@@ -4471,7 +5562,8 @@ mod tests {
   /// photo was filed `dup_exact` of it, `mark_gone` then retired that row — and the
   /// JPEG in the output folder was left owned by a `gone` row: missing from `stats`,
   /// `occasions` and `grep`, visible in a rebuild only as a file nobody claims, and
-  /// unrecoverable with `--re-ask` because a duplicate row is terminal.
+  /// out of reach of every later run — a duplicate row is terminal, so nothing would
+  /// have asked about it again.
   #[test]
   fn a_renamed_parent_directory_renames_the_row() {
     let fx = Fixture::new("renamed");
@@ -4581,9 +5673,11 @@ mod tests {
   ///
   /// Reaching that shape is now a matter of deleting a JPEG, which is what the
   /// second half of this test is for as well: a folder's row with no file is a row
-  /// owed one, and the run that finds it re-renders it rather than asking anybody. The
-  /// `--re-ask` here is what turns it into a *failure* with no file, the other shape
-  /// of the same hole — and note that even that row follows its source.
+  /// owed one, and the run that finds it re-renders it rather than asking anybody. So
+  /// the row is put back into the shape an older question set left too — the one thing
+  /// that sends it to a model — and with that model unreachable it becomes a
+  /// *failure* with no file, the other shape of the same hole. Note that even that row
+  /// follows its source.
   ///
   /// The rename is not the whole answer here: the photo has no file and must get one.
   /// So the row moves, keeps what it knows, and the pass carries on.
@@ -4607,13 +5701,16 @@ mod tests {
       .sha256
       .expect("a placed photo has a sha");
 
-    // A hand deletes the JPEG and the model is unreachable *while being asked
-    // again*: an ordinary run would simply re-render the row's own answer and never
-    // reach the model at all. The row is now an `error` with no file to show for
-    // itself, which is the shape that used to be left where its source was.
+    // A hand deletes the JPEG and the model is unreachable *while the photo is being
+    // asked about again*: an ordinary run re-renders the row's own answer and never
+    // reaches a model at all, which is what a stored answer is for. So the row is put
+    // back into the shape an older question set left, and that is what sends it back.
+    // The row is now an `error` with no file to show for itself, which is the shape
+    // that used to be left where its source was.
+    asked_under_an_older_set(&fx, "example-event-a/a.jpg");
     std::fs::remove_file(&out).unwrap();
     cfg.model.url = Some("http://127.0.0.1:1".into());
-    let failed = run(&cfg, RE_ASKING, &fx.db).unwrap();
+    let failed = run(&cfg, OFF, &fx.db).unwrap();
     assert_eq!(failed.errors, 1);
     let row = Manifest::open(&fx.db)
       .unwrap()
@@ -5289,15 +6386,15 @@ mod tests {
     );
   }
 
-  /// The other shape of a failure, and the one with a file to disagree with: a
-  /// `--re-ask` that could not reach the model leaves the JPEG a previous run placed
-  /// standing in `final/` under a row that calls the photo unfinished.
+  /// The other shape of a failure, and the one with a file to disagree with: a run
+  /// that re-asks a placed photo and cannot reach the model leaves the JPEG a previous
+  /// run placed standing in `final/` under a row that calls the photo unfinished.
   ///
   /// Both halves are the design — a transient failure must not cost a photo, and a
   /// run that failed to ask must not re-decide one — so the read settles nothing
   /// here. What it may not do is report *agreement*: `ls final/` says keeper, the row
   /// says failure, and that pair is exactly the sentence the report exists to read
-  /// out. An ordinary run walks past it, which is why the remedy names the flag.
+  /// out.
   #[test]
   fn a_failed_re_ask_reports_the_file_its_row_left_behind() {
     let fx = Fixture::new("read-unfiled");
@@ -5306,8 +6403,9 @@ mod tests {
     kept(&cfg, &fx.db).unwrap();
     let out = PathBuf::from(out_path_of(&fx, "a.jpg"));
 
+    asked_under_an_older_set(&fx, "a.jpg");
     cfg.model.url = Some("http://127.0.0.1:1".into());
-    let failed = run(&cfg, RE_ASKING, &fx.db).unwrap();
+    let failed = run(&cfg, OFF, &fx.db).unwrap();
     assert_eq!(failed.errors, 1);
     let row = Manifest::open(&fx.db)
       .unwrap()
@@ -5339,10 +6437,9 @@ mod tests {
       "and not a disagreement either — the file and the row agree about the photo"
     );
 
-    // The remedy the printed line names, and the only one: asking again settles the
-    // row without moving the photo.
-    let settled =
-      keep_everything(&fx.config(), RETRYING, &fx.db).unwrap();
+    // The remedy, and the only one: the next run asks again about the failed row and
+    // settles it without moving the photo.
+    let settled = keep_everything(&fx.config(), OFF, &fx.db).unwrap();
     assert_eq!(settled.placed, 1);
     assert!(reported(&fx.config(), &fx.db).is_settled());
   }
@@ -5909,7 +7006,7 @@ mod tests {
         .unwrap();
     }
 
-    let outcome = run(&fx.config(), PRICING_DESCRIBING, &fx.db);
+    let outcome = run(&fx.config(), DRY, &fx.db);
     // Restored before the assert, so a failed assert does not leave a folder
     // `TempDir` cannot delete behind for the next test run to trip over.
     for dir in sealed {

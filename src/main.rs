@@ -20,7 +20,6 @@ mod walk;
 
 use manifest::Manifest;
 use model::{Http, Writer};
-use pipeline::Captions;
 
 #[derive(Parser)]
 #[command(
@@ -70,25 +69,6 @@ enum Cmd {
     /// Worker threads (default: one per CPU)
     #[arg(long)]
     workers: Option<usize>,
-    /// Re-process files that errored on a previous run
-    #[arg(long)]
-    retry_errors: bool,
-    /// Ask the model again about photos it already decided, and overwrite what
-    /// it said. This is how a new question set, or a retuned threshold, reaches
-    /// a library that was ingested under the old one.
-    #[arg(long)]
-    re_ask: bool,
-    /// Write alt text for the keepers afterwards, with the description model
-    /// (`[describe].url`). Keepers only, and only the ones never asked: the
-    /// `alt` column is its own resume marker, so this is both the first pass over
-    /// a library and the one that continues it after a kill.
-    #[arg(long)]
-    describe: bool,
-    /// Describe every keeper, including ones already described. This is how a
-    /// changed prompt reaches a library captioned under the old one; it re-pays
-    /// for every caption, so it wants a reason.
-    #[arg(long)]
-    re_describe: bool,
     /// Report what would be processed without touching anything. The one run
     /// that gets by without `[model].url`: it asks nothing of anybody
     #[arg(long)]
@@ -187,10 +167,6 @@ fn main() -> Result<()> {
       model,
       identity,
       workers,
-      retry_errors,
-      re_ask,
-      describe,
-      re_describe,
       dry_run,
     } => {
       let mut cfg = load_cfg(cli.config.as_deref())?;
@@ -230,26 +206,8 @@ fn main() -> Result<()> {
         cfg.workers.count = workers;
       }
       let state = config::state_path()?;
-      // `--re-describe` implies `--describe`: alone it cannot mean anything else,
-      // and requiring both flags would only mean that the one left out decides
-      // whether a whole library is re-captioned or not.
-      let captions = if re_describe {
-        Captions::All
-      } else if describe {
-        Captions::Missing
-      } else {
-        Captions::Off
-      };
-      let s = pipeline::run(
-        &cfg,
-        pipeline::Options {
-          retry_errors,
-          re_ask,
-          captions,
-          dry_run,
-        },
-        &state,
-      )?;
+      let s =
+        pipeline::run(&cfg, pipeline::Options { dry_run }, &state)?;
       if !dry_run {
         println!("{}", s.line());
         // The cascade's own numbers, and only when it moved something: a renamed
@@ -275,6 +233,16 @@ fn main() -> Result<()> {
              rebuild --dry-run` reads every packet and lists them",
             left.len()
           );
+        }
+        // Last of the lines, so the thing to *do* is the last thing on the screen,
+        // and a non-zero exit so a nightly ingest says so to whatever is watching it
+        // rather than to whoever reads the log tomorrow — the same reasoning
+        // `rebuild --dry-run` uses about findings: a run that did not do its job does
+        // not report success. Nothing is lost by stopping: the photos left in the
+        // queue were never opened, so the next run starts them from nothing.
+        if let Some(line) = s.stopped_line() {
+          println!("{line}");
+          std::process::exit(1);
         }
       }
     }
@@ -340,7 +308,7 @@ fn main() -> Result<()> {
       if s.by_category.is_empty() {
         println!(
           "categories: none yet — nothing here has been asked the current \
-           questions (`ingest --re-ask` asks a library that is already placed)"
+           questions (`ingest` asks a library whose stored answers predate them)"
         );
       } else {
         println!("categories: {}", fmt(&s.by_category));
@@ -388,9 +356,9 @@ fn main() -> Result<()> {
           );
         }
       }
-      // Only once the pass has started. Before `--describe` has ever run, `0 of
-      // 33480` would read like a broken run rather than like a step nobody has
-      // taken yet, and `--describe` is opt-in because of what it costs.
+      // Only once the pass has started. Before `[describe].enabled` has ever run,
+      // `0 of 33480` would read like a broken run rather than like a step nobody
+      // has taken yet, and that section is off by default because of what it costs.
       let captions = m.caption_counts()?;
       if captions.described > 0 {
         println!(
@@ -589,7 +557,7 @@ fn main() -> Result<()> {
           counts.keepers
         );
         println!(
-          "`photo-collect ingest --describe` writes it, with the model in \
+          "`[describe].enabled = true` writes it, with the model in \
            [describe].url"
         );
         return Ok(());
