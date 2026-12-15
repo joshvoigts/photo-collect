@@ -1,7 +1,6 @@
 # photo-collect — plan: the seams
 
-> **Shipped — all five steps, and retired here.** No plan is in progress; a new one
-> starts at `PLAN.md` in the repository root when there is something to plan.
+> **Shipped — all five steps, and retired here.** The plan that followed is `plan-v5.md`.
 > What this record is for: why the two models are reached through `Judge` and `Writer`
 > rather than a live `ureq::Agent`, why the stripping that keeps provenance off the
 > wire lives in `Prompt`'s constructor instead of in two request builders that had to

@@ -361,5 +361,4 @@ A format this build can't decode is recorded as `unsupported` and skipped, count
 ## Documentation
 
 - [docs/design.md](docs/design.md) — why it works this way. The reasoning behind every choice above, including the ones that look like quirks.
-- [PLAN.md](PLAN.md) — the plan in progress: two folders, and a manifest that is only a cache.
-- `docs/plan-v1.md` … `docs/plan-v4.md` — the retired records of the four phases before it. When a document and the code disagree, the code is right.
+- `docs/plan-v1.md` … `docs/plan-v5.md` — the retired records of the five phases the tool has gone through. `plan-v5.md` is the one that ended at two folders and a manifest that is only a cache; nothing is in progress, and a new plan starts at `PLAN.md` in the repository root when there is something to plan. When a document and the code disagree, the code is right.
