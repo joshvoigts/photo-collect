@@ -84,7 +84,14 @@ const T_LONG: u16 = 4;
 const TAG_IMAGE_DESCRIPTION: u16 = 0x010E;
 const TAG_SOFTWARE: u16 = 0x0131;
 const TAG_EXIF_IFD: u16 = 0x8769;
-const TAG_EXIF_VERSION: u16 = 0x8825;
+// `ExifVersion` is `0x9000`. It is not `0x8825`, which is `GPSInfo`: a pointer to
+// the GPS sub-IFD, and an IFD0 tag besides. Writing four ASCII bytes under that
+// number tells a reader to go and read an IFD `0x30323332` — some 800 MB — past
+// the end of the file, and a pointer is the one wrong tag a reader cannot shrug
+// off and keep the rest. Nothing in this tool reads this tag back, which is
+// exactly how a wrong number here goes unnoticed from inside: the standard tags
+// are written for readers that are *not* this one.
+const TAG_EXIF_VERSION: u16 = 0x9000;
 const TAG_DATETIME_ORIGINAL: u16 = 0x9003;
 const TAG_DATETIME_DIGITIZED: u16 = 0x9004;
 const TAG_USER_COMMENT: u16 = 0x9286;
@@ -2204,6 +2211,60 @@ mod tests {
       .is_none());
   }
 
+  /// The one kind of wrong tag a reader cannot shrug off and keep the rest is a
+  /// tag whose value is an offset: it is told where to go, and it goes.
+  ///
+  /// `0x8825` is `GPSInfo`, and `ExifVersion` was written under that number here
+  /// until it was fixed — four ASCII bytes where a LONG offset belongs, which a
+  /// reader that reached them would follow some 800 MB past the end of the file.
+  /// Nothing in this tool reads the tag back, so the assertion is deliberately
+  /// not about `ExifVersion`: IFD0 holds exactly the tags we mean, including the
+  /// one pointer that is real, and the SubIFD holds exactly the tags we write. A
+  /// tag parked in either IFD fails this whatever its number, which is the class
+  /// the test above only covers for the two IFDs' *named* tags.
+  #[test]
+  fn a_stamped_block_holds_no_pointer_to_an_ifd_that_is_not_there() {
+    use exif::{Context, In, Reader, Tag};
+
+    let ifds = ifd_tags(&prov().to_exif().unwrap().tiff);
+    assert_eq!(
+      ifds[0],
+      [TAG_IMAGE_DESCRIPTION, TAG_SOFTWARE, TAG_EXIF_IFD],
+      "IFD0: the description, who wrote the bytes, and the one real sub-IFD \
+       pointer"
+    );
+    assert_eq!(
+      ifds[1],
+      [
+        TAG_EXIF_VERSION,
+        TAG_DATETIME_ORIGINAL,
+        TAG_DATETIME_DIGITIZED,
+        TAG_USER_COMMENT
+      ],
+      "the Exif SubIFD, and nothing else"
+    );
+
+    // Spelled out, because it is the finding the two sets above are there to
+    // prevent. We write no GPS IFD, so nothing may claim to point at one.
+    assert!(
+      !ifds[0].contains(&0x8825) && !ifds[1].contains(&0x8825),
+      "`GPSInfo` means 'go and read the GPS IFD'"
+    );
+
+    // And read the way some other tool reads it, since being readable by a
+    // reader that has never heard of this one is the reason the standard tags
+    // exist at all.
+    let stamped = stamp_of(&prov(), &real_jpeg(48));
+    let parsed = Reader::new()
+      .read_from_container(&mut Cursor::new(&stamped))
+      .unwrap();
+    let version = parsed
+      .get_field(Tag(Context::Exif, TAG_EXIF_VERSION), In::PRIMARY)
+      .expect("`ExifVersion` is an Exif SubIFD tag, at 0x9000");
+    assert_eq!(version.tag.context(), Context::Exif);
+    assert_eq!(text_of(&version.value), "0232");
+  }
+
   /// A `UserComment` typed ASCII is prose, and prose is not a packet: the declared
   /// type is what picks the parser, so typing it ASCII would have failed the
   /// non-ASCII path in our own reader first.
@@ -2244,6 +2305,32 @@ mod tests {
 
   fn exif_packets(jpeg: &[u8]) -> usize {
     header(jpeg).unwrap().0.iter().filter(|s| s.is_exif).count()
+  }
+
+  /// The tags of IFD0 and of the Exif SubIFD, read straight out of the block
+  /// `tiff` writes rather than through a library — an entry a reader would not
+  /// think to name still has to be counted, which is the whole point.
+  fn ifd_tags(block: &[u8]) -> Vec<Vec<u16>> {
+    let be16 =
+      |o: usize| u16::from_be_bytes([block[o], block[o + 1]]);
+    let be32 = |o: usize| {
+      u32::from_be_bytes([
+        block[o],
+        block[o + 1],
+        block[o + 2],
+        block[o + 3],
+      ])
+    };
+    let tags_at = |at: usize| -> Vec<u16> {
+      (0..be16(at) as usize)
+        .map(|i| be16(at + 2 + 12 * i))
+        .collect()
+    };
+    let pointer = (0..be16(8) as usize)
+      .map(|i| 10 + 12 * i)
+      .find(|entry| be16(*entry) == TAG_EXIF_IFD)
+      .expect("`tiff` writes a SubIFD pointer into IFD0");
+    vec![tags_at(8), tags_at(be32(pointer + 8) as usize)]
   }
 
   /// The byte position of the Exif SubIFD's next-IFD offset, found by following
