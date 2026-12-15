@@ -198,7 +198,7 @@ impl Http {
 
   /// The writing model, if this run needs one — or the reason it cannot have it.
   ///
-  /// Two settings ask for a model that can generate: `--describe`, and
+  /// Two settings ask for a model that can generate: `[describe].enabled`, and
   /// `[occasions].name`. Both are opt-in precisely because of what they cost, and
   /// neither works with `[model].url`, which is a d1-2B that reads probabilities and
   /// has no generative head to answer with. So the check is one function called by

@@ -75,9 +75,12 @@ const KEY: &str = "dup";
 /// Nothing on the write side has to tell the marker from a name — the compare that
 /// saves the write is over whole lists, marker included. Whatever reads a cluster
 /// back does, and cannot be confused: a name always leads with sixty-four hex
-/// digits of sha, because a source with no sha is not nameable at all. Step 6's
-/// cascade, which will match sources against the lists in files it already has, is
-/// the reader that has to remember that.
+/// digits of sha, because a source with no sha is not nameable at all.
+///
+/// There is exactly one such reader today — [`crate::rebuild`]'s duplicate pass,
+/// through [`parse_name`], which is the function that skips the marker — and any
+/// future one that matches a source against these lines has to skip it the same
+/// way. That is why the skip lives in the parser rather than at the call site.
 fn more(count: usize) -> String {
   format!("+{count} more")
 }

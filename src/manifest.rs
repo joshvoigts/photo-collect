@@ -23,12 +23,14 @@ use std::sync::{Mutex, MutexGuard};
 /// Everything README says about terminality is a rule this makes the compiler
 /// and [`crate::pipeline::cause`] answer for.
 ///
-/// One value in the wild is spelled none of these ways: `rejected`, what
-/// `excluded` was called while only a human could reach it. There is no migration
-/// for it: `Manifest::open` runs this build's schema and nothing else, so a library
-/// holding it is a `rebuild` finding, not a row to repair in place.
-/// A library holding any *other* such value is reported, by
-/// [`Manifest::unreadable_rows`].
+/// One value a database *could* hold is spelled none of these ways: `rejected`,
+/// the name `excluded` carried in an earlier design, when only a human could reach
+/// that folder. Nothing this build writes spells it, and there is no migration for
+/// it — `Manifest::open` runs this build's schema and nothing else — so a library
+/// holding it, or holding any other word outside these seven, is a `rebuild`
+/// finding rather than a row to repair in place. [`Manifest::unreadable_rows`] is
+/// that report, and `Status::ALL` is the vocabulary it checks against, so the list
+/// here cannot fall behind the type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Status {
   /// In the library: its file is standing in `final/`. The only status that
@@ -650,11 +652,11 @@ impl Manifest {
 
   /// Write a `status` the type has no name for.
   ///
-  /// Test-only on purpose: after this step there is no way left to *put* such a
-  /// value in through the API, which is the point, and the test that asks what
-  /// happens to one still has to be able to make one. It stands in for the three
-  /// ways a library really acquires it — a row written by a build since retired,
-  /// a hand in `sqlite3`, and a column that has rotted.
+  /// Test-only on purpose: every writer here takes a [`Status`], so there is no way
+  /// left to *put* such a value in through the API at all — which is the point, and
+  /// leaves the test that asks what happens to one with no way to make one. It stands
+  /// in for the three ways a library really acquires it: a row written by a build
+  /// since retired, a hand in `sqlite3`, and a column that has rotted.
   #[cfg(test)]
   pub(crate) fn set_raw_status(&self, src_path: &str, status: &str) {
     let conn = self.conn();

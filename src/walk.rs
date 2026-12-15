@@ -12,9 +12,12 @@ pub struct Found {
 #[derive(Default)]
 pub struct WalkResult {
   pub files: Vec<Found>,
-  /// Directories we could not read, and entries we could not stat. Any entry
-  /// here means the scan is incomplete, and the caller must not trust it for
-  /// deletions.
+  /// Paths the scan could not get past: a directory whose listing failed, and a
+  /// file that was gone by the time it was stat'd. Sorted, and repeated paths
+  /// collapsed — see [`walk_roots`].
+  ///
+  /// Any entry here means the scan is incomplete, and the caller must not trust it
+  /// for deletions.
   pub unreadable: Vec<PathBuf>,
   /// Paths that are not valid UTF-8. The manifest keys rows by a `TEXT`
   /// path, and lossy-convert would let two different files collapse onto one
@@ -22,9 +25,18 @@ pub struct WalkResult {
   pub non_utf8: Vec<PathBuf>,
 }
 
-/// Recursively collect photo files under every root, as one scan. The roots
-/// must not overlap (the caller drops nested ones), and the result is sorted by
-/// path so a multi-root run is as deterministic as a single-root one.
+/// Collect photo files under every root, as one scan. The roots must not overlap
+/// (the caller drops nested ones), and the result is sorted by path so a
+/// multi-root run is as deterministic as a single-root one.
+///
+/// `unreadable` is sorted and deduplicated here rather than inside [`walk`], and
+/// both halves are about the same warning line. A directory whose entries each
+/// fail to stat pushes *itself* once per entry, so one flaky folder on a share is
+/// five hundred unreadable paths and a run that says so; collapsing them is what
+/// keeps that count the number of broken places rather than the number of failed
+/// syscalls. Sorting is the reason the five paths printed under the warning are
+/// the same five next time, which every other listing in this tool already
+/// promises and this one did not.
 pub fn walk_roots(roots: &[PathBuf]) -> WalkResult {
   let mut out = WalkResult::default();
   for root in roots {
@@ -34,10 +46,15 @@ pub fn walk_roots(roots: &[PathBuf]) -> WalkResult {
     out.non_utf8.extend(found.non_utf8);
   }
   out.files.sort_by(|a, b| a.path.cmp(&b.path));
+  // Both lists are small whenever anything is right with the sources, so the
+  // ordering costs nothing on the path that matters — unlike `files`, which is
+  // sorted once here and would otherwise be sorted once per root for nothing.
+  out.unreadable.sort();
+  out.unreadable.dedup();
   out
 }
 
-/// Recursively collect photo files under `root`. Hidden files and directories
+/// Collect photo files under `root`, recursively. Hidden files and directories
 /// are skipped; symlinks are never followed (they can loop, and on network
 /// mounts they usually point somewhere we should not crawl).
 ///
@@ -45,7 +62,10 @@ pub fn walk_roots(roots: &[PathBuf]) -> WalkResult {
 /// ordinary on a network share, and aborting a 75k-photo scan over it would
 /// throw away everything already done; such entries land in `unreadable`, which
 /// also tells the caller to hold off on recording deletions.
-pub fn walk(root: &Path) -> WalkResult {
+///
+/// Not sorted, and unreadable paths are not collapsed: [`walk_roots`] does both
+/// over the whole scan, which is the only order anything reads.
+fn walk(root: &Path) -> WalkResult {
   let mut files = Vec::new();
   let mut unreadable = Vec::new();
   let mut non_utf8 = Vec::new();
@@ -112,7 +132,6 @@ pub fn walk(root: &Path) -> WalkResult {
       }
     }
   }
-  files.sort_by(|a, b| a.path.cmp(&b.path));
   WalkResult {
     files,
     unreadable,
@@ -168,7 +187,7 @@ mod tests {
     )
     .unwrap();
 
-    let res = walk(root);
+    let res = walk_roots(std::slice::from_ref(root));
     assert!(res.unreadable.is_empty());
     let names: Vec<String> = res
       .files
@@ -195,9 +214,46 @@ mod tests {
   #[test]
   fn missing_root_is_unreadable_not_empty() {
     let dir = TempDir::new("walk-missing");
-    let res = walk(&dir.0.join("nope"));
+    let res = walk_roots(&[dir.0.join("nope")]);
     assert!(res.files.is_empty());
     assert_eq!(res.unreadable.len(), 1);
+  }
+
+  /// `walk_roots`' contract on `unreadable`: sorted, and one entry per path.
+  ///
+  /// The shape this is for — one folder whose 500 entries each fail to stat, pushing
+  /// *the folder itself* 500 times — needs a share that blinks mid-listing, which no
+  /// test can arrange on demand. What is checkable here is the guarantee the warning
+  /// line is written against, and it is checked at both ends: the same unreadable
+  /// path never appears twice, and the order does not depend on the order the roots
+  /// were handed in. The count in `pipeline`'s warning and the five paths printed
+  /// under it are both read off this list.
+  #[test]
+  fn unreadable_paths_are_sorted_and_collapsed() {
+    let dir = TempDir::new("walk-unreadable");
+    let a = dir.0.join("a-missing");
+    let b = dir.0.join("b-missing");
+
+    let res = walk_roots(&[a.clone(), b.clone()]);
+    assert_eq!(
+      res.unreadable,
+      vec![a.clone(), b.clone()],
+      "both broken places, in path order"
+    );
+
+    let res = walk_roots(&[b.clone(), a.clone()]);
+    assert_eq!(
+      res.unreadable,
+      vec![a.clone(), b.clone()],
+      "the same list, because the roots came in the other order"
+    );
+
+    let res = walk_roots(&[a.clone(), a.clone()]);
+    assert_eq!(
+      res.unreadable,
+      vec![a],
+      "and one entry per path, however many roots reach it"
+    );
   }
 
   /// A path we cannot losslessly turn into a string would collide with
@@ -215,7 +271,7 @@ mod tests {
     let weird = dir.0.join(OsStr::from_bytes(b"caf\xe9.jpg"));
     std::fs::write(&weird, b"xx").unwrap();
 
-    let res = walk(&dir.0);
+    let res = walk_roots(&[dir.0.clone()]);
     assert!(res.unreadable.is_empty());
     assert_eq!(res.non_utf8, vec![weird]);
     let names: Vec<String> = res

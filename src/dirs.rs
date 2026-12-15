@@ -155,6 +155,17 @@ impl Dirs {
   /// has no canonical form until it exists, and writing `/var/...` where a
   /// later run writes `/private/var/...` would stop matching on macOS.
   /// `.part` files from a killed run are cleared at the same time.
+  ///
+  /// **This runs before [`Dirs::probe_writable`], and the first run is why.**
+  /// [`Dirs::resolve`] creates nothing on purpose — a report must not change the
+  /// library it is reporting on — so before this has run the folders may simply not
+  /// exist. Probing one that does not exist is `File::create` failing with
+  /// `NotFound`, which the probe can only report as *cannot be written to*: the
+  /// sentence is true of the write that was attempted and useless as advice, because
+  /// the answer to a folder that is not there is to make it. Creating first costs a
+  /// run nothing it was not already paying — every folder in a library that has been
+  /// ingested once already exists — and it leaves the probe asking only the question
+  /// it can actually answer, which is whether the folder will receive bytes.
   pub(crate) fn prepare(&self) -> Result<Self> {
     for dir in self.present() {
       std::fs::create_dir_all(dir)
@@ -182,7 +193,8 @@ impl Dirs {
   /// succeeds against a folder that exists and cannot be written to, which is
   /// exactly the shape of a read-only mount point.
   ///
-  /// **Called at the front of a run, before the manifest is opened**, because the
+  /// **Called at the front of a run, straight after [`Dirs::prepare`] and before the
+  /// manifest is opened**, because the
   /// expensive thing a run spends is model calls, and a destination that cannot
   /// receive them should be discovered in the first second rather than the last.
   /// A run that discovers it later does not lose the photos — every one is retried,
@@ -247,9 +259,15 @@ impl Dirs {
   /// A name really can be in both — a hand drags a keeper into `exclude/` and a
   /// stale copy survives where the run left it — and then the answer is the
   /// exclusion, because a veto is the deliberate act of the two and the file left in
-  /// `final/` is the one that did not move. That is a rule, so it is written here
-  /// once, for [`Dirs::jpegs`] and for [`crate::rebuild::claimed`], which is what
-  /// reconciles a row against the name it claims. See [`Folder`].
+  /// `final/` is the one that did not move.
+  ///
+  /// **The order is the statement of that rule, not its enforcement.** Nothing that
+  /// consumes this iterator inherits it: [`Dirs::jpegs`] re-sorts by full path so a
+  /// finding list diffs against last run's, and the place the precedence is actually
+  /// applied is [`crate::rebuild::claimed`], which is where two folders' claims on one
+  /// basename are settled and has to say so itself. What this ordering buys is that
+  /// the rule is written down in one obvious place, next to [`Folder`], and that a
+  /// caller walking both folders asks the deliberate answer first.
   pub fn answers(&self) -> impl Iterator<Item = (Folder, &Path)> {
     [Folder::Exclude, Folder::Final]
       .into_iter()

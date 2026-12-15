@@ -34,9 +34,11 @@ Move a JPEG and the folder it ends up in is the answer. `ingest` reconciles the 
 | file ends up in | meaning | manifest |
 |---|---|---|
 | `final/` | accepted | `status=placed`, `decision=keep` |
-| `exclude/` | out of the library | `status=excluded`, `decision` unchanged |
+| `exclude/` | out of the library | `status=excluded`, `decision=exclude` |
 
-There are two folders, and you can write to either. A model exclusion goes to `exclude/`, and so does a photo you drag there; `decision` is what tells them apart — `exclude` means the model said no, anything else means you did.
+There are two folders, and you can write to either. A model exclusion goes to `exclude/`, and so does a photo you drag there, and the manifest writes both the same way: the folder is the answer, and `decision` is the verdict on the photo rather than a note about who reached for it. What a hand is visible in is that its row now stands where its own stored probabilities would not have put it — which is the count `ingest` prints as `left alone (a hand decided them)` and `stats` reports as `disagrees`. The probabilities ride in the JPEG either way, so the overrule stays legible in the file that travels.
+
+`decision` is NULL where there is no verdict to record: a photo the run could not finish, and a copy in `final/` no row claims, which `rebuild` files as a keeper and says so about in `error`.
 
 A failure gets no folder, and that is deliberate: "the model did not answer" is not an answer about the photo, so there is nothing to file. The source is untouched, the reason is on the row, `stats` lists the failures with it, and the next run asks again.
 

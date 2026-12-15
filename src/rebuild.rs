@@ -992,6 +992,22 @@ pub fn run(
   opts: Options<'_>,
   writer: Option<&dyn Writer>,
 ) -> Result<Report> {
+  // Checked here as well as in `ingest`, because this is the other command that
+  // *writes*, and the two read the same keys to mean the same things: `row` turns a
+  // packet's probabilities into a `decision` through `[model]`, `floor_note` re-says
+  // the size rule through `[output]`, and the refresh at the end regroups sessions
+  // through `[occasions]`. A recovery is the last place to discover a typo, because
+  // its output is the library the next run trusts: an out-of-range `review_lo` makes
+  // every rebuilt exclusion come back `decision = keep`, which is the one state the
+  // reclassification guard protects, so a bad number stops being visible and starts
+  // being load-bearing. `occasions --refresh` has refused these numbers for the same
+  // reason since it was a listing; a rebuild that names sessions can spend a
+  // generation per photo on one, so the same refusal belongs here.
+  //
+  // Before the folders are resolved and before any packet is read: this command is
+  // reached for when something has already gone wrong, and the last thing it should
+  // do is discover a config problem four hundred sessions into naming.
+  cfg.validate()?;
   // Refused before a packet is read, because this command is what an operator runs
   // when something has already gone wrong, and a recovery that got three quarters of
   // the way through a library before discovering it had nobody to ask for the labels
@@ -2129,10 +2145,63 @@ mod tests {
     );
   }
 
+  /// A rebuild reads `[model]` and `[output]` to turn a packet back into a row, so it
+  /// checks them the way `ingest` does — and it is the command an operator reaches for
+  /// *after* something has gone wrong, which is the worst place to discover a typo.
+  ///
+  /// The failure worth pinning is not the crash nobody would write on purpose; it is
+  /// the silent one. `review_lo` above 1.0 makes every stored answer classify as
+  /// `keep`, so every rebuilt exclusion in `exclude/` comes back with
+  /// `decision = keep` — the exact state the reclassification guard treats as a hand's
+  /// and refuses to move. A recovery would then not merely mislabel the library, it
+  /// would *defend* the mislabelling against every later run. `--dry-run` is refused
+  /// for the same reason `ingest --dry-run` is not: an invalid number is a broken
+  /// install, not a missing capability, and the report's own counts would be computed
+  /// under it.
+  #[test]
+  fn a_rebuild_refuses_a_config_ingest_would_refuse() {
+    let fx = Fixture::new("rebuild-validates");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let cfg = fx.config();
+    ask_and_keep(&cfg, &fx.db).unwrap();
+    // Broken only now, so the library exists to be recovered wrongly.
+    let mut broken = fx.config();
+    broken.model.review_lo = 4.0;
+
+    // The refusal `ingest` already makes, quoted so the two commands are pinned to
+    // one sentence rather than to two that happen to agree today.
+    let via_ingest = format!(
+      "{:#}",
+      pipeline::run(&broken, OFF, &fx.db).unwrap_err()
+    );
+    assert!(via_ingest.contains("review_lo"), "{via_ingest}");
+
+    for (label, opts) in [
+      ("a write", Options::default()),
+      (
+        "a report",
+        Options {
+          dry_run: true,
+          ..Default::default()
+        },
+      ),
+    ] {
+      let msg = format!(
+        "{:#}",
+        run(&broken, &fx.db, opts, None).err().unwrap_or_else(
+          || panic!("{label} must refuse review_lo = 4.0")
+        )
+      );
+      assert_eq!(
+        msg, via_ingest,
+        "{label}: same refusal, same words"
+      );
+    }
+  }
+
   /// `[occasions].name` on means a rebuild names the sessions it writes, so it needs
   /// somebody to ask. Refused at the top, before a packet is read: this is the
-  /// command an operator reaches for when something has already gone wrong, and a
-  /// recovery that got four hundred sessions into a new database before discovering it
+  /// command an operator reaches for when something has already gone wrong, and a  /// recovery that got four hundred sessions into a new database before discovering it
   /// had nobody to ask is one they would have to trust twice.
   ///
   /// A `--dry-run` with the same config is not refused: it writes no rows, so it has

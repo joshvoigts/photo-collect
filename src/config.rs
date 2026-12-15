@@ -45,7 +45,7 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 #                                         # with no number at all, which always does, since that is a
 #                                         # failed read rather than an answer about this photo.
 # category_min = 0.5                     # the floor at which an answer counts as a category the
-#                                         # photo has (was spelled keep_threshold)
+#                                         # photo has
 
 [dedup]
 # near = "skip"                          # "skip": keep the first of a burst, record the rest
@@ -137,9 +137,10 @@ pub struct Paths {
   /// Several are one library: the dedup index is shared, so the same photo
   /// under two roots is a duplicate like any other copy.
   ///
-  /// Accepts a bare string, which is how this key was spelled when there
-  /// could only be one root.
-  #[serde(alias = "source", deserialize_with = "one_or_many")]
+  /// One key, one spelling. `sources` takes a list, and a bare string is also
+  /// accepted for the common one-root case — see [`one_or_many`], which is about
+  /// how much you have to type rather than about what the key used to be called.
+  #[serde(deserialize_with = "one_or_many")]
   pub sources: Vec<PathBuf>,
   #[serde(rename = "final")]
   pub final_dir: Option<PathBuf>,
@@ -151,13 +152,13 @@ pub struct Paths {
   /// out rather than a to-do list — [why](../docs/design.md#why-a-missing-file-is-made-in-either-folder)
   /// spells the rule and what reclaims the space.
   ///
-  /// Accepts the old `reject` key, which named the folder when only a human
-  /// could put things in it. There is no alias for `review`, and that is
-  /// deliberate rather than an oversight: a queue and an exclusion are two
-  /// answers, so folding one key into the other would tell you which one it
-  /// meant only once the photos had landed. Unknown keys are refused at startup,
-  /// which is the same rule that catches `sourse`.
-  #[serde(alias = "reject")]
+  /// **Retired folder names are refused, not accepted under another key.** `reject`
+  /// and `review` were both output folders in earlier designs, and both now fall to
+  /// `deny_unknown_fields` with the rest. An alias would have the run read a path a
+  /// person believes is configured while nothing writes to it, and the two names mean
+  /// different things anyway — a queue and an exclusion are two answers, so folding
+  /// either into `exclude` would say which one was meant only after the photos had
+  /// landed. Being told to rename a key is the cheap half of that.
   pub exclude: Option<PathBuf>,
 }
 
@@ -178,11 +179,12 @@ pub struct Model {
   /// The probability at which an answer counts as a yes when naming a photo's
   /// categories: below it, `child` was asked and did not win.
   ///
-  /// Accepts the old `keep_threshold` spelling. That name described a rule where
-  /// the strongest subject had to clear this bar for the photo to be kept at
-  /// all; exclusion is a list now, so nothing is kept *by* a threshold — the
-  /// number is what survived, doing the job that is left to it.
-  #[serde(alias = "keep_threshold")]
+  /// The old `keep_threshold` is refused rather than accepted under this name. It
+  /// described a different rule — the strongest subject had to clear this bar for the
+  /// photo to be kept at all — and exclusion is a list now, so nothing is kept *by* a
+  /// threshold. Reading the old key as this one would have taken a number that meant
+  /// "how good must a photo be" and quietly made it mean "how sure must a yes be",
+  /// which is the kind of thing a config should refuse to be.
   pub category_min: f64,
 }
 
@@ -385,9 +387,13 @@ impl Default for Describe {
   }
 }
 
-/// A key that takes either one value or a list of them, so the old
-/// `source = "..."` and the new `sources = [...]` are one field rather than two
-/// that could disagree about which roots exist.
+/// A key that takes either one path or a list of them, so the single-root config
+/// most people start with is one line rather than a list of one.
+///
+/// This is about how much you have to type, not about what a key used to be called:
+/// both spellings are current, both name the same field, and neither can disagree
+/// with the other the way two *keys* would. Retired names are refused outright —
+/// see [`Paths`].
 fn one_or_many<'de, D: Deserializer<'de>>(
   d: D,
 ) -> StdResult<Vec<PathBuf>, D::Error> {
@@ -717,10 +723,32 @@ mod tests {
     );
   }
 
+  /// The one spelling `sources` also accepts: a bare path, for the single-root
+  /// library almost everyone starts with.
+  ///
+  /// This is the survivor of the cleanup that removed `source` as an alias, and it is
+  /// here to keep the two decisions visibly different. A second *key* would mean two
+  /// ways to say which roots exist, able to disagree. A second *value shape* for one
+  /// key cannot: `sources = "/a"` and `sources = ["/a"]` are the same one root, and
+  /// only one of them can be present at a time.
+  #[test]
+  fn one_root_may_be_written_without_a_list() {
+    let c: Config =
+      toml::from_str("[paths]\nsources = \"/a\"").unwrap();
+    assert_eq!(c.paths.sources, vec![PathBuf::from("/a")]);
+  }
+
   /// A key this build does not read fails rather than being ignored. `review` is
   /// the one worth naming: it is the only retired key that would have been
   /// *satisfiable* by another folder, and a config quietly accepted with a path
   /// nothing writes to and nothing reads back is a library nobody can explain.
+  ///
+  /// The three words retired with a rename are refused here too, which is the whole
+  /// policy: there is one way to say each of these things, and a config that still
+  /// spells the old way stops at startup with the bad key named rather than running
+  /// against a meaning its author did not choose. `reject` and `source` would have
+  /// been harmless aliases; `keep_threshold` was worse than harmless, because the
+  /// number survived the rule it belonged to.
   #[test]
   fn rejects_unknown_keys() {
     assert!(
@@ -734,24 +762,20 @@ mod tests {
       .is_err(),
       "a key this build reads nothing from is refused, not ignored"
     );
-  }
-
-  /// `reject` was the folder's name while only a human could put a photo in
-  /// it; an existing config should keep working rather than demand an edit.
-  #[test]
-  fn the_old_reject_key_still_names_the_exclude_folder() {
-    let c: Config =
-      toml::from_str("[paths]\nreject = \"/b/reject\"").unwrap();
-    assert_eq!(c.paths.exclude.unwrap(), PathBuf::from("/b/reject"));
-  }
-
-  /// `source` was the key's name while only one root could be given; an
-  /// existing config should keep working rather than demand an edit.
-  #[test]
-  fn the_old_single_source_key_still_names_a_root() {
-    let c: Config =
-      toml::from_str("[paths]\nsource = \"/a\"").unwrap();
-    assert_eq!(c.paths.sources, vec![PathBuf::from("/a")]);
+    for case in [
+      "[paths]\nreject = \"/b/reject\"",
+      "[paths]\nsource = \"/a\"",
+      "[model]\nkeep_threshold = 0.7",
+    ] {
+      let err =
+        toml::from_str::<Config>(case).err().unwrap_or_else(|| {
+          panic!("{case:?} is a retired key, and must not parse")
+        });
+      assert!(
+        err.message().contains("unknown field"),
+        "{case:?} refused for the wrong reason: {err}"
+      );
+    }
   }
 
   #[test]
@@ -880,16 +904,6 @@ mod tests {
       decide::Decision::Keep,
       "an empty list judges nothing, so a photo stays where it is"
     );
-  }
-
-  /// The old spelling keeps working, because `deny_unknown_fields` would
-  /// otherwise turn every config written before this change into an error at the
-  /// first run after an upgrade.
-  #[test]
-  fn the_old_keep_threshold_still_parses() {
-    let c: Config =
-      toml::from_str("[model]\nkeep_threshold = 0.7").unwrap();
-    assert_eq!(c.model.category_min, 0.7);
   }
 
   #[test]

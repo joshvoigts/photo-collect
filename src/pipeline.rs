@@ -626,13 +626,19 @@ pub(crate) fn ingest(
              SMB share looks like this; refusing to guess)"
         );
   }
-  let dirs = Dirs::resolve(cfg)?;
+  let mut dirs = Dirs::resolve(cfg)?;
 
-  // Prove the two folders can be written before anything expensive is spent finding
-  // out. `--dry-run` is exempt for the reason every such guard here is: it writes
-  // nothing, and pricing a run against a destination that is read-only today is a
-  // thing worth being able to do.
+  // A run that writes makes the two folders first, then proves they can be written.
+  // Both halves belong here, and in this order: `resolve` deliberately creates
+  // nothing, so a folder that merely does not exist yet — the state of every library
+  // before its first run — would otherwise reach the probe and be reported as one
+  // that cannot be written to.
+  //
+  // `--dry-run` is exempt for the reason every such guard here is: it writes nothing
+  // and creates nothing, and pricing a run against a destination that is read-only
+  // today is a thing worth being able to do.
   if !opts.dry_run {
+    dirs = dirs.prepare()?;
     dirs.probe_writable()?;
   }
 
@@ -701,8 +707,12 @@ pub(crate) fn ingest(
 
   let walked = walk::walk_roots(&roots);
   if !walked.unreadable.is_empty() {
+    // "places", not "directories": the list is both the folders whose listing
+    // failed and the individual files that were gone by the time they were
+    // stat'd, and this is the number an operator weighs when deciding whether
+    // to believe the `gone` count at the end of the line.
     eprintln!(
-            "warning: {} directories could not be read (incomplete scan; deletions will not be recorded)",
+            "warning: {} places in the sources could not be read (incomplete scan; deletions will not be recorded)",
             walked.unreadable.len()
         );
     // A root we could not read is the one that matters: that is a whole
@@ -863,8 +873,6 @@ pub(crate) fn ingest(
     name_sessions(&manifest, cfg, writer)?;
     return Ok(summary);
   }
-
-  let dirs = dirs.prepare()?;
 
   // The dedup index, out of the manifest's own hash column: one indexed read, which
   // is the whole reason the cache exists. Reading it off the files instead is what
@@ -1293,15 +1301,21 @@ fn reclassify(
 /// The return value is the answer to "where is this photo's file", and the only
 /// such answer: a caller that recomputes the plain name instead describes a file
 /// that belongs to whatever else was standing there.
+///
+/// `from` is always a name this tool wrote — `claim_output_name` hands out
+/// [`naming::variant`], which is `<stem>.jpg` and nothing else — so `file_stem`
+/// is exactly the stem `variant` wants back. There is no case of a name that
+/// already ends in `.jpg` after the stem has been taken off, and no arm here for
+/// one: a photo arriving under a doubled extension would be a bug upstream of
+/// this function, not a shape it is supposed to tolerate.
 fn rename_into(from: &Path, dir: &Path) -> Result<PathBuf> {
   let stem = from
     .file_stem()
     .map(|s| s.to_string_lossy().into_owned())
     .unwrap_or_default();
-  let stem = stem.strip_suffix(".jpg").unwrap_or(&stem);
   let mut n = 1u32;
   loop {
-    let path = dir.join(naming::variant(stem, n));
+    let path = dir.join(naming::variant(&stem, n));
     if !path.exists() {
       std::fs::rename(from, &path).with_context(|| {
         format!("moving {} to {}", from.display(), path.display())
@@ -1499,8 +1513,8 @@ fn cause(row: Option<&Record>, f: &Found) -> Cause {
     // column being written for this status; a name this build cannot parse came
     // from a newer one, whose spelling of the same format may not be this one's.
     // Neither can be a format this build has never heard *of*: the walk only
-    // queues an extension it can classify (`walk::walk`), so the file here has a
-    // name this build knows, and `process_one` will write that name down.
+    // queues an extension it can classify (`walk::walk_roots`), so the file here
+    // has a name this build knows, and `process_one` will write that name down.
     //
     // Which is also why the try is cheap enough to owe without proof. The
     // short-circuit at the top of `process_one` runs before the file is read, so
@@ -1588,17 +1602,26 @@ fn needs_processing(row: Option<&Record>, f: &Found) -> bool {
   cause(row, f) != Cause::Skip
 }
 
-/// The manifest says this photo was placed, but the file is not there. Statting
-/// each placed row on every run is the price of trusting the disk over the
-/// database, and it is a cheap price.
+/// Whether a row claims a JPEG and that JPEG is not there. Statting each placed
+/// row on every run is the price of trusting the disk over the database, and it is
+/// a cheap price.
+///
+/// `false` when the row names no file at all — which is *not* the same answer as
+/// [`output_present`]'s `false`, and that third state is why there are two
+/// functions here rather than one with a `!` on it. A row that names nothing is
+/// neither claiming a file nor holding one, and the two callers want different
+/// things from that case: a folder's row asks only "has the file I was told to
+/// guard gone missing", and a `gone` row asks "is there a JPEG here to be re-met
+/// by hash", with no opinion for the empty case.
 fn output_missing(r: &Record) -> bool {
   r.out_path
     .as_deref()
     .is_some_and(|p| !Path::new(p).exists())
 }
 
-/// The other answer to the same question: a row that claims a JPEG and a JPEG that
-/// is where the row says it is.
+/// The other question, not the negation: a row that claims a JPEG *and* one
+/// standing where the row says it is. See [`output_missing`] for the case where
+/// the two part company.
 fn output_present(r: &Record) -> bool {
   r.out_path.as_deref().is_some_and(|p| Path::new(p).exists())
 }
@@ -5174,6 +5197,30 @@ mod tests {
       }
     }
 
+    /// The same library with the two output folders *not* created: the state of a
+    /// config file `init` has just written, which is the first thing anybody points
+    /// `ingest` at.
+    ///
+    /// Every other fixture makes both folders, which is precisely why a run that
+    /// refused to start without them passed the whole suite: the guard that proves a
+    /// destination takes bytes reports a folder that is merely absent the same way it
+    /// reports one that refuses them, and no fixture had an absent folder to prove it.
+    fn without_folders(tag: &str) -> Self {
+      let src = TempDir::new(&format!("{tag}-src"));
+      let fin = TempDir::new(&format!("{tag}-fin"));
+      let exc = TempDir::new(&format!("{tag}-exc"));
+      let state = TempDir::new(&format!("{tag}-state"));
+      let s = src.0.join("s");
+      std::fs::create_dir_all(&s).unwrap();
+      Self {
+        s: std::fs::canonicalize(&s).unwrap(),
+        f: fin.0.join("f"),
+        x: exc.0.join("x"),
+        db: state.0.join("db.sqlite3"),
+        _dirs: (src, fin, exc, state),
+      }
+    }
+
     fn config(&self) -> Config {
       let mut cfg = Config {
         paths: Paths {
@@ -7052,6 +7099,41 @@ mod tests {
     assert!(
       !fx.db.exists(),
       "refused before the manifest is opened, not midway: {msg}"
+    );
+  }
+
+  /// The case the read-only guard must *not* catch: a destination that is simply not
+  /// there yet, which is every library before its first run.
+  ///
+  /// A folder that does not exist and a folder that refuses bytes are one `errno` to
+  /// a probe and two different pieces of advice to a person. Creating is
+  /// [`Dirs::prepare`]'s job and has been all along — the run below ends with both
+  /// folders standing and a keeper in one of them — so what is actually being pinned
+  /// here is the order of the two: create, then prove. Every other fixture makes both
+  /// folders in its constructor, so the suite could not see this either way, and the
+  /// first thing an operator does with `init`'s config was the one thing that failed.
+  ///
+  /// The folders are named two deep on purpose. A first run also has to make a parent
+  /// that is missing, not merely the leaf.
+  #[test]
+  fn a_first_run_makes_the_folders_it_needs() {
+    let fx = Fixture::without_folders("first-run");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    assert!(!fx.f.exists() && !fx.x.exists());
+
+    let summary = kept(&fx.config(), &fx.db).unwrap();
+    assert_eq!(summary.keep, 1, "and nothing about a folder");
+    for dir in [&fx.f, &fx.x] {
+      assert!(dir.is_dir(), "{dir:?} should have been made");
+    }
+    assert_eq!(
+      std::fs::read_dir(&fx.f)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jpg"))
+        .count(),
+      1,
+      "the keeper lands in the folder it just grew"
     );
   }
 }
