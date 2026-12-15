@@ -337,10 +337,6 @@ struct Ctx<'a> {
   /// warning that counts hand overrules and the workers that place photos have to
   /// be reading the same policy — every `classify` in a run reads this one value.
   criteria: &'a Criteria,
-  /// The library's salt, read once from `meta` at startup rather than minted per
-  /// file: a run that minted its own would write digests that no other run can
-  /// reproduce, which is the one thing a salt is not allowed to do.
-  salt: &'a str,
   /// The source roots this run walked *and* found photos under, canonicalized, or
   /// nothing at all when the scan could not be completed.
   ///
@@ -527,10 +523,6 @@ pub(crate) fn ingest(
   }
 
   let manifest = Manifest::open(state_path)?;
-  // The salt every `dir=` digest is mixed with, read once for the whole run: a
-  // worker that minted its own would write digests no later run can reproduce,
-  // which is the one thing a salt is not allowed to do.
-  let salt = manifest.library()?.salt;
   // Settle what the folders say before working out what needs doing. Otherwise a
   // photo moved into `final/` still looks like a placed row whose file is missing,
   // and gets written a second time into the folder the row still names.
@@ -541,12 +533,7 @@ pub(crate) fn ingest(
   // it does open is the files no row claims by name, because that is where a photo
   // dragged into `exclude/` under a numbered name (`IMG_1 (1).jpg`) hides — and a run
   // that cannot read it writes the photo back into the folder its row named.
-  let recon = Recon::reconcile(
-    &dirs,
-    &manifest,
-    Some(&salt),
-    cfg.worker_count(),
-  )?;
+  let recon = Recon::reconcile(&dirs, &manifest, cfg.worker_count())?;
   // Copied, because a row's move is looked up through the whole walk while the read
   // itself rides out the run on the summary. A `Move` is three strings and a folder,
   // and there is one per gesture, not one per photo.
@@ -763,7 +750,7 @@ pub(crate) fn ingest(
     // A cluster is assembled from what the rows say, not from what this run did,
     // so a run with nothing to process still has work for this pass — and the run
     // that first reaches an already-ingested library is exactly such a run.
-    stamp_clusters(&manifest, cfg, &salt)?;
+    stamp_clusters(&manifest, cfg)?;
     // A run with nothing to *process* is the common way a caption pass gets
     // started — the library is already ingested, and tonight's job is the
     // captions — so this path runs it too, the same way it refreshes occasions.
@@ -821,7 +808,6 @@ pub(crate) fn ingest(
       let cfg = cfg.clone();
       let final_dir = dirs.final_dir.clone();
       let exclude_dir = dirs.exclude_dir.clone();
-      let salt = salt.clone();
       let scanned = Arc::clone(&scanned);
       handles.push(scope.spawn(move || {
         let ctx = Ctx {
@@ -834,7 +820,6 @@ pub(crate) fn ingest(
           exclude_dir: &exclude_dir,
           claimed: &claimed,
           criteria,
-          salt: &salt,
           scanned: &scanned,
         };
         loop {
@@ -882,7 +867,7 @@ pub(crate) fn ingest(
   // header read per keeper with duplicates — and captions stay last for the reason
   // below, which is that a run should not spend the night describing photos the
   // decision, or a hand tomorrow, is about to throw out.
-  stamp_clusters(&manifest, cfg, &salt)?;
+  stamp_clusters(&manifest, cfg)?;
   // Captions last of the two slow passes: they are the slow one by a wide margin,
   // they read the JPEGs the workers just placed, and a run that has not finished
   // deciding should not spend the night describing photos that the decision (or a
@@ -1052,12 +1037,8 @@ fn name_sessions(
 /// It writes names into files and nothing else. Placement stays the folders'
 /// business, and no photo is a duplicate of anything because of what this pass
 /// wrote; it is written the other way round.
-fn stamp_clusters(
-  manifest: &Manifest,
-  cfg: &Config,
-  salt: &str,
-) -> Result<()> {
-  let pass = cluster::refresh(manifest, cfg.output.identity, salt)?;
+fn stamp_clusters(manifest: &Manifest, cfg: &Config) -> Result<()> {
+  let pass = cluster::refresh(manifest, cfg.output.identity)?;
   if !pass.is_quiet() {
     println!("{}", pass.line());
   }
@@ -1392,11 +1373,11 @@ fn relocate(
   }
   ctx.counters.renamed.fetch_add(1, Ordering::Relaxed);
   // The packet names the source it came from, and that just changed. Its own form
-  // decides how, so a rename never quietly loosens a library written in `name` or
-  // `none`; a keeper that carries no packet at all is left alone, since a pass
-  // starting from a finished JPEG has no sha to put in one.
+  // decides whether it says anything at all, so a rename never quietly loosens a
+  // library written in `none`; a keeper that carries no packet at all is left alone,
+  // since a pass starting from a finished JPEG has no sha to put in one.
   if let Some(out) = &out {
-    match provenance::retitle(out, key, ctx.salt) {
+    match provenance::retitle(out, key) {
       Ok(renamed) => {
         if renamed.wrote {
           ctx.counters.restamped.fetch_add(1, Ordering::Relaxed);
@@ -1749,11 +1730,11 @@ fn process_one(
       Some(phash_hex.clone())
     },
     taken: Some(taken_at.clone()),
-    // `[output] identity` says how, the manifest's salt says how privately, and
-    // `f.path` is already the canonical spelling `roots()` settled on — the same
-    // string the row is keyed by, which is what lets a `plain` `src=` and a
-    // `name` `dir=` be two renderings of one path rather than two paths.
-    identity: ctx.cfg.output.identity.identity(ctx.salt, &f.path),
+    // `[output] identity` says how, and `f.path` is already the canonical spelling
+    // `roots()` settled on — the same string the row is keyed by, which is what lets
+    // a packet's `src=` and the manifest's key be one claim rather than two that
+    // happen to agree.
+    identity: ctx.cfg.output.identity.identity(&f.path),
     // A caption travels from the row into the fresh packet, because a re-encode
     // cannot throw one away — that is why `upsert` has no `alt` in its column list
     // — and putting it on the row but not in the file strands the fact twice over:
@@ -2001,7 +1982,7 @@ mod tests {
   use crate::dirs::{Dirs, Folder};
   use crate::manifest::{Listing, Session, UnreadableRow};
   use crate::model::{FakeJudge, FakeWriter};
-  use crate::provenance::{dir_digest, Identity, IdentityForm};
+  use crate::provenance::{Identity, IdentityForm};
   use crate::rebuild::{self, Finding};
   use std::fs::{FileTimes, OpenOptions};
   use std::time::{Duration, UNIX_EPOCH};
@@ -4571,19 +4552,15 @@ mod tests {
         .expect("the keeper carries a packet");
     assert_eq!(
       in_file.identity,
-      IdentityForm::Name.identity(
-        &salt_of(&fx.db),
-        Path::new(&key(
-          &fx,
-          "example-event-b/a.jpg"
-        ))
-      )
+      Identity::Plain(key(
+        &fx,
+        "example-event-b/a.jpg"
+      )),
+      "the whole path, in the file, with nothing to resolve"
     );
     // And the cluster still stands: the duplicate's `near_of` followed the rename, so
     // the pass finds its keeper instead of reporting the pair as ownerless.
-    let pass =
-      cluster::refresh(&m, IdentityForm::Name, &salt_of(&fx.db))
-        .unwrap();
+    let pass = cluster::refresh(&m, IdentityForm::Plain).unwrap();
     assert_eq!(pass.orphaned, 0, "{}", pass.line());
 
     // The sentence the operator gets for free: after the run that renamed everything,
@@ -5599,22 +5576,15 @@ mod tests {
     // The packet's answers are the row's, verbatim: one fact with two readers,
     // which is what lets a rebuild classify a photo it never asked about.
     assert_eq!(prov.answers.as_deref(), row.answers.as_deref());
-    // The default form: the basename in the clear, its folder as a digest of the
-    // canonical spelling `roots()` produced — the same string `row.src_path` is.
+    // The default form: the whole source path, spelled with the canonical spelling
+    // `roots()` produced — the same string `row.src_path` is, which is the whole
+    // point of writing it out.
     assert_eq!(
       prov.identity,
-      Identity::Name {
-        dir: dir_digest(&salt_of(&fx.db), &fx.s.to_string_lossy()),
-        name: "a.jpg".into(),
-      }
+      Identity::Plain(key(&fx, "a.jpg")),
+      "the file names the source the row is keyed by, and needs nothing \
+       else to do it"
     );
-  }
-
-  /// The library's salt: the other half of every `dir=` digest, and the reason
-  /// two runs of this binary over one folder agree with each other and nobody
-  /// else does.
-  fn salt_of(db: &Path) -> String {
-    Manifest::open(db).unwrap().library().unwrap().salt
   }
 
   /// What the JPEG says about where it came from, read back off disk.
@@ -5628,15 +5598,13 @@ mod tests {
   /// What the config names is what `exiftool` shows, and nothing more: one form
   /// per file, chosen when the file is written.
   ///
-  /// The `sha=` is asserted across all three too, because that is the field that
-  /// makes the other two optional — three files written under three forms of
+  /// The `sha=` is asserted across both forms too, because that is the field that
+  /// makes the other optional — two files written under two different ideas of
   /// identity are still provably the same photo.
   #[test]
   fn each_identity_form_reaches_the_jpeg_written_under_it() {
     let mut sha = None;
-    for form in
-      [IdentityForm::Plain, IdentityForm::Name, IdentityForm::None]
-    {
+    for form in [IdentityForm::Plain, IdentityForm::None] {
       let fx = Fixture::new(&format!("identity-{}", form.as_str()));
       make_jpeg(&fx.s.join("DSC_0412.jpg"), 0);
       let mut cfg = fx.config();
@@ -5648,36 +5616,34 @@ mod tests {
         IdentityForm::Plain => Identity::Plain(
           fx.s.join("DSC_0412.jpg").to_string_lossy().into_owned(),
         ),
-        IdentityForm::Name => Identity::Name {
-          dir: dir_digest(&salt_of(&fx.db), &fx.s.to_string_lossy()),
-          name: "DSC_0412.jpg".into(),
-        },
         IdentityForm::None => Identity::Content,
       };
       assert_eq!(prov.identity, expected, "`{}` mode", form.as_str());
       // Content is recorded whichever form the identity took, which is what
-      // makes those forms a convenience rather than a record: three files
-      // written under three different ideas of identity are the same photo.
+      // makes those forms a convenience rather than a record: two files
+      // written under two different ideas of identity are the same photo.
       let this = prov.sha256.expect("`sha=` is always on");
       match sha.clone() {
         None => sha = Some(this),
         Some(first) => {
-          assert_eq!(first, this, "three forms, one photo")
+          assert_eq!(first, this, "two forms, one photo")
         }
       }
     }
   }
 
-  /// A root spelled two ways is one root, and one digest.
+  /// A root spelled two ways is one root, and one path written in the file.
   ///
   /// `roots()` canonicalizes once and the walk builds every path underneath that
   /// spelling, so `--source /tmp/x/s/./../s` keys the same rows and stamps the
-  /// same `dir=` as the plain spelling. Digesting a freshly canonicalized path
-  /// instead of trusting `roots()` is how two runs end up disagreeing about where
-  /// a photo came from on macOS, where `/var` and `/private/var` are one folder
-  /// with two spellings.
+  /// same `src=` as the plain spelling. Re-canonicalizing a path instead of
+  /// trusting `roots()` is how two runs end up disagreeing about where a photo
+  /// came from on macOS, where `/var` and `/private/var` are one folder with two
+  /// spellings — and with the path in the clear rather than digested, that
+  /// disagreement is now visible in `exiftool` rather than hidden inside a digest
+  /// that silently stops matching.
   #[test]
-  fn a_root_spelled_two_ways_digests_to_one_dir() {
+  fn a_root_spelled_two_ways_keys_one_row_and_stamps_one_path() {
     let fx = Fixture::new("identity-spelling");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let mut cfg = fx.config();
@@ -5694,10 +5660,7 @@ mod tests {
       .is_some());
     assert_eq!(
       prov_of(&fx, "a.jpg").identity,
-      Identity::Name {
-        dir: dir_digest(&salt_of(&fx.db), &fx.s.to_string_lossy()),
-        name: "a.jpg".into(),
-      }
+      Identity::Plain(key(&fx, "a.jpg"))
     );
   }
 
@@ -5798,14 +5761,9 @@ mod tests {
       "the sha leads, because it is what still matches after a rename: {}",
       names[0]
     );
-    let basename = Path::new(&dup.src_path)
-      .file_name()
-      .unwrap()
-      .to_string_lossy()
-      .into_owned();
     assert!(
-      names[0].ends_with(&format!(";name={basename}")),
-      "{}",
+      names[0].ends_with(&format!(";src={}", dup.src_path)),
+      "the whole source path, spelled as `plain` writes it: {}",
       names[0]
     );
   }
@@ -5861,13 +5819,14 @@ mod tests {
     );
     // The list the run wrote, read back out of the file: a keeper that came back
     // from nothing still names the source it stands for — the half of v3 step 4
-    // that has to survive a keeper being lost. Named in the `name` form the keeper is
-    // written in — sha first, then its own digest and basename.
+    // that has to survive a keeper being lost. Named the way `plain` writes it: the
+    // sha leads, so a rename still matches, and the path is the whole path.
     let names = names_in(&out);
     let sha = dup.sha256.expect("the duplicate's sha");
     assert_eq!(names.len(), 1, "{names:?}");
     assert!(
-      names[0].starts_with(&sha) && names[0].ends_with("name=a.jpg"),
+      names[0].starts_with(&sha)
+        && names[0].ends_with(&format!(";src={}", dup.src_path)),
       "the keeper names the copy folded into it: {}",
       names[0]
     );

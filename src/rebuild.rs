@@ -22,20 +22,18 @@
 //! different questions depending on which command was asked. So there is one
 //! [`Finding`], one [`read_packets`], and one place that prints them.
 //!
-//! What it cannot recover and says so about, and why the path salt is inherited
-//! rather than minted: [docs/internals.md](../docs/internals.md#rebuild).
+//! What it cannot recover and says so about:
+//! [docs/internals.md](../docs/internals.md#rebuild).
 
 use crate::cluster;
 use crate::config::Config;
 use crate::decide::{self, Answers};
-use crate::dirs::{canonical, Dirs, Folder};
-use crate::manifest::{
-  Library, Manifest, Record, Status, UnreadableRow,
-};
+use crate::dirs::{Dirs, Folder};
+use crate::manifest::{Manifest, Record, Status, UnreadableRow};
 use crate::model::Writer;
 use crate::naming;
 use crate::occasion;
-use crate::provenance::{self, Identity, Reading};
+use crate::provenance::{self, Reading};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -47,8 +45,6 @@ pub struct Options<'a> {
   /// Rebuild the library rooted at this folder instead of at `[paths]`: a restored
   /// backup, or a drive mounted somewhere else.
   pub at: Option<&'a Path>,
-  /// The library's path salt: the one value no JPEG carries. See [`salt_of`].
-  pub salt: Option<&'a str>,
   /// Report what the folders say and write nothing — the old `check`.
   pub dry_run: bool,
 }
@@ -364,12 +360,11 @@ impl Recon {
   pub(crate) fn reconcile(
     dirs: &Dirs,
     manifest: &Manifest,
-    salt: Option<&str>,
     workers: usize,
   ) -> Result<Recon> {
     let cheap = claimed(&dirs.jpegs(), Some(manifest))?;
     let packets = read_packets(&cheap.unclaimed, workers)?;
-    Ok(cheap.settle(salt, &packets))
+    Ok(cheap.settle(&packets))
   }
 
   /// What a run left standing: the findings about a *file* that no write driven by
@@ -426,9 +421,8 @@ impl Recon {
     out: &Path,
     r: &Record,
     prov: &provenance::Provenance,
-    salt: Option<&str>,
   ) {
-    let claims = disagrees(prov, r, salt);
+    let claims = disagrees(prov, r);
     if claims.is_empty() {
       self.agreed += 1;
       return;
@@ -563,10 +557,7 @@ impl Claimed {
   /// did not open. `rebuild` hands this every packet in the library, which it is
   /// reading anyway to write rows from, and gets the whole list — including the
   /// [`Finding::Disagrees`] a cheap pass cannot see.
-  /// `salt` is `None` only for a pass with no rows at all — a `--dry-run` over a
-  /// library whose database is gone — which is the one state where nothing is left
-  /// for it to answer to. See [`salt_of`].
-  fn settle(self, salt: Option<&str>, packets: &Packets) -> Recon {
+  fn settle(self, packets: &Packets) -> Recon {
     let mut recon = Recon::default();
     // A row that claims a folder and cannot find its file under the name it claims may
     // still find it by content, below. Keyed by the bytes its own row says they are,
@@ -609,7 +600,7 @@ impl Claimed {
           // The claim a name cannot make, when the caller paid for it.
           match packets.said(path) {
             Some((_, Reading::Provenanced(prov))) => {
-              recon.compare(path, r, prov, salt);
+              recon.compare(path, r, prov);
             }
             Some((_, reading)) => {
               recon.unread(path, reading);
@@ -671,7 +662,7 @@ impl Claimed {
           // so `sha` cannot disagree here — but `phash=` and where the file says it
           // came from are still open claims, and this is the file a file manager
           // renamed out from under its row.
-          recon.compare(path, r, prov, salt);
+          recon.compare(path, r, prov);
         }
         None => {
           recon.findings.push(Finding::Orphan { out: path.clone() })
@@ -720,15 +711,13 @@ fn basename(path: &Path) -> Option<String> {
 /// it is printed, and it is the same spelling `exiftool -UserComment` and `sqlite3`
 /// show the operator, which is where they go next.
 ///
-/// With no `salt` the source claim is not made rather than failed: the digest half of
-/// a `dir=` cannot be re-rendered without the value that mixed it, and "I have nothing
-/// to compare that against" is the same kind of silence as not opening the file. It
-/// only arises on a report with no database to inherit the salt from — which is a
-/// report with no rows, and so no claim to miss.
+/// The source claim is made only about a file that makes one: a packet in the `none`
+/// form says nothing about where its photo came from, so there is nothing here to
+/// disagree with, and reading an absent identity as a contradiction would report every
+/// photo in a published library as swapped.
 fn disagrees(
   prov: &provenance::Provenance,
   row: &Record,
-  salt: Option<&str>,
 ) -> Vec<&'static str> {
   let mut claims = Vec::new();
   // Both spellings come out of the same `hex` helper, so this is a string
@@ -747,62 +736,32 @@ fn disagrees(
   }
   // Which form a file is written in is told by the keys inside it and never by
   // config, so the row is rendered into *the file's* form rather than the file
-  // being read as though it agreed with whatever `[output].identity` says today.
-  // The one function that knows how each form is spelled is what renders it,
-  // which is also what makes a `dir=` that no longer resolves — a lost salt, a
-  // remounted share — show up here as the disagreement that it is.
+  // being read as though it agreed with whatever `[output] identity` says today.
+  // The one function that knows how that form is spelled is what renders it.
   //
-  // A row keyed by a `provenance::pending` placeholder is exempt, and it is the
-  // same exemption one level up: such a row is a keeper `rebuild` found with no
-  // source tree mounted, and it says so in its own key. Rendering a placeholder
-  // through `dir=` would report every one of them as a swapped file, which is the
+  // A row keyed by a `provenance::pending` placeholder is exempt, and it is the same
+  // exemption one level up: such a row is a keeper `rebuild` wrote for a file whose
+  // packet names no source, and it says so in its own key. Rendering a placeholder
+  // through `src=` would report every one of them as a swapped file, which is the
   // noise that teaches an operator to skip the report — and the placeholder is not
-  // wrong, it is waiting for the run that has the share mounted.
+  // wrong, it is waiting for the run that meets the source by content hash.
   if provenance::is_pending(&row.src_path) {
     return claims;
   }
-  let Some(salt) = salt else {
-    return claims;
-  };
   let Some(form) = prov.identity.form() else {
     return claims;
   };
-  let claim = form.identity(salt, Path::new(&row.src_path));
-  if !same_identity(&prov.identity, &claim) {
+  if prov.identity != form.identity(Path::new(&row.src_path)) {
     claims.push("source");
   }
   claims
 }
 
-/// A hex field in a packet against the one the row holds — `sha=`, `phash=`, or
-/// the `dir=` digest, all of them lowercase out of the same `hex` helper. The
-/// tolerance is for the packet somebody re-wrote with another tool.
+/// A hex field in a packet against the one the row holds — `sha=` or `phash=`, both
+/// lowercase out of the same `hex` helper. The tolerance is for the packet somebody
+/// re-wrote with another tool.
 fn same_hex(in_row: &str, in_file: &str) -> bool {
   in_row.eq_ignore_ascii_case(in_file)
-}
-
-/// The same question about the source, which is a path in `plain` and a digest
-/// plus a basename in `name`.
-///
-/// `dir=` gets the hex tolerance and `name=` does not: the digest is hex in the
-/// same blob as the two hashes, so a packet another tool re-wrote changed every
-/// digit in it or none, while a basename's case means something on the filesystem
-/// the row is naming. Two different variants never agree — the row could not be
-/// rendered into the form the file is in, which is a disagreement worth saying.
-fn same_identity(in_file: &Identity, in_row: &Identity) -> bool {
-  match (in_file, in_row) {
-    (
-      Identity::Name { dir, name },
-      Identity::Name {
-        dir: dir_row,
-        name: name_row,
-      },
-    ) => same_hex(dir_row, dir) && name == name_row,
-    (Identity::Plain(path), Identity::Plain(path_row)) => {
-      path == path_row
-    }
-    _ => false,
-  }
 }
 
 /// What one read of the library said.
@@ -816,9 +775,20 @@ pub struct Report {
   /// Rows written out of the `dup=` lines of other files: the photos with no JPEG of
   /// their own, remembered by the keeper that stands in for them.
   pub duplicates: usize,
-  /// Rows *written* under a [`provenance`] placeholder because the files could not
-  /// name their source — a `dir=` digest with no mounted tree to resolve it, or the
-  /// `none` form — waiting for the run that has the share mounted.
+  /// Rows *written* under a [`provenance`] placeholder because their files could not
+  /// name a source: the `none` form, which says nothing about where a photo came from,
+  /// so its rows are keyed by content hash until an ingest meets the sources again.
+  ///
+  /// This is a property of the form and not of what happens to be mounted — which is
+  /// what step 6 changed. Before it, a `name` library's keys moved between a rebuild
+  /// with the sources mounted and one without, and this count was how the report said
+  /// which of the two had run. Now it says only how much of the library is keyed by
+  /// content, and a `plain` library reports 0 whatever the machine has plugged in.
+  ///
+  /// How much, and not merely how many keepers: it is read back off the finished
+  /// database, so the duplicate rows a keeper's list accounts for are in it too. A
+  /// `--dry-run` reports 0 because it writes no rows at all, the same reason its
+  /// duplicate count prints a dash rather than a number.
   pub unnamed: usize,
   /// Files whose packet agreed with the row claiming them.
   pub agreed: usize,
@@ -913,8 +883,9 @@ impl Report {
     let mut parts = Vec::new();
     if self.unnamed > 0 {
       parts.push(format!(
-        "{} sources unnamed — mount [paths].sources and rebuild again, or let \
-         the next ingest match them by sha",
+        "{} sources unnamed — they are keyed by content hash, which is what \
+         `[output].identity = \"none\"` writes, and the next ingest matches \
+         them by sha and gives each row its path",
         self.unnamed
       ));
     }
@@ -981,13 +952,19 @@ impl Report {
 ///
 /// `opts.at` re-roots the library at a folder holding `final/` and `exclude/` — a
 /// restored backup, a drive mounted somewhere else — instead of the configured paths.
-/// `opts.salt` is the one value no JPEG carries; see [`salt_of`]. `opts.dry_run` is the
-/// old `check`: the same read, the same report, no database written.
+/// `opts.dry_run` is the old `check`: the same read, the same report, no database
+/// written.
 ///
-/// The two folders are the whole input. Nothing beside them is read, because nothing
-/// beside them is left to read: every exclusion has a JPEG, every duplicate rides on
-/// its keeper's list, and a failure wrote no file and so is not a decision a recovery
-/// could make — the next ingest re-attempts it, which is the retry rather than a gap.
+/// There are no other arguments, and that is the claim this command exists to make.
+/// Step 6 deleted the one value a recovery needed handed to it, so a `rebuild` run
+/// against a machine that has never seen this library, with the sources unmounted and
+/// the manifest gone, does the whole job.
+///
+/// The two folders are the whole input. Nothing beside them is read — not the
+/// sources, not a record file, not a second database — because nothing beside them is
+/// left to read: every exclusion has a JPEG, every duplicate rides on its keeper's
+/// list, and a failure wrote no file and so is not a decision a recovery could make —
+/// the next ingest re-attempts it, which is the retry rather than a gap.
 ///
 /// The old database is renamed aside rather than deleted, and only after the new one
 /// has been written whole: this is the tool reached for when a manifest has gone wrong,
@@ -1005,10 +982,10 @@ pub fn run(
   opts: Options<'_>,
   writer: Option<&dyn Writer>,
 ) -> Result<Report> {
-  // Refused before a packet is read, for the same reason the salt is: this command is
-  // what an operator runs when something has already gone wrong, and a recovery that
-  // got three quarters of the way through a library before discovering it had nobody
-  // to ask for the labels would be a recovery they have to trust twice.
+  // Refused before a packet is read, because this command is what an operator runs
+  // when something has already gone wrong, and a recovery that got three quarters of
+  // the way through a library before discovering it had nobody to ask for the labels
+  // would be a recovery they have to trust twice.
   if cfg.occasions.name && !opts.dry_run && writer.is_none() {
     bail!(
       "[occasions].name is on, so a rebuild names the sessions it writes, and \
@@ -1020,24 +997,16 @@ pub fn run(
     None => Dirs::resolve(cfg)?,
   };
   // A database that is not there is not a thing to disagree with: this is the library
-  // being written for the first time. And `Manifest::open` *creates* one, so opening
-  // the manifest this pass only reads would leave a database behind on the way out of
-  // the refusal below — which is the one outcome that has to leave nothing at all.
+  // being written for the first time. And `Manifest::open` *creates* one, so a pass
+  // that only reports must not open it — a `--dry-run` that left a database behind on
+  // the way out is a report that changed the library it was reporting on.
   let prior = state_path
     .exists()
     .then(|| Manifest::open(state_path))
     .transpose()?;
-  // Two facts about the salt decide what a pass may do without one: it is inherited
-  // from a prior database, and it is needed for exactly two things — re-rendering a
-  // row's identity to meet a `dir=` digest, and resolving a digest back to a source
-  // path while writing rows. A `--dry-run` over a library with no database has no rows,
-  // so it needs neither, and refusing it for the salt would refuse the one question an
-  // operator who just lost a manifest wants answered. See [`salt_of`].
-  let library = salt_of(state_path, prior.as_ref(), &opts)?;
   let jpegs = dirs.jpegs();
   let packets = read_packets(&jpegs, cfg.worker_count())?;
-  let recon = claimed(&jpegs, prior.as_ref())?
-    .settle(library.as_ref().map(|l| l.salt.as_str()), &packets);
+  let recon = claimed(&jpegs, prior.as_ref())?.settle(&packets);
   // The whole report, from the same read, with no database written: what `check` was.
   if opts.dry_run {
     let speaking = packets.speaking();
@@ -1058,22 +1027,6 @@ pub fn run(
     });
   }
   drop(prior);
-  // Writing rows is where the salt stops being optional. A dry run returned above, so
-  // by here `salt_of` had either a database to inherit from or a `--salt` handed to it:
-  // it refuses a write with neither, at length, and this is the type admitting it.
-  let Some(library) = library else {
-    bail!(
-      "the library's path salt is unresolved, and every `dir=` digest a rebuild \
-       writes is mixed with it — pass it with `--salt <hex>`"
-    );
-  };
-  // The digest of every directory the sources hold, so a `dir=9f2c…` in a JPEG can be
-  // turned back into `/photos/event-b` without
-  // reading a single photo — because the digest was computed over the spelled-out
-  // directory and this run is standing in it. Empty when nothing is mounted, which is
-  // the case the placeholder keys exist for. Only the write needs it, so only the write
-  // walks the source tree for it.
-  let digests = directory_digests(cfg, &library.salt);
 
   let found = packets.speaking();
   if found.is_empty() {
@@ -1102,7 +1055,6 @@ pub fn run(
     let _ = std::fs::remove_file(with_suffix(&fresh, suffix));
   }
   let manifest = Manifest::open(&fresh)?;
-  manifest.inherit(&library)?;
 
   let mut report = Report::default();
   // Every source this rebuild has written a row for, which is also the answer to
@@ -1111,7 +1063,7 @@ pub fn run(
   let mut written: HashSet<String> = HashSet::new();
 
   for found in &found {
-    let (src, unnamed) = source_of(found.prov, &digests, found.out);
+    let src = source_of(found.prov, found.out);
     if !written.insert(src.clone()) {
       eprintln!(
         "two files claim {src}, so {} is left out of the rebuilt manifest: \
@@ -1124,8 +1076,7 @@ pub fn run(
     // Counted *after* the insert, as `duplicates` is below: the report prints what
     // the rebuilt library carries, not what the files were handed. A photo refused a
     // row is reported where it was refused, and the keepers and excluded counts
-    // already follow this rule by being taken off the folder a written row came from.
-    report.unnamed += usize::from(unnamed);
+    // follow this rule by being taken off the folder a written row came from.
     let record = row(found, &src, cfg);
     // Counted off the folder rather than the status it was turned into: the two
     // are the same fact, and the two folders are the whole list, so there is no
@@ -1135,14 +1086,16 @@ pub fn run(
       Folder::Exclude => report.excluded += 1,
     }
     write_row(&manifest, &record)?;
-    report.duplicates += stamp_duplicates(
-      &manifest,
-      found.prov,
-      &src,
-      &digests,
-      &mut written,
-    )?;
+    report.duplicates +=
+      stamp_duplicates(&manifest, found.prov, &src, &mut written)?;
   }
+
+  // Read back off the database rather than added up as the two writers went: a
+  // placeholder key is a fact about a *row*, and both of them make rows — the
+  // keeper loop and the duplicate pass — so counting it in either one is a count of
+  // part of the library. This is also why a `--dry-run` reports 0 for it, as it does
+  // for `duplicates`: it writes no rows, so no row is waiting on anything.
+  report.unnamed = manifest.pending_sources()?;
 
   // Sessions are derived from `taken_at`, which every stamped file carries, so a
   // rebuilt library groups itself without waiting for some later ingest to notice.
@@ -1196,122 +1149,6 @@ fn write_row(manifest: &Manifest, record: &Record) -> Result<()> {
   Ok(())
 }
 
-/// The one library fact a fresh database must be handed rather than mint.
-///
-/// A prior database is the answer whenever there is one: its salt is what every
-/// `dir=` digest already written depends on. With no prior database — a `--at`
-/// rebuild of a backup on a machine that has never seen this library — there
-/// is nothing to inherit, and minting a salt here would write digests only this build
-/// could resolve, which is the one outcome this step is forbidden to produce. So it
-/// asks for the value instead, and `stats --show-salt` is where it came from.
-///
-/// An explicit `--salt` overrides a prior database rather than being ignored by it, and
-/// says so when the two disagree. Both readings are defensible and the difference
-/// matters for `--at`: a backup whose digests were made with the salt of *another*
-/// library's manifest needs the backup's own value handed to it, since `rebuild` writes
-/// into the one state path whatever library it read them out of. What is not defensible
-/// is taking the flag and quietly using the other value — the operator would have said
-/// which salt these files mean and been overruled with no record of it. The flag is
-/// therefore honored for a `--dry-run` too: the report it produces is a claim about
-/// these files, and the operator named which library they mean.
-///
-/// `None` is answered only to a `--dry-run` with no database and no flag. A report gets
-/// its salt from a database and needs it for one thing — re-rendering a *row's* identity
-/// to meet a `dir=` — so with no database it has no rows and nothing for the value to
-/// answer to. Refusing there would turn "my manifest is gone, what do these folders
-/// hold?" into a demand for a secret, which is the wrong command to refuse. A write is
-/// never answered `None`: it mixes the salt into every digest it is about to store.
-fn salt_of(
-  state_path: &Path,
-  prior: Option<&Manifest>,
-  opts: &Options<'_>,
-) -> Result<Option<Library>> {
-  let inherited = match prior {
-    Some(m) => Some(m.library().with_context(|| {
-      format!("reading {}", state_path.display())
-    })?),
-    None => None,
-  };
-  match (inherited, opts.salt) {
-    (Some(library), Some(salt)) if salt != library.salt => {
-      eprintln!(
-        "using the salt given on the command line, not the one in {}: \
-         every `dir=` digest that disagrees with it resolves to nothing until \
-         a run over the mounted sources rewrites it.",
-        state_path.display()
-      );
-      Ok(Some(Library {
-        salt: salt.to_string(),
-      }))
-    }
-    (Some(library), _) => Ok(Some(library)),
-    (None, Some(salt)) => Ok(Some(Library {
-      salt: salt.to_string(),
-    })),
-    (None, None) if opts.dry_run => Ok(None),
-    (None, None) => bail!(
-      "no manifest at {} to inherit this library's path salt from{}, and every \
-       `dir=` digest in these files was made with it. Pass it with `--salt <hex>` \
-       — the value `photo-collect stats --show-salt` printed beside the old \
-       database — or this rebuild writes digests nothing else can resolve.",
-      state_path.display(),
-      opts.at
-        .map(|root| format!(" while rebuilding {}", root.display()))
-        .unwrap_or_default(),
-    ),
-  }
-}
-
-/// `sha256(salt ‖ dir)` for every directory the sources hold, mapped back to the
-/// directory.
-///
-/// The cheap half of the step, and what makes a rebuild with the sources mounted better
-/// than one without: every `dir=` digest becomes a real path, and the only thing read
-/// is each JPEG's header — which a rebuild is reading anyway. This walk is directories
-/// only, so no photo is opened twice: one `readdir` and one hash of a short string per
-/// folder, on the same hidden-file and symlink rules as the ingest walk.
-fn directory_digests(
-  cfg: &Config,
-  salt: &str,
-) -> HashMap<String, PathBuf> {
-  let mut dirs: Vec<PathBuf> = Vec::new();
-  for root in &cfg.paths.sources {
-    if !root.is_dir() {
-      // An unmounted share contributes nothing, and says so through the rebuild's own
-      // `unnamed` count rather than through an error that would stop the recovery the
-      // operator came for.
-      continue;
-    }
-    let mut stack = vec![canonical(root)];
-    while let Some(dir) = stack.pop() {
-      let Ok(entries) = std::fs::read_dir(&dir) else {
-        continue;
-      };
-      dirs.push(dir);
-      for entry in entries.flatten() {
-        let path = entry.path();
-        let hidden = path
-          .file_name()
-          .map(|n| n.to_string_lossy().starts_with('.'))
-          .unwrap_or(true);
-        if !hidden && entry.file_type().is_ok_and(|t| t.is_dir()) {
-          stack.push(path);
-        }
-      }
-    }
-  }
-  // Sorted, so that a collision — which needs two directories whose salted digests
-  // agree, and so needs bad luck rather than a bug — resolves the same way on two runs
-  // over one library.
-  dirs.sort();
-  let mut map = HashMap::with_capacity(dirs.len());
-  for dir in dirs {
-    let digest = provenance::dir_digest(salt, &dir.to_string_lossy());
-    map.entry(digest).or_insert(dir);
-  }
-  map
-}
-
 /// The row one stamped JPEG describes.
 ///
 /// The folder is the record: `final/` holds photos still in the library,
@@ -1347,10 +1184,10 @@ fn row(found: &Found<'_>, src: &str, cfg: &Config) -> Record {
   Record {
     src_path: src.to_string(),
     // From the packet, not from the JPEG: the row's cache key is about the *source*,
-    // and these are the two numbers v3 step 1 wrote into the file so a rebuild
-    // with no source tree mounted would still produce rows the next run agrees
-    // with. Zero would make every file in the library look changed, and re-pay a
-    // hashing pass for the privilege.
+    // and these are the two numbers v3 step 1 wrote into the file so that a rebuild —
+    // which reads no source tree at all — would still produce rows the next run
+    // agrees with. Zero would make every file in the library look changed, and re-pay
+    // a hashing pass for the privilege.
     size: prov.size.unwrap_or(0),
     mtime_ns: prov.mtime_ns.unwrap_or(0),
     sha256: prov.sha256.clone(),
@@ -1413,20 +1250,27 @@ fn floor_note(
 /// re-encode copies of photos that are already in the folders. Step 4 wrote the list
 /// into the JPEG so that this function could exist, and this is what it is for.
 ///
-/// **`none` is the one form this cannot read back, and it is that mode's cost rather
-/// than a bug here.** A duplicate's name in that form is its content hash, which is
-/// the same hash as the keeper's — that is what "exact duplicate" means — so the name
-/// and the keeper collide on one placeholder key and the second insert is refused as a
-/// cluster with two keepers. Nothing is invented to break the tie, because two photos
-/// that differ only in where they came from cannot be told apart by a library that
-/// refused to record where they came from. `duplicates` reports 0 for such a rebuild
-/// rather than a number it cannot stand behind, and the next ingest re-meets those
-/// sources and re-files them by hash, which is the cheap half of the work.
+/// **An exact copy is the one thing `none` cannot read back, and that is the mode's
+/// cost rather than a bug here.** A duplicate's name in that form is its content hash,
+/// which for an exact copy *is* the keeper's hash — that is what "exact" means — so the
+/// name and the keeper collide on one placeholder key and the copy gets no row. Nothing
+/// is invented to break the tie, because two photos that differ only in where they came
+/// from cannot be told apart by a library that refused to record where they came from.
+/// The collision is quiet: this is the ordinary "already a row" branch, not the
+/// two-keepers warning, which is about one photo claiming a row twice and would print a
+/// line for every copy in a published library if it fired here.
+///
+/// A *near* copy is not caught by this and does come back. Its own hash is its own, and
+/// its `d=<hamming>` is written ahead of the identity in every form, so a `none` keeper
+/// still names it well enough to key a row by content. So a `none` rebuild loses the
+/// exact half of a library's duplicates and keeps the near half — which is worth stating
+/// precisely because the count is the mode's advertised price, and `0` would be a
+/// cheaper story than the true one. The next ingest re-meets what was lost and re-files
+/// it by hash, which is the cheap half of the work.
 fn stamp_duplicates(
   manifest: &Manifest,
   prov: &provenance::Provenance,
   keeper: &str,
-  digests: &HashMap<String, PathBuf>,
   written: &mut HashSet<String>,
 ) -> Result<usize> {
   let mut n = 0;
@@ -1437,8 +1281,7 @@ fn stamp_duplicates(
       // there is nothing to write and nothing to guess at.
       continue;
     };
-    let Some(src) = named.identity.row_key(Some(&named.sha), digests)
-    else {
+    let Some(src) = named.identity.row_key(Some(&named.sha)) else {
       // A name with no identity and no sha is not a name. The writer cannot make
       // one; a hand-edited packet might.
       continue;
@@ -1468,34 +1311,31 @@ fn stamp_duplicates(
   Ok(n)
 }
 
-/// The source a packet names, and whether that had to be a placeholder.
+/// The key the row for one packet is written under.
 ///
-/// `row_key` is the resolution — path, then digest-derived placeholder — and lives
-/// with the identities it reads. The only thing left to decide here is the last
-/// resort for the one packet with neither: `#out=<file>`, the JPEG itself, which at
-/// least keeps two such photos apart.
-fn source_of(
-  prov: &provenance::Provenance,
-  digests: &HashMap<String, PathBuf>,
-  out: &Path,
-) -> (String, bool) {
-  let key = prov
+/// `row_key` is the resolution, and it lives with the identities it reads: a `plain`
+/// packet's answer is the path in it, and a `none` packet's is a key that admits it
+/// holds none. The only thing left to decide here is the last resort for the one
+/// packet with neither a path nor a content hash: `#out=<file>`, the JPEG itself,
+/// which at least keeps two such photos apart.
+///
+/// A key and nothing else — not a key plus a flag saying whether the key resolved.
+/// "Is this row waiting for a source" is one `starts_with` on the answer
+/// ([`provenance::is_pending`]), and the report asks it of the finished database at
+/// once rather than collecting it from the two passes that write rows.
+fn source_of(prov: &provenance::Provenance, out: &Path) -> String {
+  prov
     .identity
-    .row_key(prov.sha256.as_deref(), digests)
+    .row_key(prov.sha256.as_deref())
     .unwrap_or_else(|| {
-      // A file that names no path, no digest, and no content hash: the last thing
-      // that can make a row unique is the JPEG it came from.
+      // A file that names no path and no content hash: the last thing that can make
+      // a row unique is the JPEG it came from.
       let name = out
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
       provenance::pending_out(&name)
-    });
-  // "was not where the row said" and "is a placeholder" are the same fact here: a
-  // key that did not resolve is spelled as one, so the flag is read off the result
-  // rather than tracked alongside it.
-  let unnamed = provenance::is_pending(&key);
-  (key, unnamed)
+    })
 }
 
 /// Move the database this rebuild replaces aside, and put the new one in its place.
@@ -1554,6 +1394,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 mod tests {
   use super::*;
   use crate::config::{Paths, Workers};
+  use crate::dirs::canonical;
   use crate::pipeline::{self, Captions};
   use crate::provenance::IdentityForm;
   use image::codecs::jpeg::JpegEncoder;
@@ -1603,8 +1444,8 @@ mod tests {
       }
       std::fs::create_dir_all(&s).unwrap();
       Self {
-        // `run` canonicalizes the source root, and `directory_digests` digests the
-        // canonical spelling, so a test that keyed a row by `/var/...` while the
+        // `run` canonicalizes the source root, and `plain` keys a row by that
+        // canonical path, so a test that keyed a row by `/var/...` while the
         // library stored `/private/var/...` would be testing nothing.
         s: canonical(&s),
         exclude: canonical(&root.0.join("lib").join("exclude")),
@@ -1656,25 +1497,11 @@ mod tests {
     captions: Captions::Off,
   };
 
-  /// `photo-collect rebuild` over the configured folders. The salt is the one value an
-  /// operator carries from `stats --show-salt`, and `None` is the case a rebuild
-  /// refuses rather than mints. No writer: every test here leaves
-  /// `[occasions].name` off, which is the default, and the one that turns it on
-  /// calls `run` with a fake in the room.
-  fn rebuilt(
-    cfg: &Config,
-    db: &Path,
-    salt: Option<&str>,
-  ) -> Result<Report> {
-    run(
-      cfg,
-      db,
-      Options {
-        salt,
-        ..Default::default()
-      },
-      None,
-    )
+  /// `photo-collect rebuild` over the configured folders. No arguments and no
+  /// writer: every test here leaves `[occasions].name` off, which is the default,
+  /// and the one that turns it on calls `run` with a fake in the room.
+  fn rebuilt(cfg: &Config, db: &Path) -> Result<Report> {
+    run(cfg, db, Options::default(), None)
   }
 
   /// What a read found of one kind.
@@ -1823,20 +1650,22 @@ mod tests {
     ask_and_keep(&cfg, &fx.db).unwrap();
 
     let before = Manifest::open(&fx.db).unwrap();
-    let salt = before.library().unwrap().salt.clone();
     let rows = statuses(&before);
     let source_bytes = before.stats(0.5).unwrap().placed_source_bytes;
     drop(before);
 
     lose(&fx.db);
-    let report = rebuilt(&cfg, &fx.db, Some(&salt)).unwrap();
+    let report = rebuilt(&cfg, &fx.db).unwrap();
     assert_eq!(unreadable(&report), 0);
     assert_eq!(
       unstamped(&report),
       0,
       "every file here was written by us"
     );
-    assert_eq!(report.unnamed, 0, "and the sources are mounted");
+    assert_eq!(
+      report.unnamed, 0,
+      "and `plain` named every source out of its own packet"
+    );
     assert_eq!(report.duplicates, 1, "the folded copy came back");
 
     let after = Manifest::open(&fx.db).unwrap();
@@ -1849,11 +1678,6 @@ mod tests {
       after.stats(0.5).unwrap().placed_source_bytes, source_bytes,
       "the source's size is in the packet, so a keeper's row still describes the \
        original it came from"
-    );
-    assert_eq!(
-      after.library().unwrap().salt,
-      salt,
-      "the rebuild was handed the salt it had to have"
     );
 
     // The exclusion whose JPEG a hand deleted and a later run put back: it has a file
@@ -1882,17 +1706,16 @@ mod tests {
   }
 
   /// Every identity form lands on the same row key whether or not a source tree is
-  /// mounted to resolve it — and on a placeholder that admits it cannot, when there
-  /// is not.
+  /// mounted — which is what step 6 was for, and was not true before it.
   ///
-  /// A source is written into a JPEG in one of three spellings, which differ again
-  /// depending on whether a `dir=` digest has a tree to resolve against. The key a row
-  /// is written under is the answer to that, and it has to be the same answer the
-  /// *next* run computes — a rebuild that keyed a photo by a placeholder and an ingest
-  /// that later finds the real path are the same photo, and putting them together is
-  /// the cascade's rename rather than a duplicate. Getting it wrong is the quiet kind
-  /// of loss: it reports success the whole way. So every form goes through both
-  /// libraries.
+  /// A source is written into a JPEG in one of two spellings, and neither of them has
+  /// to be resolved against anything: `plain` writes the path, `none` writes nothing
+  /// and is keyed by content. So the key a row is written under is the same answer
+  /// with the share mounted and with it asleep, and it is the same answer the *next*
+  /// run computes — which still matters, because a rebuild that keyed a photo by a
+  /// placeholder and an ingest that later finds the real path are the same photo, and
+  /// putting them together is the cascade's rename rather than a duplicate. Getting it
+  /// wrong is the quiet kind of loss: it reports success the whole way.
   ///
   /// Two photos leave the library, for different reasons, and what each one proves is
   /// a different thing:
@@ -1907,19 +1730,15 @@ mod tests {
   ///   folder says out, the packet says the model wanted it kept, and the two together
   ///   are the record. So this photo is here for the key and the placeholder.
   ///
-  /// The two rebuilds then agree on every count except the one that says whether the
-  /// sources were mounted, and the next ingest over the mounted share turns every
-  /// placeholder back into a path with nothing re-encoded: the leniency a placeholder
-  /// buys is a loan, and this is the run that pays it.
-  ///
-  /// The one form that does not move between the two runs is its own claim — `plain`'s
-  /// identity *is* a path, so nothing mounted costs it nothing, and `none` says nothing
-  /// about where a photo came from, so a mount buys it nothing. Only `name` changes.
+  /// The two rebuilds agree on every count including the one that used to say whether
+  /// the sources were mounted: `unnamed` is now a property of the form, not of the
+  /// machine. Then the share comes back and the next ingest runs — for a `none`
+  /// library that is the run that re-meets every source by hash and hands each row its
+  /// path, one read per photo and no model call, which is the price of the mode and
+  /// stays asserted as one. For `plain` there is nothing to pay: nothing moves.
   #[test]
   fn every_identity_form_keys_one_photo_the_same_two_ways() {
-    for form in
-      [IdentityForm::Plain, IdentityForm::Name, IdentityForm::None]
-    {
+    for form in [IdentityForm::Plain, IdentityForm::None] {
       let fx = Fixture::new("identity-keys");
       make_jpeg(&fx.s.join("small.jpg"), 0);
       make_jpeg_at(&fx.s.join("hand.jpg"), 1, 120);
@@ -1950,7 +1769,6 @@ mod tests {
       ask_and_keep(&cfg, &fx.db).unwrap();
 
       let before = Manifest::open(&fx.db).unwrap();
-      let salt = before.library().unwrap().salt.clone();
       let rows = statuses(&before);
       drop(before);
       let sources: Vec<String> = ["hand.jpg", "small.jpg"]
@@ -1958,21 +1776,17 @@ mod tests {
         .map(|n| fx.s.join(n).to_string_lossy().into_owned())
         .collect();
 
-      // `plain` names a source wherever it is read, `none` never does, and `name`
-      // needs a mounted tree to turn its digest into a path: it is the only form
-      // whose keys change between the two runs below.
-      let named = |share: bool| match form {
-        IdentityForm::Plain => true,
-        IdentityForm::Name => share,
-        IdentityForm::None => false,
-      };
-      let checked = |keys: &[String], share: bool, when: &str| {
+      // `plain` names a source wherever it is read and `none` never does, and
+      // neither of those answers depends on what happens to be mounted — which is
+      // the whole difference between this test and the one it replaces.
+      let names = matches!(form, IdentityForm::Plain);
+      let checked = |keys: &[String], when: &str| {
         assert_eq!(
           pending(keys),
-          if named(share) { 0 } else { keys.len() },
+          if names { 0 } else { keys.len() },
           "{form:?} {when}: {keys:?}"
         );
-        if named(share) {
+        if names {
           assert_eq!(keys, sources, "{form:?} {when}");
         }
       };
@@ -1980,7 +1794,7 @@ mod tests {
       // Mounted: both rows come back, keyed on their own sources where the form
       // can name one at all.
       lose(&fx.db);
-      let mounted = rebuilt(&cfg, &fx.db, Some(&salt)).unwrap();
+      let mounted = rebuilt(&cfg, &fx.db).unwrap();
       // The line the command prints, tied to the files on disk: the report counts
       // rows it wrote, and a rebuilt row that later fails to read back is exactly
       // the difference this catches, since `keys_of` below reads through the
@@ -1999,7 +1813,7 @@ mod tests {
         "{form:?}: the report counts the rows actually written, and says \
          which of them needed a placeholder"
       );
-      checked(&keys, true, "mounted");
+      checked(&keys, "mounted");
       let why = reasons_of(&after);
       assert_eq!(
         why,
@@ -2010,8 +1824,9 @@ mod tests {
       );
       drop(after);
 
-      // Nothing mounted: the same library, and the keys of the rows that needed
-      // a tree are placeholders.
+      // Nothing mounted: the same library, the same keys, the same line. Before
+      // step 6 this is where a `name` library's rows turned into digests and
+      // `unnamed` became the report's way of saying which of the two had run.
       lose(&fx.db);
       let blind = Config {
         paths: Paths {
@@ -2020,12 +1835,12 @@ mod tests {
         },
         ..cfg.clone()
       };
-      let blind_run = rebuilt(&blind, &fx.db, Some(&salt)).unwrap();
+      let blind_run = rebuilt(&blind, &fx.db).unwrap();
       assert_eq!(
         blind_run.line(),
         mounted.line(),
-        "the same library either way, and only `unnamed` says which of \
-         these two rebuilds had the sources mounted"
+        "the same library either way — a rebuild reads the two folders and \
+         nothing that might or might not be mounted"
       );
       let after = Manifest::open(&fx.db).unwrap();
       assert_eq!(statuses(&after), rows, "{form:?}");
@@ -2036,16 +1851,20 @@ mod tests {
         "{form:?}: the report counts the rows actually written, and says \
          which of them needed a placeholder"
       );
-      checked(&blind_keys, false, "unmounted");
+      checked(&blind_keys, "unmounted");
+      assert_eq!(
+        blind_keys, keys,
+        "{form:?}: unmounting the sources moves no row's key"
+      );
       // And the floor's reason attaches with nothing mounted either, because it
       // comes out of the file the row was read from rather than out of anything
       // that had to be looked up by a key.
       assert_eq!(reasons_of(&after).len(), 1, "{form:?}");
       drop(after);
 
-      // The share comes back. Every placeholder becomes a path again — a rename,
-      // paid for by one read and no model call — and no photo is re-encoded or
-      // retired on the way.
+      // The share comes back. A `none` library's placeholder keys each become a
+      // path — a rename, paid for by one read and no model call — and a `plain`
+      // one has nothing to become. Neither photo is re-encoded or retired.
       let again = ask_and_keep(&cfg, &fx.db).unwrap();
       assert_eq!(again.errors, 0, "{form:?}");
       assert_eq!(
@@ -2056,9 +1875,9 @@ mod tests {
       assert_eq!(
         again.renamed,
         pending(&blind_keys),
-        "{form:?}: every row left keyed by a placeholder is named again — \
-         a `dir=` digest by the mounted tree, a `#sha=` key by its content \
-         hash, and neither needed a model to do it"
+        "{form:?}: every row left keyed by a placeholder is named again by \
+         its content hash, and a row that already named its source is left \
+         alone — neither needed a model to do it"
       );
       let after = Manifest::open(&fx.db).unwrap();
       assert_eq!(
@@ -2083,10 +1902,8 @@ mod tests {
     make_jpeg(&fx.s.join("b.jpg"), 1);
     let cfg = fx.config();
     ask_and_keep(&cfg, &fx.db).unwrap();
-    let salt =
-      Manifest::open(&fx.db).unwrap().library().unwrap().salt;
     lose(&fx.db);
-    rebuilt(&cfg, &fx.db, Some(&salt)).unwrap();
+    rebuilt(&cfg, &fx.db).unwrap();
 
     let after = ask_and_keep(&cfg, &fx.db).unwrap();
     assert_eq!(
@@ -2097,24 +1914,24 @@ mod tests {
     assert_eq!(after.gone, 0);
   }
 
-  /// A rebuild with nothing mounted keys the rows it cannot name by what the files do
-  /// know, and the next run with the share back turns those keys into paths.
+  /// A `none` row whose source is nowhere to be found waits in the key, and the next
+  /// run with the share back gives it its path.
   ///
-  /// This is the half of v3 step 6 that has to work on a restore from a backup on a
-  /// machine that is not the NAS: the digest resolves when there is a tree to resolve
-  /// it against, and until then a placeholder says so in its own key rather than
-  /// inventing a path. The second half is the cascade's exemption for a placeholder —
-  /// a row that admits it does not know where its source is does not need its old path
-  /// proved missing before a new one is better than it.
+  /// This is the half of step 6 that has to work on a restore from a backup on a
+  /// machine that is not the NAS. `none` says nothing about where a photo came from, so
+  /// a rebuilt row admits it in its own key — `#sha=`, a content hash and no invented
+  /// path — and the price is deferred to the next ingest, which re-meets the source by
+  /// that hash and renames the row. The cascade's exemption is the other half: a row
+  /// that admits it does not know where its source is does not need its old path proved
+  /// missing before a new one is better than it.
   #[test]
   fn an_unmounted_source_waits_in_the_key_and_is_resolved_by_the_next_run(
   ) {
     let fx = Fixture::new("unmounted");
     make_jpeg(&fx.s.join("a.jpg"), 0);
-    let cfg = fx.config();
+    let mut cfg = fx.config();
+    cfg.output.identity = IdentityForm::None;
     ask_and_keep(&cfg, &fx.db).unwrap();
-    let salt =
-      Manifest::open(&fx.db).unwrap().library().unwrap().salt;
     lose(&fx.db);
 
     let blind = Config {
@@ -2124,11 +1941,12 @@ mod tests {
       },
       ..cfg.clone()
     };
-    let report = rebuilt(&blind, &fx.db, Some(&salt)).unwrap();
+    let report = rebuilt(&blind, &fx.db).unwrap();
     assert_eq!(report.keepers, 1);
     assert_eq!(
       report.unnamed, 1,
-      "the source is nowhere to be found"
+      "the source is nowhere to be found, and `none` is the form that \
+       cannot name one even when it is"
     );
     let m = Manifest::open(&fx.db).unwrap();
     let keys: Vec<String> = m
@@ -2150,7 +1968,7 @@ mod tests {
     // Mount the share. The source arrives at a path the manifest has never seen, and
     // the content hash is what puts the two together.
     let again = ask_and_keep(&cfg, &fx.db).unwrap();
-    assert_eq!(again.renamed, 1, "the digest became a path");
+    assert_eq!(again.renamed, 1, "the hash became a path");
     assert_eq!(
       again.placed, 0,
       "and no second JPEG was written for it"
@@ -2163,75 +1981,118 @@ mod tests {
     assert!(!provenance::is_pending(&row.src_path));
   }
 
-  /// A salt handed in on the command line is the salt that gets used, even against a
-  /// database that disagrees — and the disagreement is then visible in the files.
+  /// What a `none` rebuild recovers out of a keeper's list and what it cannot: the
+  /// near copies come back and the exact ones do not.
   ///
-  /// Quietly preferring the existing database was the defect: the operator named which
-  /// library these folders mean, which is exactly the question `--at` cannot answer on
-  /// its own, and was overruled with no record of it. The override has a price and the
-  /// rebuild shows it — every `dir=` resolves to nothing until a run over the mounted
-  /// sources rewrites it — which is what the warning is for.
+  /// The price of a form is what an operator is quoted when choosing between two of
+  /// them, so the quote has to be the real one rather than the round number. An exact
+  /// copy's whole identity in `none` is its content hash, which *is* the keeper's, so
+  /// nothing can tell the two apart and the copy gets no row. A near copy's hash is its
+  /// own, and its `d=<hamming>` is written ahead of the identity in every form, so the
+  /// keeper still names it well enough to key a row by content. The loss is therefore
+  /// "the exact half", not "every duplicate" — asserted here as a difference between the
+  /// two forms over one library, since the fixture is identical on both sides and only
+  /// the count moves.
+  ///
+  /// `unnamed` is asserted in the same breath, and for the same reason it is read off
+  /// the finished database: in a `none` library the duplicate rows are placeholders too,
+  /// so a count of keepers alone would understate what the next ingest is on the hook
+  /// for re-meeting.
   #[test]
-  fn an_explicit_salt_overrides_the_one_on_disk() {
-    let fx = Fixture::new("salt-override");
-    make_jpeg(&fx.s.join("a.jpg"), 0);
-    let cfg = fx.config();
-    ask_and_keep(&cfg, &fx.db).unwrap();
-    let prior =
-      Manifest::open(&fx.db).unwrap().library().unwrap().salt;
+  fn a_none_rebuild_keeps_its_near_copies_and_loses_its_exact_ones() {
+    /// Rows the keeper's list accounts for, whichever kind they were filed as.
+    fn folded(m: &Manifest) -> i64 {
+      statuses(m)
+        .into_iter()
+        .filter(|(s, _)| {
+          *s == Status::DupExact.as_str()
+            || *s == Status::DupNear.as_str()
+        })
+        .map(|(_, n)| n)
+        .sum()
+    }
 
-    // No flag: the existing database wins, which is the rule the whole step is built
-    // on and the reason a rebuild cannot be trusted to `open` a fresh one.
-    rebuilt(&cfg, &fx.db, None).unwrap();
-    assert_eq!(
-      Manifest::open(&fx.db).unwrap().library().unwrap().salt,
-      prior,
-      "inherited, not minted"
-    );
+    for form in [IdentityForm::Plain, IdentityForm::None] {
+      let fx = Fixture::new("form-duplicates");
+      make_jpeg(&fx.s.join("a.jpg"), 0);
+      // Byte-identical: the content hash answers for it outright, and in `none` that
+      // hash is the keeper's own.
+      std::fs::copy(fx.s.join("a.jpg"), fx.s.join("exact.jpg"))
+        .unwrap();
+      // The same pixels in a second file: a JPEG comment past the end-of-image marker,
+      // where a content hash sees a different file and a perceptual one sees the same
+      // photo. `d=0`, and the only stable near-duplicate this generator makes.
+      let mut near = std::fs::read(fx.s.join("a.jpg")).unwrap();
+      near.extend_from_slice(b"\xff\xfe\x00\x06edit");
+      std::fs::write(fx.s.join("near.jpg"), near).unwrap();
 
-    let other = "f".repeat(32);
-    assert_ne!(prior, other);
-    let report = rebuilt(&cfg, &fx.db, Some(&other)).unwrap();
-    assert_eq!(report.keepers, 1);
-    assert_eq!(
-      Manifest::open(&fx.db).unwrap().library().unwrap().salt,
-      other,
-      "the value on the command line, not the one it was given to override"
-    );
-    assert_eq!(
-      report.unnamed, 1,
-      "and the cost of a salt the files were not written with, said out loud \
-       as a source nothing resolves"
-    );
+      let mut cfg = fx.config();
+      cfg.output.identity = form;
+      ask_and_keep(&cfg, &fx.db).unwrap();
+      let ingested = Manifest::open(&fx.db).unwrap();
+      assert_eq!(
+        folded(&ingested),
+        2,
+        "{form:?}: the run folds both copies into one keeper, so the \
+         rebuild has two names to read back"
+      );
+      drop(ingested);
+
+      lose(&fx.db);
+      let report = rebuilt(&cfg, &fx.db).unwrap();
+      assert_eq!(report.keepers, 1, "{form:?}");
+      let (dupes, unnamed) = match form {
+        // Every copy named by a path of its own, and no placeholder anywhere.
+        IdentityForm::Plain => (2, 0),
+        // The near copy, keyed by its own hash. The exact one cannot be told from
+        // the photo standing in the folder, and nothing is invented to break the tie.
+        IdentityForm::None => (1, 2),
+      };
+      assert_eq!(
+        report.duplicates,
+        dupes,
+        "{form:?}: {}",
+        report.line()
+      );
+      assert_eq!(
+        report.unnamed, unnamed,
+        "{form:?}: every row that cannot name a source, keeper and \
+         duplicate alike"
+      );
+    }
   }
 
-  /// A rebuild never mints a salt, and a report never asks for one.
+  /// A rebuild needs nothing an operator has to supply.
   ///
-  /// With no prior database there is nothing to inherit, and a fresh salt turns every
-  /// `dir=` digest in the library into one nothing resolves: every source looks new and
-  /// the recovery costs a full read pass over the originals. So a write asks, by name,
-  /// for the value `stats --show-salt` printed.
+  /// It used to need the library's salt, and to refuse a write outright when there was
+  /// no database to inherit one from: a fresh salt orphans every `dir=` digest. Step 6
+  /// deleted the digest, so the recovery from a lost manifest is now just the command —
+  /// no arguments, no secret, no prior database. This is the test that says so.
   ///
-  /// A `--dry-run` is refused nothing, because it has nothing to be refused about: the
-  /// salt is used to re-render a *row's* identity to meet a `dir=`, and with no database
-  /// there are no rows. Demanding it there turns "my manifest is gone, what do these
-  /// folders hold?" — the question this command exists for — into a demand for a secret,
-  /// and `--salt` is not an answer an operator without a database can read off anything.
+  /// The `--dry-run` half is the same claim about the report a person asks *first*:
+  /// "my manifest is gone, what do these folders hold?" answered with nothing written,
+  /// and no database created by the asking.
   #[test]
-  fn a_write_refuses_without_a_salt_and_a_report_does_not() {
-    let fx = Fixture::new("no-salt");
+  fn a_rebuild_with_no_manifest_and_no_arguments_writes() {
+    let fx = Fixture::new("nothing-to-inherit");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let cfg = fx.config();
     ask_and_keep(&cfg, &fx.db).unwrap();
     lose(&fx.db);
 
-    let err = rebuilt(&cfg, &fx.db, None).unwrap_err().to_string();
-    assert!(err.contains("--salt"), "{err}");
-    assert!(
-      !fx.db.exists(),
-      "refused before a database exists, not after a library was rebuilt wrong"
+    let report = rebuilt(&cfg, &fx.db).unwrap();
+    assert_eq!(report.keepers, 1, "the one JPEG in `final/`");
+    assert_eq!(report.unnamed, 0, "and `plain` named its source");
+    let after = Manifest::open(&fx.db).unwrap();
+    assert_eq!(
+      keys_of(&after),
+      vec![fx.s.join("a.jpg").to_string_lossy().into_owned()],
+      "the whole library, out of one file's own packet"
     );
 
+    // The report over the same folder, with the database it just wrote removed again.
+    drop(after);
+    lose(&fx.db);
     let report = run(
       &cfg,
       &fx.db,
@@ -2256,7 +2117,7 @@ mod tests {
     );
     assert!(
       !fx.db.exists(),
-      "and the report that answered without a salt created no database either"
+      "and the report that answered created no database either"
     );
   }
 
@@ -2266,8 +2127,8 @@ mod tests {
   /// recovery that got four hundred sessions into a new database before discovering it
   /// had nobody to ask is one they would have to trust twice.
   ///
-  /// A `--dry-run` with the same config is not refused, on the salt's reasoning — it
-  /// writes no rows, so it has no sessions to name and nothing to require.
+  /// A `--dry-run` with the same config is not refused: it writes no rows, so it has
+  /// no sessions to name and nothing to require.
   #[test]
   fn a_rebuild_that_means_to_name_refuses_without_a_writer() {
     let fx = Fixture::new("naming-no-writer");
@@ -2283,11 +2144,8 @@ mod tests {
     // The key goes on after the library exists, because a *run* refuses the same
     // combination for the same reason and this test is about the recovery.
     cfg.occasions.name = true;
-    let salt =
-      Manifest::open(&fx.db).unwrap().library().unwrap().salt;
 
-    let err =
-      rebuilt(&cfg, &fx.db, Some(&salt)).unwrap_err().to_string();
+    let err = rebuilt(&cfg, &fx.db).unwrap_err().to_string();
     assert!(err.contains("[occasions].name"), "{err}");
     assert!(err.contains("[describe].url"), "{err}");
 
@@ -2308,7 +2166,7 @@ mod tests {
 
     // With the key off the same rebuild finishes, and says nothing about names.
     cfg.occasions.name = false;
-    let report = rebuilt(&cfg, &fx.db, Some(&salt)).unwrap();
+    let report = rebuilt(&cfg, &fx.db).unwrap();
     assert_eq!(report.keepers, 2);
   }
 
@@ -2329,9 +2187,7 @@ mod tests {
     );
     let cfg = fx.config();
 
-    let err = rebuilt(&cfg, &fx.db, Some("0".repeat(32).as_str()))
-      .unwrap_err()
-      .to_string();
+    let err = rebuilt(&cfg, &fx.db).unwrap_err().to_string();
     assert!(
       err.contains("refusing to write an empty manifest"),
       "{err}"
@@ -2357,8 +2213,6 @@ mod tests {
     make_jpeg(&fx.s.join("b.jpg"), 1);
     let cfg = fx.config();
     ask_and_keep(&cfg, &fx.db).unwrap();
-    let salt =
-      Manifest::open(&fx.db).unwrap().library().unwrap().salt;
 
     let lib = fx.exclude.parent().unwrap().to_path_buf();
     let backup = lib.parent().unwrap().join("backup");
@@ -2379,7 +2233,6 @@ mod tests {
       &fx.db,
       Options {
         at: Some(&backup),
-        salt: Some(&salt),
         ..Default::default()
       },
       None,
@@ -2391,7 +2244,11 @@ mod tests {
       0,
       "every file here was written by us"
     );
-    assert_eq!(report.unnamed, 0, "the sources are mounted");
+    assert_eq!(
+      report.unnamed, 0,
+      "and `plain` named every source out of its own packet, with the \
+       library sitting under a folder no config points at"
+    );
     assert_eq!(
       report.duplicates, 1,
       "the cluster came out of the copy's own keeper"
@@ -2420,10 +2277,8 @@ mod tests {
     make_jpeg(&fx.s.join("a.jpg"), 0);
     let cfg = fx.config();
     ask_and_keep(&cfg, &fx.db).unwrap();
-    let salt =
-      Manifest::open(&fx.db).unwrap().library().unwrap().salt;
 
-    let report = rebuilt(&cfg, &fx.db, Some(&salt)).unwrap();
+    let report = rebuilt(&cfg, &fx.db).unwrap();
     let aside =
       report.preserved.as_ref().expect("there was one to keep");
     assert!(

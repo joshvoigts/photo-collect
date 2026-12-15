@@ -1,6 +1,6 @@
 use crate::decide::Decision;
 use crate::naming;
-use crate::provenance::hex;
+use crate::provenance::PENDING;
 use anyhow::{Context, Result};
 use rusqlite::types::Type;
 use rusqlite::{
@@ -9,8 +9,6 @@ use rusqlite::{
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt::{self, Display, Formatter};
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
@@ -234,26 +232,6 @@ pub struct UnreadableRow {
   pub status: String,
 }
 
-/// The `meta` row holding the salt every `dir=` digest is mixed with.
-const SALT_KEY: &str = "salt";
-
-/// The one library-wide fact that lives in no photo.
-///
-/// It is the reason the manifest is *nearly* disposable rather than entirely:
-/// everything the manifest knows about a given photo is also in that photo's file,
-/// but a salt has no photo to live in, and a digest hides a path only while the
-/// salt is somewhere else.
-#[derive(Debug, Clone)]
-pub struct Library {
-  /// What `dir=` digests are salted with. Reported by `stats --show-salt`,
-  /// because that is the one place to back it up from, and hidden by plain
-  /// `stats`, because a digest hides a path only while the salt is somewhere else.
-  /// Losing it is not losing photos: every source looks new, every `sha=` still
-  /// matches, and the cascade rewrites the digests that no longer resolve on the
-  /// next run over the mounted tree.
-  pub salt: String,
-}
-
 /// One manifest row. Used for both inserts and reads.
 #[derive(Debug, Clone, Default)]
 pub struct Record {
@@ -460,6 +438,14 @@ pub struct Stats {
 /// queue by the *absence of a row* and not by a null column, so a row holding nothing
 /// would hide its afternoon from every later pass while the listing printed it
 /// unnamed: a session nameless for good, and looking healthy.
+///
+/// Two tables, and both are caches. Step 6 deleted the third — a `meta` table holding
+/// one library-wide value no photo could carry — which is what made the claim in
+/// README's last sentence true rather than nearly true: nothing left in here is
+/// unrecoverable, so `rebuild` needs no arguments and a lost database costs a read
+/// pass plus, with `[occasions].name` off, the labels. The one column a rebuild
+/// cannot re-derive is `landmark`, and that is a small model's guess about a place,
+/// not a fact the library depends on.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS photos (
   id          INTEGER PRIMARY KEY,
@@ -487,71 +473,10 @@ CREATE TABLE IF NOT EXISTS occasion_names (
   occasion_id  TEXT PRIMARY KEY,
   name         TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS meta (
-  key         TEXT PRIMARY KEY,
-  value       TEXT NOT NULL,
-  regenerate  INTEGER NOT NULL DEFAULT 1
-);
 CREATE INDEX IF NOT EXISTS photos_status ON photos(status);
 CREATE INDEX IF NOT EXISTS photos_decision ON photos(decision);
 CREATE INDEX IF NOT EXISTS photos_occasion ON photos(occasion_id);
 "#;
-
-/// Insert the salt row unless this library already has one.
-///
-/// The value comes from a closure rather than as an argument because it costs a
-/// `/dev/urandom` read and `open` runs for read-only commands too: handed in
-/// directly, a salt would be minted on every open just to be thrown away, and
-/// "minted on the first open of an empty database" would be true of the SQL but
-/// not of the code.
-///
-/// `INSERT OR IGNORE` stays as the guard against two processes opening the same
-/// new database at once — first one in wins, which is exactly what a row nobody
-/// may regenerate asks for.
-fn seed(
-  conn: &Connection,
-  key: &str,
-  value: impl FnOnce() -> Result<String>,
-) -> Result<()> {
-  let have: Option<String> = conn
-    .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| {
-      r.get(0)
-    })
-    .ok();
-  if have.is_some() {
-    return Ok(());
-  }
-  conn.execute(
-    "INSERT OR IGNORE INTO meta (key, value, regenerate) VALUES (?1, ?2, 0)",
-    params![key, value()?],
-  )?;
-  Ok(())
-}
-
-/// 128 bits of salt, hex: the value mixed into every `dir=` digest.
-///
-/// `/dev/urandom`, because what it protects is a *hash of a path* and a salt
-/// somebody could predict hides nothing — a bare path digest is reversible by
-/// dictionary attack, and photo paths are close to the worst input for one: a
-/// username plus ordinary words (`Pictures`, `Dropbox`, `2024`) confirms a
-/// candidate, and the year is already in the filename. `std` has no RNG and one
-/// for sixteen bytes is not worth carrying, while both platforms this runs on
-/// have the file. Failing to read it is an error, not a quietly guessable salt.
-///
-/// Losing the salt is survivable, and that is why minting it needs no flag:
-/// every source looks new, every `sha=` still matches, and one read pass rewrites
-/// the digests that no longer resolve. That is what the cascade does for free on
-/// the next run, and what `rebuild --salt` is for when there is no database left to
-/// inherit from. A library stuck with the *wrong* salt is the one that hurts: every
-/// `dir=` in it resolves to nothing forever, which is why `rebuild` refuses to mint
-/// one rather than guess.
-fn mint_salt() -> Result<String> {
-  let mut bytes = [0u8; 16];
-  File::open("/dev/urandom")
-    .and_then(|mut f| f.read_exact(&mut bytes))
-    .context("reading /dev/urandom for the library salt")?;
-  Ok(hex(&bytes))
-}
 
 const SELECT_COLS: &str = "src_path, size, mtime_ns, sha256, phash, format, taken_at, status, \
                            decision, answers, near_of, near_dist, out_path, out_bytes, error";
@@ -650,7 +575,6 @@ impl Manifest {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
         )?;
     conn.execute_batch(SCHEMA)?;
-    seed(&conn, SALT_KEY, mint_salt)?;
     Ok(Self {
       conn: Mutex::new(conn),
     })
@@ -727,6 +651,30 @@ impl Manifest {
       .filter_map(|r| r.ok())
       .collect();
     Ok(rows)
+  }
+
+  /// How many rows are keyed by a [`crate::provenance`] placeholder rather than by a
+  /// path: how much of this library is waiting for an ingest to meet its source again
+  /// by content hash.
+  ///
+  /// Asked of the finished database rather than added up while writing it, because
+  /// two passes write rows and either can write a placeholder — the keepers read out
+  /// of the folders, and the duplicates named on a keeper's list. A caller that
+  /// counts in one of them reports what it remembered instead of what the library
+  /// holds, which is the difference between a `none` library's count and a number
+  /// that happens to be short by every duplicate in it.
+  ///
+  /// The pattern comes from [`PENDING`] rather than the SQL's own text, so this and
+  /// [`crate::provenance::is_pending`] are one rule asked of one row and of all of
+  /// them.
+  pub fn pending_sources(&self) -> Result<usize> {
+    let conn = self.conn();
+    let n = conn.query_row(
+      "SELECT COUNT(*) FROM photos WHERE src_path LIKE ?1",
+      [format!("{PENDING}%")],
+      |r| r.get::<_, i64>(0),
+    )?;
+    Ok(n as usize)
   }
 
   /// Insert a row, or update every column the ingest owns on the existing one.
@@ -1115,56 +1063,6 @@ impl Manifest {
       },
     )?;
     Ok(rows.filter_map(|r| r.ok()).collect())
-  }
-
-  /// The library's salt: minted once, and marked `regenerate = 0`.
-  ///
-  /// Reading it is cheap and everyone can do it; *minting* it is what only an
-  /// empty database may do. Anything that writes a fresh manifest over an old one
-  /// inherits the row — which is how `rebuild` avoids minting a second salt and
-  /// orphaning every digest in the library.
-  ///
-  /// It is a `Result` rather than a default because the one caller that *writes*
-  /// must not proceed without a salt: a run that minted its own would stamp
-  /// digests no later run can reproduce. A caller that only reports — `stats` —
-  /// prints the failure instead of `?`-ing out of the rest of its own report.
-  pub fn library(&self) -> Result<Library> {
-    let conn = self.conn();
-    Ok(Library {
-      salt: conn
-        .query_row(
-          "SELECT value FROM meta WHERE key = ?1",
-          [SALT_KEY],
-          |r| r.get::<_, String>(0),
-        )
-        .with_context(|| {
-          format!("no `{SALT_KEY}` in the manifest")
-        })?,
-    })
-  }
-
-  /// Write the salt into a database that has just been created, instead of letting
-  /// `open` mint its own.
-  ///
-  /// This is the rule [`Library`] exists to state, applied: `rebuild` writes a fresh
-  /// manifest on purpose, and "generated on first open" applied to a rebuild would
-  /// mint a second salt — after which every `dir=` digest in the library stops
-  /// resolving, every source looks new, and the one run this plan declares
-  /// unacceptable is the run the plan shipped. So the value comes from the database
-  /// that was renamed aside, and `regenerate` is written `0` again rather than left
-  /// at the table's default, which is what keeps a *third* generation from happening
-  /// by accident.
-  ///
-  /// Deliberately not automatic on open: minting belongs to an empty database and
-  /// `open` cannot tell a new library from a rebuilt one. The caller knows, and says
-  /// so here.
-  pub fn inherit(&self, library: &Library) -> Result<()> {
-    self.conn().execute(
-      "INSERT INTO meta (key, value, regenerate) VALUES (?1, ?2, 0) \
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, regenerate = 0",
-      params![SALT_KEY, library.salt],
-    )?;
-    Ok(())
   }
 
   /// Counts for `photo-collect stats`. `min_category` is the probability at
@@ -1937,7 +1835,6 @@ mod tests {
   use crate::config::Occasions;
   use crate::decide::Decision;
   use crate::occasion;
-  use crate::provenance::dir_digest;
   use std::path::PathBuf;
 
   fn mem() -> Manifest {
@@ -2621,98 +2518,6 @@ mod tests {
     );
   }
 
-  /// A database on disk, for the fact that is only interesting across a re-open:
-  /// the path salt.
-  fn temp_db(tag: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
-      "pc-{tag}-{}-{}",
-      std::process::id(),
-      naming::now_secs()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = dir.join("db.sqlite3");
-    (dir, db)
-  }
-
-  /// The salt is minted on the first open of an empty database, and a second open
-  /// reads it rather than making a new one.
-  ///
-  /// The column is asserted as well as the value: `regenerate = 0` is the promise
-  /// that a future `rebuild` — which opens a *fresh* database on purpose — copies
-  /// the salt across instead of minting a second one, and a salt nobody can point
-  /// at is a library that silently re-reads itself.
-  #[test]
-  fn the_salt_is_minted_once() {
-    let (dir, db) = temp_db("salt");
-    let first = Manifest::open(&db).unwrap().library().unwrap();
-    assert_eq!(
-      first.salt.len(),
-      32,
-      "128 bits, hex: enough that a dictionary attack on a path digest has \
-       nothing to check a candidate against"
-    );
-    assert!(
-      first.salt.chars().all(|c| c.is_ascii_hexdigit()),
-      "{}",
-      first.salt
-    );
-
-    // Re-opening is not re-minting: the digest written into thirty thousand
-    // JPEGs has to mean the same thing next month.
-    let again = Manifest::open(&db).unwrap().library().unwrap();
-    assert_eq!(again.salt, first.salt);
-
-    // And the row says it may not be regenerated.
-    let m = Manifest::open(&db).unwrap();
-    let frozen: Vec<String> = m
-      .conn()
-      .prepare(
-        "SELECT key FROM meta WHERE regenerate = 0 ORDER BY key",
-      )
-      .unwrap()
-      .query_map([], |r| r.get(0))
-      .unwrap()
-      .map(|r| r.unwrap())
-      .collect();
-    assert_eq!(frozen, vec!["salt".to_string()]);
-    drop(m);
-    std::fs::remove_dir_all(&dir).unwrap();
-  }
-
-  /// A digest is only an identity handle if the same library keeps producing it,
-  /// and only *that* library keeps producing it.
-  #[test]
-  fn a_dir_digest_is_stable_and_changes_with_the_salt() {
-    let (dir, db) = temp_db("digest");
-    let salt = Manifest::open(&db).unwrap().library().unwrap().salt;
-    let zoo = "/photos/event-a";
-    let once = dir_digest(&salt, zoo);
-    assert_eq!(once.len(), 16, "sixteen hex digits");
-
-    // Re-opened: the same salt, so the same digest — which is what lets a file
-    // stamped last month still name the folder it came out of.
-    let reopened =
-      Manifest::open(&db).unwrap().library().unwrap().salt;
-    assert_eq!(
-      dir_digest(&reopened, zoo),
-      once,
-      "the same library digests the same folder to the same value"
-    );
-    // A different salt, which is what losing the row costs: every `dir=` in the
-    // library stops resolving, and one read pass puts them right.
-    assert_ne!(
-      dir_digest(&format!("{:0>32}", "other"), zoo),
-      once,
-      "a re-salted library does not"
-    );
-    assert_ne!(
-      dir_digest(&salt, "/photos/source-b/Pictures"),
-      once,
-      "and two folders are not one digest"
-    );
-    std::fs::remove_dir_all(&dir).unwrap();
-  }
-
   /// A scratch folder that outlives the assertions in a test that wants a real
   /// file on disk, which the cascade insists on before it moves a row.
   struct Scratch(PathBuf);
@@ -2884,42 +2689,6 @@ mod tests {
     let kept = m.get("/src/moved/b.jpg").unwrap().unwrap();
     assert_eq!(kept.status, Status::Excluded);
     assert_eq!(kept.decision.as_deref(), Some("exclude"));
-  }
-
-  /// A fresh database inherits the library's facts instead of minting its own.
-  ///
-  /// `open` mints on an empty database because a *new library* is owed a salt; a
-  /// rebuild opens one on purpose, and the difference is not visible from inside
-  /// `open`. So the caller says so, and the rows come back saying `regenerate = 0`
-  /// again — which is the column that stops a third generation happening by accident.
-  #[test]
-  fn a_rebuilt_database_inherits_the_salt_rather_than_minting_one() {
-    let (dir, db) = temp_db("inherit");
-    let prior = Manifest::open(&db).unwrap().library().unwrap();
-
-    let fresh = Manifest::open(&dir.join("fresh.sqlite3")).unwrap();
-    assert_ne!(
-      fresh.library().unwrap().salt,
-      prior.salt,
-      "opening really does mint, which is exactly why a rebuild may not rely on it"
-    );
-    fresh.inherit(&prior).unwrap();
-    let after = fresh.library().unwrap();
-    assert_eq!(after.salt, prior.salt);
-
-    let frozen: i64 = fresh
-      .conn()
-      .query_row(
-        "SELECT COUNT(*) FROM meta WHERE regenerate = 0",
-        [],
-        |r| r.get(0),
-      )
-      .unwrap();
-    assert_eq!(
-      frozen, 1,
-      "the inherited row still says nobody may regenerate it"
-    );
-    std::fs::remove_dir_all(&dir).unwrap();
   }
 
   /// A renamed row is renamed in the index too.

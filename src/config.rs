@@ -56,20 +56,22 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 # long_side = 2048                       # resize so the long side is at most this many pixels
 # quality = 92                           # JPEG quality (90-92 is visually lossless)
 # min_long_side = 640                    # under this many pixels on the long side, exclude it; 0 keeps every size
-# identity = "name"                      # what a JPEG says about where it came from:
-#                                         #   "plain" — src= the whole source path. Most debuggable, least private.
-#                                         #   "name"  — name= the filename in the clear, dir= its folder as a
-#                                         #             salted digest. The default: DSC_0412.CR3 says nothing
-#                                         #             about anyone, /photos/source-c/Documents does.
+# identity = "plain"                     # what a JPEG says about where it came from:
+#                                         #   "plain" — src= the whole source path. The default: most
+#                                         #             debuggable, least private.
 #                                         #   "none"  — nothing; sha= is the only handle. For a library you publish.
 #                                         # A file keeps whichever form it was written in until it is rewritten for
-#                                         # a reason that already existed, so this is a knob that loosens for free
-#                                         # and tightens only by rewriting the library (`--re-ask` re-encodes and
-#                                         # re-stamps; a caption pass merges into the packet already in the file).
-#                                         # Turning old digests back into paths is `rebuild`'s job, and it needs
-#                                         # the salt the digests were made with: `stats --show-salt` prints it, and
-#                                         # `rebuild --salt <that>` inherits it. So "plain" is the looser choice
-#                                         # only in the sense that it has nothing to lose.
+#                                         # a reason that already existed, so this key moves the library forward
+#                                         # lazily. Neither direction is free, and there is no dial: "plain" then
+#                                         # "none" does not undo itself, because the paths are already inside every
+#                                         # JPEG written and inside every one mailed, while "none" then "plain"
+#                                         # costs a re-encode to buy back something that library never had.
+#                                         # (`--re-ask` re-encodes and re-stamps; a caption pass merges into the
+#                                         # packet already in the file, so it never adopts a newly configured form.)
+#                                         # There is no middle setting on purpose: a form that hashed part of the
+#                                         # path and wrote the rest in the clear would make the database as
+#                                         # permanent as the photos, because a hashed folder cannot be turned
+#                                         # back into one without the value it was hashed with.
 
 # [workers]
 # count = 8                              # omitted or 0 = one per CPU
@@ -741,21 +743,20 @@ mod tests {
     Config::default().validate().unwrap();
   }
 
-  /// The conservative form is the default, and the only three forms are the
-  /// three the docs name. A fourth is refused by naming them, whether it came
-  /// from config.toml or from `--identity`.
+  /// The two forms are the two the docs name, and `plain` is the default. A third
+  /// word is refused by naming what was possible, whether it came from config.toml
+  /// or from `--identity`.
   #[test]
-  fn the_identity_form_defaults_to_name_and_takes_only_three() {
+  fn the_identity_form_defaults_to_plain_and_takes_only_two() {
     assert_eq!(
       Config::default().output.identity,
-      IdentityForm::Name,
-      "the default has to be the one that loosens for free"
+      IdentityForm::Plain,
+      "the default spells its claim in full, so nothing has to be resolved \
+       or handed over for a recovery to read it"
     );
-    for (word, want) in [
-      ("plain", IdentityForm::Plain),
-      ("name", IdentityForm::Name),
-      ("none", IdentityForm::None),
-    ] {
+    for (word, want) in
+      [("plain", IdentityForm::Plain), ("none", IdentityForm::None)]
+    {
       let c: Config =
         toml::from_str(&format!("[output]\nidentity = \"{word}\""))
           .unwrap();
@@ -767,7 +768,7 @@ mod tests {
       );
     }
 
-    // A fourth: refused, and by a sentence that lists what was possible. The
+    // A third word: refused, and by a sentence that lists what was possible. The
     // config file and the flag go through one parser, so they get one message.
     let file =
       toml::from_str::<Config>("[output]\nidentity = \"digest\"")
@@ -778,13 +779,43 @@ mod tests {
       .expect_err("`digest` is not a form either")
       .to_string();
     for message in [file, flag] {
-      for name in ["plain", "name", "none"] {
+      for name in ["plain", "none"] {
         assert!(
           message.contains(name),
           "{message:?} does not name {name}"
         );
       }
     }
+  }
+
+  /// `name` was the default until step 6, so a config still saying it is stale
+  /// rather than mistyped — and the message has to say which, because "expected
+  /// one of plain, none" leaves a reader looking for the setting that means
+  /// *filename in the clear*, which there is no longer any way to ask for.
+  ///
+  /// Refusing rather than quietly reading it as something else is the rule that
+  /// already rejects an unknown key: a config that no longer means what it says
+  /// stops the run instead of picking a side.
+  #[test]
+  fn the_retired_name_form_is_refused_by_explaining_itself() {
+    let message = "name"
+      .parse::<IdentityForm>()
+      .expect_err("`name` is not a form")
+      .to_string();
+    assert!(
+      message.contains("`name`"),
+      "names the word that was rejected: {message}"
+    );
+    assert!(
+      message.contains("gone"),
+      "says the form is gone rather than unrecognised: {message}"
+    );
+    // And it goes through the same door as any other word, so a config file
+    // saying it fails at startup rather than at the first JPEG.
+    assert!(toml::from_str::<Config>(
+      "[output]\nidentity = \"name\""
+    )
+    .is_err());
   }
 
   #[test]

@@ -12,19 +12,17 @@
 use crate::naming;
 use anyhow::{anyhow, bail, Context as _, Error, Result};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 use std::fs::File;
 use std::io::{Cursor, Error as IoError, Read};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::result::Result as StdResult;
 use std::str::FromStr;
 
 /// Lowercase hex, the spelling every digest in this tool takes: the source sha
-/// that keys a manifest row and the `dir=` digest written beside it. `sha2`
+/// that keys a manifest row and the perceptual hash written beside it. `sha2`
 /// 0.11's digest is a plain byte array with no `LowerHex`, and a two-push loop
 /// beats a `hex` dependency.
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -102,18 +100,14 @@ const UNICODE_CHARSET: &[u8; 8] = b"UNICODE\0";
 /// Where the source's identity is written.
 ///
 /// Which form a given file is in is told by the keys present in it and never by
-/// config, so a library written under `Plain` reads correctly the week the default
-/// becomes `Name`, and changing the default moves files forward lazily — the next
+/// config, so a library written in `plain` reads correctly the week the default
+/// becomes `none`, and changing the default moves files forward lazily — the next
 /// time one is rewritten for a reason that already existed. Without that rule a
 /// config key would silently decide how to read files that disagree with it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Identity {
   /// `src=<path>`: whole, as `roots()` canonicalized it.
   Plain(String),
-  /// `name=<basename>` and `dir=<salted digest of the parent directory>`: a human
-  /// handle in the clear, the tree that carries the personal information as
-  /// sixteen hex digits.
-  Name { dir: String, name: String },
   /// The `none` mode: identity is content only, so `sha=` is the whole handle.
   #[default]
   Content,
@@ -125,27 +119,32 @@ impl Identity {
   /// The reading half of the rule [`IdentityForm`] exists to be written by: a
   /// caller asking *what should I write* wants `[output] identity`, and a caller
   /// asking *what did this file write* wants this. `None` is the answer when the
-  /// identity spells nothing at all — the `none` form, or a path with no basename
-  /// in it — and a caller that has to pick something then falls back to config.
+  /// identity spells nothing at all — the `none` form — and a caller that has to
+  /// pick something then falls back to config.
   pub fn form(&self) -> Option<IdentityForm> {
     match self {
       Identity::Plain(_) => Some(IdentityForm::Plain),
-      Identity::Name { .. } => Some(IdentityForm::Name),
       Identity::Content => None,
     }
   }
 }
 
-/// `[output] identity`, and `--identity`: which of the three forms a *newly
+/// `[output] identity`, and `--identity`: which of the two forms a *newly
 /// stamped* file is written in.
 ///
 /// The one decision in this plan that cannot be revised without rewriting files,
-/// which is why the conservative form is the default. The two directions are not
-/// equally expensive: `Name` → `Plain` later costs nothing, because `rebuild` plus
-/// a mounted source tree turns every digest back into a path without reading a
-/// file, and anything written after that carries whatever is configured now.
-/// `Plain` → `Name` does not undo itself — the paths are already inside every
-/// JPEG, and the ones mailed out in spring are still mailed.
+/// which is why the two are on opposite sides of a privacy line rather than
+/// arranged along a dial. `plain` writes the source path out, and `Plain` → `None`
+/// does not undo itself — the paths are already inside every JPEG, and the ones
+/// mailed out in spring are still mailed. `None` → `Plain` costs a re-encode and
+/// buys nothing back that a `none` library ever had.
+///
+/// There is no middle form, and the reason is the database. A scheme that hashes
+/// part of a path and writes the rest in the clear makes the manifest as durable as
+/// the photos: a hashed folder cannot be turned back into one without the value it
+/// was hashed with, so a recovery needs that value handed to it, and losing it costs
+/// a read pass over every source. `plain` needs nothing and `none` needs nothing
+/// because each spells its claim in full.
 ///
 /// It decides what gets *written*, and nothing else: reading a file keys on which
 /// lines are present, so a library stamped under one form reads correctly under
@@ -156,35 +155,33 @@ impl Identity {
 #[serde(try_from = "String")]
 pub enum IdentityForm {
   /// The whole path, as `roots()` canonicalized it. The most debuggable and the
-  /// least private.
-  Plain,
-  /// The basename in the clear and its parent directory as `dir=<digest>`: a
-  /// handle a human can still `find` for, while the tree that carries other
-  /// people's names and folder habits becomes sixteen hex digits.
+  /// least private: everything a JPEG knows about where a photo came from is then
+  /// readable without this tool, which is the point and the price.
   #[default]
-  Name,
-  /// Neither. Identity is content only, which is perfect for matching and useless
+  Plain,
+  /// Nothing. Identity is content only, which is perfect for matching and useless
   /// for remembering — the form for a library you publish.
   None,
 }
 
 impl IdentityForm {
-  /// All three, which is what the error naming them is built from.
-  const ALL: [IdentityForm; 3] =
-    [IdentityForm::Plain, IdentityForm::Name, IdentityForm::None];
+  /// Both, which is what the error naming them is built from.
+  const ALL: [IdentityForm; 2] =
+    [IdentityForm::Plain, IdentityForm::None];
 
   /// The word this form is spelled with: in config, in `--identity`, in `stats`,
   /// and in the sentence that refuses anything else.
   pub fn as_str(self) -> &'static str {
     match self {
       IdentityForm::Plain => "plain",
-      IdentityForm::Name => "name",
       IdentityForm::None => "none",
     }
   }
 
-  /// The three words, in order — the whole of what was possible, for the error
-  /// that says a fourth is not.
+  /// The two words, in order — the whole of what was possible, for the error that
+  /// says a third is not. That error names one more word on its own account:
+  /// `name`, the form this build no longer writes, was the default until step 6,
+  /// so a config left saying it is stale rather than mistyped.
   fn names() -> String {
     Self::ALL
       .iter()
@@ -194,38 +191,24 @@ impl IdentityForm {
   }
 
   /// How `source` — a path in the canonical spelling `roots()` produced, which is
-  /// also what the manifest keys its row with — is named inside a file, given the
-  /// library's salt.
+  /// also what the manifest keys its row with — is named inside a file.
   ///
   /// Canonicalizing again here would be the bug: macOS rewrites `/var` and `/home`
   /// to their firmlink spellings, so a second `canonicalize` could disagree with
-  /// the first and every digest would mismatch on every run. One spelling, from
-  /// one place.
-  pub fn identity(self, salt: &str, source: &Path) -> Identity {
+  /// the first and every path written would mismatch on every run. One spelling,
+  /// from one place.
+  pub fn identity(self, source: &Path) -> Identity {
     match self {
       IdentityForm::Plain => {
         Identity::Plain(source.to_string_lossy().into_owned())
       }
-      // A path with no basename has no human-readable handle in it at all, and
-      // `Content` claims nothing rather than writing an empty `name=` — an
-      // absent field is an absent line, not an empty one.
-      IdentityForm::Name => match source.file_name() {
-        Some(name) => Identity::Name {
-          dir: source
-            .parent()
-            .map(|dir| dir_digest(salt, &dir.to_string_lossy()))
-            .unwrap_or_default(),
-          name: name.to_string_lossy().into_owned(),
-        },
-        None => Identity::Content,
-      },
       IdentityForm::None => Identity::Content,
     }
   }
 }
 
 /// The one parser: `[output] identity` reaches it through serde's `try_from` and
-/// `--identity` through `str::parse`, so a fourth word is refused the same way
+/// `--identity` through `str::parse`, so a third word is refused the same way
 /// whichever door it came in by.
 impl FromStr for IdentityForm {
   type Err = Error;
@@ -236,49 +219,29 @@ impl FromStr for IdentityForm {
       .find(|form| form.as_str() == word)
       .ok_or_else(|| {
         anyhow!(
-          "unknown identity form {word:?}: expected one of {}",
-          Self::names()
+          "unknown identity form {word:?}: expected one of {}{}",
+          Self::names(),
+          if word == "name" {
+            " — `name` is gone: it hashed the folder rather than writing it, and a \
+             hashed folder cannot be turned back into one without the database, \
+             which is what made the manifest something a recovery had to have"
+          } else {
+            ""
+          }
         )
       })
   }
 }
 
 /// Config spells the form with the same word `as_str` returns, and reaches
-/// `FromStr` through it — so a fourth word in `config.toml` is refused by the
-/// same sentence as a fourth word on the command line.
+/// `FromStr` through it — so a third word in `config.toml` is refused by the
+/// same sentence as a third word on the command line.
 impl TryFrom<String> for IdentityForm {
   type Error = Error;
 
   fn try_from(word: String) -> StdResult<Self, Error> {
     word.parse()
   }
-}
-
-/// `dir=`: `sha256(salt ‖ canonical parent dir)`, first sixteen hex digits.
-///
-/// Over the absolute parent rather than the path relative to a configured root,
-/// for two reasons. A library's `sources` is a deep, hand-curated list — a
-/// per-event folder like `/photos/event-a`
-/// beside a per-person one like `/photos/source-b/Pictures` — so a root-relative
-/// digest would hash an empty string for most of the library and carry almost no
-/// discrimination; and it would make the meaning of a written file depend on how
-/// the config happens to slice the tree, which is a list that exists to be
-/// consolidated.
-///
-/// What that costs is a remount tax: moving or renaming the share changes every
-/// digest. The bill is bounded and paid once per move — the cascade resolves it
-/// by `sha=`, so it is one pass of reads, no decode, no encode, no model call —
-/// and a library whose sources are not mounted at all still gets a route out:
-/// `rebuild` keys those rows by the digest itself, and the next run with the tree
-/// back turns every one of them into a path.
-pub(crate) fn dir_digest(salt: &str, parent: &str) -> String {
-  let mut hasher = Sha256::new();
-  hasher.update(salt.as_bytes());
-  hasher.update(parent.as_bytes());
-  let digest = hasher.finalize();
-  // 8 of the 32 bytes: enough that a birthday collision needs billions of
-  // directories, short enough to stay legible in `exiftool` output beside it.
-  hex(&digest[..8])
 }
 
 /// What a stamped JPEG says about the photo it came from.
@@ -293,9 +256,9 @@ pub struct Provenance {
   /// The source's size in bytes.
   ///
   /// Redundant with the manifest on purpose. Size and mtime *are* the cascade's
-  /// cache key, so writing them into the file is what lets a rebuild with no
-  /// source tree mounted produce rows that match on the next run instead of rows
-  /// that mismatch on every file and re-pay a whole hashing pass.
+  /// cache key, and a rebuild reads no source tree at all, so these two numbers in
+  /// the file are what let it write rows the next run agrees with instead of rows
+  /// that mismatch on every photo and re-pay a whole hashing pass.
   pub size: Option<i64>,
   /// The source's mtime in nanoseconds: the other half of that cache key, and a
   /// cache key and nothing else. It is never identity.
@@ -477,10 +440,6 @@ impl Provenance {
     lines.maybe("taken", self.taken.as_deref());
     match &self.identity {
       Identity::Plain(path) => lines.maybe("src", Some(path)),
-      Identity::Name { dir, name } => {
-        lines.maybe("dir", Some(dir));
-        lines.maybe("name", Some(name));
-      }
       Identity::Content => {}
     }
     lines.maybe("ans", self.answers.as_deref());
@@ -717,26 +676,6 @@ fn parse(text: &str) -> Result<Option<Provenance>> {
           out.identity = Identity::Plain(value.to_string());
         }
       }
-      // The presence of the keys is what says which form a file is in, so `dir`
-      // and `name` have to land on one value together rather than each replacing
-      // whatever was there.
-      "dir" | "name" => {
-        let (dir, name) = match &out.identity {
-          Identity::Name { dir, name } => (dir.clone(), name.clone()),
-          _ => (String::new(), String::new()),
-        };
-        out.identity = if key == "dir" {
-          Identity::Name {
-            dir: value.to_string(),
-            name,
-          }
-        } else {
-          Identity::Name {
-            dir,
-            name: value.to_string(),
-          }
-        };
-      }
       "ans" => {
         out.answers.get_or_insert_with(|| value.to_string());
       }
@@ -746,7 +685,10 @@ fn parse(text: &str) -> Result<Option<Provenance>> {
       "dup" => out.dup.push(value.to_string()),
       // A key this build does not know is a field added by a later one. `pc` says
       // whether the rules apply; ignoring the rest is what keeps a newer library
-      // readable rather than unreadable.
+      // readable rather than unreadable. That covers `dir=` and `name=`, the
+      // digested-folder form this build no longer writes: a file holding them says
+      // nothing it can be asked about rather than something wrong, and a re-encode
+      // (`--re-ask`) writes it in whichever form is configured now.
       _ => {}
     }
   }
@@ -1221,11 +1163,10 @@ pub fn write_stamped(path: &Path, jpeg: &[u8]) -> Result<()> {
 /// Three things it deliberately does not do.
 ///
 /// **It keeps the file's own form.** A packet that says `src=` gets a new whole
-/// path and one that says `dir=` and `name=` gets a new digest and the same
-/// basename; `[output] identity` is not consulted, because a file's form is told by
-/// the file. Loosening a library is still a re-encode (`--re-ask`) and nothing here
-/// takes that decision away from the operator — least of all as a side effect of a
-/// directory rename.
+/// path, and one that says nothing stays saying nothing; `[output] identity` is not
+/// consulted, because a file's form is told by the file. Tightening a library is
+/// still a re-encode (`--re-ask`) and nothing here takes that decision away from
+/// the operator — least of all as a side effect of a directory rename.
 ///
 /// **It writes nothing when it has nothing to say.** A packet in the `none` form
 /// claims nothing about where the photo came from, so there is nothing to correct;
@@ -1244,17 +1185,13 @@ pub fn write_stamped(path: &Path, jpeg: &[u8]) -> Result<()> {
 /// key; rewriting every keeper in the library to keep a *hint* current on a night
 /// an rsync moved mtimes about is exactly the write-for-nothing this function's
 /// whole design argues against. A rebuild that reads stale ones back costs one read
-/// pass on the next run, which is the same bounded tax the salt is worth.
+/// pass on the next run, which is the bounded tax a rename is worth.
 ///
 /// A rename is the one packet edit that can make a payload *longer*, so it is the one
 /// that can cause a drop on its own account — a `plain` path twice the length of the
 /// old one pushes `ans` or `alt` over the ceiling. Those come back in [`Retitled`] for
 /// the caller to say out loud: degrading is the designed outcome, silence is not.
-pub fn retitle(
-  path: &Path,
-  source: &str,
-  salt: &str,
-) -> Result<Retitled> {
+pub fn retitle(path: &Path, source: &str) -> Result<Retitled> {
   let jpeg = std::fs::read(path)
     .with_context(|| format!("reading {}", path.display()))?;
   let Some(prov) = from_exif(&jpeg)? else {
@@ -1264,7 +1201,7 @@ pub fn retitle(
   let Some(form) = prov.identity.form() else {
     return Ok(Retitled::default());
   };
-  let want = form.identity(salt, Path::new(source));
+  let want = form.identity(Path::new(source));
   if prov.identity == want {
     return Ok(Retitled::default());
   }
@@ -1322,87 +1259,33 @@ pub fn is_pending(src: &str) -> bool {
 }
 
 impl Identity {
-  /// The path this identity names, given a way to turn a `dir=` digest back into
-  /// the directory it was made from.
+  /// The key a manifest row is written under for a photo this identity describes:
+  /// the source path, or — for a file that names none — a placeholder admitting as
+  /// much.
   ///
-  /// `plain` needs nothing — the path *is* the claim — and `none` can never answer,
-  /// which is that mode's named cost rather than a bug to work around.
+  /// `plain` always answers, and that is what step 6 bought: a rebuilt row's key
+  /// stopped depending on whether a source tree was mounted to resolve anything
+  /// against, because the path in the packet *is* the claim. `none` can never
+  /// answer, so its rows are keyed by the content hash — and the cascade, which
+  /// resolves sources by `sha=` and is allowed to rename a row keyed by a
+  /// placeholder precisely because a placeholder claims nothing, hands each one its
+  /// path the first time it meets the file again. That is the whole of "`none`
+  /// re-keys by content hash and the next ingest re-meets them by hash": one read
+  /// per photo, no model call, and no invented path in the meantime.
   ///
-  /// This is v3 step 6's other direction: a directory digest resolving to a real
-  /// path "without reading a single file", because the digest was computed over the
-  /// spelled-out directory and the caller is standing in it.
-  ///
-  /// Private, with [`Identity::row_key`] the one public way to key a photo: resolving
-  /// an identity and falling back when it will not resolve is one decision, and a
-  /// caller that reaches the first half on its own has to answer the second one
-  /// itself, two readers apart.
-  fn source(
-    &self,
-    dirs: &HashMap<String, PathBuf>,
-  ) -> Option<String> {
+  /// `None` is the one photo with neither: a packet naming no path and carrying no
+  /// content hash. What that costs is spelled by the caller's last handle on it —
+  /// [`pending_out`] for a JPEG whose own file name is all that is left.
+  pub fn row_key(&self, sha: Option<&str>) -> Option<String> {
     match self {
       Identity::Plain(path) => Some(path.clone()),
-      Identity::Name { dir, name } => dirs
-        .get(dir)
-        .map(|parent| parent.join(name))
-        .map(|path| path.to_string_lossy().into_owned()),
-      Identity::Content => None,
-    }
-  }
-
-  /// What a row is keyed by when this identity cannot be turned into a path.
-  ///
-  /// A row needs a unique key and a `rebuild` with no source tree mounted has only
-  /// what the JPEG says, which in the default form is a digest and a basename. So
-  /// the digest goes into the key verbatim, and the cascade — which resolves sources
-  /// by content hash, and is allowed to rename a row keyed by a placeholder precisely
-  /// because a placeholder claims nothing — turns it into a path the first time it
-  /// sees the real one with a mount available. That is the whole of "the row is
-  /// rebuilt carrying the digest and the cascade fills in the path on the next run".
-  ///
-  /// `sha` is the fallback for the `none` form, which says nothing about where a
-  /// photo came from: identity is content only, so content is what the key holds.
-  /// `None` for a `plain` identity, which always resolves and so never needs one, and
-  /// for a content identity with no hash — the case [`Identity::row_key`] hands to
-  /// the caller.
-  fn pending(&self, sha: Option<&str>) -> Option<String> {
-    match self {
-      Identity::Plain(_) => None,
-      Identity::Name { dir, name } if name.is_empty() => {
-        Some(format!("{PENDING}dir={dir}"))
-      }
-      Identity::Name { dir, name } => {
-        Some(format!("{PENDING}dir={dir}/{name}"))
-      }
       Identity::Content => {
         sha.map(|sha| format!("{PENDING}sha={sha}"))
       }
     }
   }
 
-  /// The key a manifest row is written under for a photo this identity describes: the
-  /// source path when something resolves one, and the placeholder `pending` spells
-  /// when nothing does.
-  ///
-  /// Every reader of a library keys through here rather than calling `source` and
-  /// `pending` itself, because those two are one decision: resolving an identity and
-  /// deciding what to do when it will not resolve are not two questions, and a caller
-  /// that reaches only the first has to answer the second two modules away — usually
-  /// by inventing a fallback nobody else agrees with.
-  ///
-  /// `None` is the one photo neither half can name: no path, no digest, no content
-  /// hash. What that costs is spelled by the caller's last handle on it —
-  /// [`pending_out`] for a JPEG whose own file name is all that is left.
-  pub fn row_key(
-    &self,
-    sha: Option<&str>,
-    dirs: &HashMap<String, PathBuf>,
-  ) -> Option<String> {
-    self.source(dirs).or_else(|| self.pending(sha))
-  }
-
-  /// Where the source came from, spelled as text: one `;`-joined string that says
-  /// which form it is in — `src=<path>`, or `dir=` and `name=` — and nothing at all
+  /// Where the source came from, spelled as text: `src=<path>`, or nothing at all
   /// for the `none` form.
   ///
   /// [`parse_identity`], immediately below, is its inverse, and together they are the
@@ -1411,13 +1294,10 @@ impl Identity {
   /// writer and the reader is the worst kind of bug this tool has: it is invisible
   /// until the manifest is gone, it costs the duplicates in a cluster rather than
   /// erroring, and it reports success the whole way. So the spelling lives beside the
-  /// keys, where the three forms are one `match` rather than three.
+  /// keys, where both forms are one `match` rather than two.
   pub fn record(&self) -> String {
     match self {
       Identity::Plain(path) => format!("src={path}"),
-      Identity::Name { dir, name } => {
-        format!("dir={dir};name={name}")
-      }
       // `none` claims nothing about where a photo came from, and an empty cell says
       // that rather than a zero or an "unknown" that reads like a value.
       Identity::Content => String::new(),
@@ -1427,48 +1307,39 @@ impl Identity {
 
 /// The placeholder for a JPEG that names nothing at all: `#out=<its own file name>`.
 ///
-/// A packet with no path, no digest and no content hash is a file that cannot say
-/// where it came from *or* what it is, so the last thing that can make its row unique
-/// is the file it was read out of — which at least keeps two such photos apart.
-/// [`crate::rebuild`] is the only reader that meets one, and only for a file stamped
-/// by a `none` build that had no sha to write.
+/// A packet with no path and no content hash cannot say where it came from *or* what
+/// it is, so the last thing that can make its row unique is the file it was read out
+/// of — which at least keeps two such photos apart.
+///
+/// Plainly stated: nothing in this build writes one. Both stamping paths carry a
+/// `sha=`, and `sha=` is not in the order the payload degrades in, so a packet of
+/// ours always has a content hash to be keyed by. The only way to meet a photo with
+/// neither is a file whose `src=` and `sha=` were stripped by something *else* — a
+/// scrub that left `pc=` standing, which is still the claim that the block is ours.
+/// It is kept for that, and for what the alternative costs: with no key left,
+/// `rebuild` would omit the photo from the very manifest it was written to complete,
+/// silently — the one failure this command exists to make impossible.
 pub fn pending_out(jpeg: &str) -> String {
   format!("{PENDING}out={jpeg}")
 }
 
-/// An identity read back out of its `;`-joined spelling: `src=<path>`, or
-/// `dir=<digest>` and `name=<basename>`.
+/// An identity read back out of its spelled-out form: `src=<path>`, and nothing
+/// else.
 ///
 /// [`Identity::record`] is the writer, and one text serves both places an identity is
 /// spelled out rather than stored in a column: a `dup=` line's tail and a JPEG's own
-/// `src=`/`dir=` fields. A reader that drifts from the writer would quietly stop
-/// matching its own files. The `d=<hamming>` field a cluster line carries is ignored
-/// here — it is the distance, not the identity — and so is any key this build does
-/// not know.
+/// `src=` field. A reader that drifts from the writer would quietly stop matching its
+/// own files. The `d=<hamming>` field a cluster line carries is ignored here — it is
+/// the distance, not the identity — and so is any key this build does not know.
 ///
 /// Text that names nothing at all comes back as [`Identity::Content`], which is the
 /// `none` form and not a parse failure: nothing here may turn a value it does not
-/// recognise into a claim. A basename containing `;` is the one input that does not
-/// survive the round trip; the writer has the same limit, so a file and the list it
-/// was written into are wrong the same way rather than differently.
+/// recognise into a claim. A path containing `;` survives because this takes the rest
+/// of the text rather than splitting it, which is the half of the codec
+/// [`crate::cluster::parse_name`] exists to get right.
 pub fn parse_identity(text: &str) -> Identity {
-  if let Some(path) = text.strip_prefix("src=") {
-    return Identity::Plain(path.to_string());
-  }
-  let mut dir = None;
-  let mut name = None;
-  for field in text.split(';') {
-    match field.split_once('=') {
-      Some(("dir", value)) => dir = Some(value.to_string()),
-      Some(("name", value)) => name = Some(value.to_string()),
-      _ => {}
-    }
-  }
-  match dir {
-    Some(dir) => Identity::Name {
-      dir,
-      name: name.unwrap_or_default(),
-    },
+  match text.strip_prefix("src=") {
+    Some(path) => Identity::Plain(path.to_string()),
     None => Identity::Content,
   }
 }
@@ -1693,10 +1564,9 @@ mod tests {
           .into(),
       ),
       dup: vec![],
-      identity: Identity::Name {
-        dir: "9f2c8ab13c4d5e6f".into(),
-        name: "DSC_0412.CR3".into(),
-      },
+      identity: Identity::Plain(
+        "/photos/source-a/DSC_0412.CR3".into(),
+      ),
     }
   }
 
@@ -1752,7 +1622,6 @@ mod tests {
       identity: Identity::Plain("/photos/source-a/a.jpg".into()),
       ..prov()
     };
-    let named = prov();
     let content = Provenance {
       identity: Identity::Content,
       ..prov()
@@ -1764,73 +1633,71 @@ mod tests {
       !text.contains("dir=") && !text.contains("name="),
       "one form per file: {text}"
     );
-    let named_text = text_of_lines(&named);
-    assert!(named_text.contains("dir=9f2c8ab13c4d5e6f\n"));
-    assert!(named_text.contains("name=DSC_0412.CR3\n"));
-    assert!(!named_text.contains("src="));
     let bare = text_of_lines(&content);
     assert!(!bare.contains("src=") && !bare.contains("dir="));
     assert!(!bare.contains("name="), "not even an empty one: {bare}");
 
     // And each reads back as the form it was written in, with no config in sight.
-    for p in [&plain, &named, &content] {
+    for p in [&plain, &content] {
       let stamped = stamp_of(p, &real_jpeg(48));
       assert_eq!(from_exif(&stamped).unwrap().as_ref(), Some(p));
     }
   }
 
-  /// One source, three forms, and an argument about which half of the path each
-  /// of them hides.
+  /// The keys the digested-folder form wrote are ignored rather than guessed at.
+  ///
+  /// Nothing here writes them any more, and a reader that reconstructed a *claim*
+  /// from a digest it cannot verify would be inventing a path — the one thing this
+  /// file refuses to do with a value it does not understand. So the file says
+  /// nothing about its source, which is the `none` reading, and a re-encode writes
+  /// it in whichever form is configured.
   #[test]
-  fn the_three_forms_of_one_source() {
-    let salt = "9f2c8ab13c4d5e6f";
+  fn a_retired_dir_key_is_ignored_rather_than_resolved() {
+    let p = parse(
+      "pc=1\nsha=deadbeef\ndir=9f2c8ab13c4d5e6f\nname=DSC_0412.CR3\n",
+    )
+    .unwrap()
+    .expect("the packet is ours");
+    assert_eq!(p.identity, Identity::Content);
+    assert_eq!(
+      p.sha256.as_deref(),
+      Some("deadbeef"),
+      "and the rest of it still reads"
+    );
+  }
+
+  /// One source, two forms, and the whole argument about what each of them costs.
+  #[test]
+  fn the_two_forms_of_one_source() {
     let zoo =
       "/photos/event-b";
-    let ann = "/photos/source-b/Pictures";
-    // Two sources in one folder: the basename is the only thing that differs,
-    // which is exactly why the basename is the part left in the clear.
     let one = Path::new(zoo).join("DSC_0412.CR3");
-    let two = Path::new(zoo).join("DSC_0413.CR3");
 
     assert_eq!(
-      IdentityForm::Plain.identity(salt, &one),
+      IdentityForm::Plain.identity(&one),
       Identity::Plain(format!("{zoo}/DSC_0412.CR3")),
       "`plain` is the whole path, and the whole tree with it"
     );
     assert_eq!(
-      IdentityForm::None.identity(salt, &one),
+      IdentityForm::None.identity(&one),
       Identity::Content,
       "`none` claims nothing at all"
     );
-
-    let Identity::Name { dir, name } =
-      IdentityForm::Name.identity(salt, &one)
-    else {
-      panic!("`name` writes the `name` form");
-    };
-    assert_eq!(name, "DSC_0412.CR3", "a handle you can `find` for");
-    assert_eq!(dir, dir_digest(salt, zoo));
-    let Identity::Name { dir: same, .. } =
-      IdentityForm::Name.identity(salt, &two)
-    else {
-      panic!("`name` writes the `name` form");
-    };
+    // The line the two forms are a choice between: `plain` says where the photo
+    // came from and needs nothing to do it, and `none` says nothing and needs
+    // nothing either. What there is no longer any way to ask for is the middle —
+    // a folder hashed with a value held somewhere else, which could not be read
+    // back without that value.
+    let keyed = format!("{zoo}/DSC_0412.CR3");
     assert_eq!(
-      dir, same,
-      "and every photo in one folder carries one digest, because the digest is \
-       of the folder and not of the file"
+      Identity::Plain(keyed.clone()).row_key(None).as_deref(),
+      Some(keyed.as_str()),
+      "a `plain` row is keyed by the path itself, mounted or not"
     );
-    assert_ne!(
-      dir,
-      dir_digest(salt, ann),
-      "two folders are two digests, so a `dir=` still groups by tree"
+    assert_eq!(
+      Identity::Content.row_key(Some("ab12")).as_deref(),
+      Some("#sha=ab12")
     );
-    for secret in ["Alan", "Ann", "ExampleLocation", "2008", "mnt"] {
-      assert!(
-        !dir.contains(secret),
-        "the digest is not a spelling of {secret}"
-      );
-    }
   }
 
   /// A path with a space and an `=` in it is the reason the payload is line
@@ -2159,25 +2026,24 @@ mod tests {
   ///
   /// This is the only pass that edits a keeper's packet with no source to read and no
   /// re-encode to hide behind, so each way it could do damage is asserted: loosening a
-  /// library written in `name` because config currently says `plain`, losing the
+  /// library written in `none` because config currently says `plain`, losing the
   /// caption and cluster that rode along, and stamping the whole library a second time
   /// on the run *after* the renamed folder, when every packet already tells the truth.
   #[test]
   fn retitling_corrects_the_source_and_nothing_else() {
-    let salt = "0123456789abcdef0123456789abcdef";
     let old = "/photos/event-a/DSC_0412.CR3";
     let new =
       "/photos/event-d/DSC_0412.CR3";
 
     let p = Provenance {
-      dup: vec![format!("{};dir=aaaa;name=b.jpg", "c".repeat(64))],
-      identity: IdentityForm::Name.identity(salt, Path::new(old)),
+      dup: vec![format!("{};src=/mnt/share/b.jpg", "c".repeat(64))],
+      identity: IdentityForm::Plain.identity(Path::new(old)),
       ..prov()
     };
     let file =
       TempFile::new("retitle.jpg", &stamp_of(&p, &real_jpeg(48)));
 
-    let did = retitle(&file.0, new, salt).unwrap();
+    let did = retitle(&file.0, new).unwrap();
     assert!(did.wrote, "the packet named a path that is gone");
     assert!(did.dropped.is_empty(), "{:?}", did.dropped);
 
@@ -2186,8 +2052,8 @@ mod tests {
       .expect("still stamped");
     assert_eq!(
       back.identity,
-      IdentityForm::Name.identity(salt, Path::new(new)),
-      "a new digest, the same basename, and no `src=` because config said so"
+      Identity::Plain(new.into()),
+      "the new path, and nothing else touched"
     );
     assert_eq!(back.alt, p.alt, "a rename does not cost a caption");
     assert_eq!(back.dup, p.dup, "nor the cluster it stands for");
@@ -2198,7 +2064,7 @@ mod tests {
     // them: `false` is what keeps a folder rename at one pass over the library rather
     // than one per run forever after.
     let bytes = std::fs::read(&file.0).unwrap();
-    let again = retitle(&file.0, new, salt).unwrap();
+    let again = retitle(&file.0, new).unwrap();
     assert!(!again.wrote, "these bytes already told the truth");
     assert_eq!(std::fs::read(&file.0).unwrap(), bytes);
 
@@ -2214,14 +2080,14 @@ mod tests {
       &stamp_of(&bare, &real_jpeg(48)),
     );
     let before = std::fs::read(&none.0).unwrap();
-    assert!(!retitle(&none.0, new, salt).unwrap().wrote);
+    assert!(!retitle(&none.0, new).unwrap().wrote);
     assert_eq!(std::fs::read(&none.0).unwrap(), before);
 
     // And a keeper written before there were packets gets none from a rename: a pass
     // that starts from a finished JPEG cannot compute a `sha=`, and half a packet is
     // worse than none.
     let unstamped = TempFile::new("retitle-bare.jpg", &real_jpeg(48));
-    assert!(!retitle(&unstamped.0, new, salt).unwrap().wrote);
+    assert!(!retitle(&unstamped.0, new).unwrap().wrote);
     assert_eq!(
       std::fs::read(&unstamped.0).unwrap(),
       real_jpeg(48),
@@ -2548,104 +2414,54 @@ mod tests {
     ));
   }
 
-  /// Each form turns back into the path it was made from, given the digests of the
-  /// directories that were walked — and the `none` form does not, which is the mode's
-  /// named cost rather than a bug to work around.
+  /// What a row is keyed by, for each of the two forms — and the guarantee the
+  /// cascade leans on, that a key which is not a path is never mistaken for one.
+  ///
+  /// The `plain` half is what step 6 bought: the answer no longer depends on whether
+  /// a source tree is mounted to resolve anything against, so two rebuilds of one
+  /// library write the same keys whatever is plugged in. The `none` half is that
+  /// mode's price, stated rather than smoothed over.
   #[test]
-  fn an_identity_resolves_to_a_path_only_when_the_tree_is_mounted() {
-    let salt = "0123456789abcdef0123456789abcdef";
-    let zoo =
-      Path::new("/photos/event-b");
-    let file = zoo.join("DSC_0412.CR3");
-    let name = IdentityForm::Name.identity(salt, &file);
-    assert_eq!(name.source(&HashMap::new()), None, "nothing mounted");
-
-    let mut dirs = HashMap::new();
-    dirs.insert(
-      dir_digest(salt, &zoo.to_string_lossy()),
-      zoo.to_path_buf(),
-    );
+  fn a_row_is_keyed_by_its_path_or_by_admission_that_it_has_none() {
+    let file = "/photos/source-b/Pictures/IMG_1234.HEIC";
     assert_eq!(
-      name.source(&dirs).as_deref(),
-      Some(
-        "/photos/event-b/DSC_0412.CR3"
-      ),
-      "and the digest names the folder it was standing in"
+      IdentityForm::Plain
+        .identity(Path::new(file))
+        .row_key(Some("ab12"))
+        .as_deref(),
+      Some(file),
+      "`plain` answers with the path, mounted or not, with or without a hash"
     );
-
-    // `plain` never needs a map, because its identity is the path.
-    let plain = IdentityForm::Plain.identity(salt, &file);
+    // The `none` form falls back to content, which is all it has.
     assert_eq!(
-      plain.source(&HashMap::new()).as_deref(),
-      Some(
-        "/photos/event-b/DSC_0412.CR3"
-      )
+      Identity::Content.row_key(Some("ab12")).as_deref(),
+      Some("#sha=ab12")
     );
-    // `none` cannot answer at any mount.
-    assert_eq!(
-      IdentityForm::None.identity(salt, &file).source(&dirs),
-      None
-    );
-  }
-
-  /// What a row is keyed by when its file cannot name a path — and the guarantee the
-  /// cascade leans on, that such a key is never mistaken for one.
-  #[test]
-  fn a_row_with_no_source_is_keyed_by_what_it_does_know() {
-    let salt = "0123456789abcdef0123456789abcdef";
-    let file = Path::new("/photos/source-b/Pictures/IMG_1234.HEIC");
-    let name = IdentityForm::Name.identity(salt, file);
-    // Nothing mounted, so the digest is the whole key.
-    let key = name.row_key(Some("ab12"), &HashMap::new()).unwrap();
-    assert!(is_pending(&key), "{key}");
-    assert!(key.starts_with("#dir="), "{key}");
     // A path-shaped key would let `mark_gone` retire a row under a root it was never
     // inside, and let the cascade's "did this path vanish?" test answer a question
     // the row never asked.
-    assert!(!Path::new(&key).starts_with("/"));
-    assert!(
-      !key.contains("/photos/source-b"),
-      "the digest, not the tree"
-    );
-
-    // The `none` form falls back to content, which is all it has.
+    assert!(is_pending("#sha=ab12"));
+    assert!(!Path::new("#sha=ab12").starts_with("/"));
     assert_eq!(
-      Identity::Content
-        .row_key(Some("ab12"), &HashMap::new())
-        .as_deref(),
-      Some("#sha=ab12")
-    );
-    assert_eq!(
-      Identity::Content.row_key(None, &HashMap::new()),
+      Identity::Content.row_key(None),
       None,
-      "no path and no hash is nothing to key by, which is what the two \
-       last-resort spellings exist to name"
-    );
-    // `plain` always resolves, so it never needs a placeholder and never needs a
-    // map to resolve against.
-    assert_eq!(
-      Identity::Plain("/mnt/share/a.jpg".into())
-        .row_key(None, &HashMap::new())
-        .as_deref(),
-      Some("/mnt/share/a.jpg")
+      "no path and no hash is nothing to key by, which is what the \
+       last-resort spelling exists to name"
     );
   }
 
   /// The spelling a `dup=` line is written in comes back out the way it went in —
-  /// including a `plain` path that holds both a space and an `=`.
+  /// including a `plain` path that holds a space, an `=` and a `;`.
   #[test]
   fn an_identity_cell_round_trips_through_its_own_spelling() {
-    let salt = "0123456789abcdef0123456789abcdef";
     for path in [
       "/photos/event-a/DSC_0412.CR3",
       "/mnt/share/source-folder/example-event/IMG_1.HEIC",
       "/mnt/share/Καλημέρα/φωτο.jpg",
+      "/mnt/share/two;halves/one.jpg",
     ] {
-      let file = Path::new(path);
-      for form in [IdentityForm::Plain, IdentityForm::Name] {
-        let want = form.identity(salt, file);
-        assert_eq!(parse_identity(&want.record()), want);
-      }
+      let want = IdentityForm::Plain.identity(Path::new(path));
+      assert_eq!(parse_identity(&want.record()), want, "{path}");
     }
     // The `none` form's empty cell, and the `d=<hamming>` field a cluster line
     // carries, which is a distance and not part of the identity.
@@ -2654,11 +2470,16 @@ mod tests {
       Identity::Content
     );
     assert_eq!(
-      parse_identity("d=3;dir=aaaa;name=b.jpg"),
-      Identity::Name {
-        dir: "aaaa".into(),
-        name: "b.jpg".into()
-      }
+      parse_identity("d=3"),
+      Identity::Content,
+      "a distance is not an identity"
+    );
+    // And a cell written by the retired digested form is not a claim about a path:
+    // there is no value left that could turn the digest back into one, so the line
+    // names nothing rather than something unverifiable.
+    assert_eq!(
+      parse_identity("dir=aaaa;name=b.jpg"),
+      Identity::Content
     );
   }
 }

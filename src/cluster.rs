@@ -158,7 +158,6 @@ impl Pass {
 pub fn refresh(
   manifest: &Manifest,
   configured: IdentityForm,
-  salt: &str,
 ) -> Result<Pass> {
   let rows = manifest.cluster_rows()?;
   let by_path: HashMap<&str, &ClusterRow> = rows
@@ -216,10 +215,10 @@ pub fn refresh(
         }
         Reading::Provenanced(prov) => (
           // A packet that names nothing about itself is the `none`
-          // form on purpose, and writing a directory digest and a
-          // basename into it because config has since moved on is
-          // the one direction a config change is not free to take:
-          // `none` is the form for a library you publish.
+          // form on purpose, and writing the keeper's path into it
+          // because config has since moved on is the one direction a
+          // config change is not free to take: `none` is the form for
+          // a library you publish.
           prov.identity.form().unwrap_or(IdentityForm::None),
           prov.dup.clone(),
           None,
@@ -232,11 +231,11 @@ pub fn refresh(
           Vec::new(),
           Some(Seed {
             sha: by_path[keeper].sha256.clone(),
-            identity: configured.identity(salt, Path::new(keeper)),
+            identity: configured.identity(Path::new(keeper)),
           }),
         ),
       };
-    let names = names_for(&members, form, salt);
+    let names = names_for(&members, form);
     pass.truncated += usize::from(names.truncated > 0);
     pass.unnamed += names.unnamed;
     if names.lines == already {
@@ -268,8 +267,8 @@ pub fn refresh(
 /// packet that says nothing about its *own* source cannot answer the question the
 /// next pass asks of it (`Identity::form`), and that pass would read it as the
 /// `none` form and rewrite the list down to shas: one write for nothing, and the
-/// directory digest and basename quietly gone. So the two fields that answer it go
-/// in with the names, out of the row that is standing right there.
+/// paths quietly gone. So the two fields that answer it go in with the names, out
+/// of the row that is standing right there.
 ///
 /// This is not config reaching into an old file. A file with no packet has no
 /// opinion about which form it is in, and `[output] identity` is what decides a
@@ -386,18 +385,14 @@ struct Names {
 ///
 /// `form` is the form the *keeper* is written in rather than `[output] identity`, so
 /// one file never carries two spellings of where things came from. A packet that
-/// says `src=` about itself and `dir=` about its duplicates is a packet that
+/// says `src=` about itself and nothing about its duplicates is a packet that
 /// disagrees with itself, and a read that compares the one against a cluster written
 /// in the other is a finding nobody can act on.
-fn names_for(
-  members: &[&ClusterRow],
-  form: IdentityForm,
-  salt: &str,
-) -> Names {
+fn names_for(members: &[&ClusterRow], form: IdentityForm) -> Names {
   let mut lines: Vec<String> = Vec::with_capacity(members.len());
   let mut unnamed = 0;
   for member in members {
-    match name(form, salt, member) {
+    match name(form, member) {
       Some(line) => lines.push(line),
       None => unnamed += 1,
     }
@@ -447,20 +442,15 @@ fn names_for(
 ///
 /// The order is the codec. A `dup=` line's value is everything after the first `=`,
 /// and the fields inside it are split on `;` from the left — so the one field that
-/// can contain anything at all, a basename or a whole path, is written *last* and
-/// takes the rest of the line. That is what lets `dup=<sha>;name=one;two=three.jpg`
+/// can contain anything at all, a whole source path, is written *last* and takes the
+/// rest of the line. That is what lets `dup=<sha>;src=/mnt/share/one;two=three.jpg`
 /// come back out whole, which is what the byte-compare that keeps this pass quiet
 /// rests on.
 ///
 /// The identity may also be absent entirely, which is the `none` form — and that is
-/// why the sha leads: with no path and no basename the content hash is the whole
-/// handle, and matching a source back to this file is exactly what a duplicate's name
-/// is for.
-fn name(
-  form: IdentityForm,
-  salt: &str,
-  member: &ClusterRow,
-) -> Option<String> {
+/// why the sha leads: with no path to write the content hash is the whole handle, and
+/// matching a source back to this file is exactly what a duplicate's name is for.
+fn name(form: IdentityForm, member: &ClusterRow) -> Option<String> {
   let mut line = member.sha256.clone()?;
   if let Some(dist) = member.near_dist {
     field(&mut line, "d", &dist.to_string());
@@ -468,8 +458,7 @@ fn name(
   // One spelling for one source, everywhere this tool writes text about it — the
   // same one [`parse_name`] reads back, so a `dup=` line has one writer to be the
   // inverse of rather than two.
-  let identity =
-    form.identity(salt, Path::new(&member.src_path)).record();
+  let identity = form.identity(Path::new(&member.src_path)).record();
   if !identity.is_empty() {
     line.push(';');
     line.push_str(&identity);
@@ -499,21 +488,16 @@ pub struct Named {
 /// content hash. That is the rule the writer states rather than a heuristic invented
 /// here, and it is what lets whatever reads a cluster back skip the marker without
 /// guessing: the marker has no sixty-four hex digits in front of it.
-///
-/// The identity fields are found by their leading `;` rather than by splitting the
-/// line, because the value of the last field is the rest of the line — a `plain` path
-/// is allowed to contain both `=` and `;`, and a splitter would cut it in half.
 pub fn parse_name(line: &str) -> Option<Named> {
   let sha = line.split(';').next()?;
   if !is_sha(sha) {
     return None;
   }
-  let identity_at = [";src=", ";dir="]
-    .iter()
-    .filter_map(|key| line.find(*key).map(|at| (at, key.len())))
-    .min_by_key(|(at, _)| *at);
-  let (between, identity) = match identity_at {
-    Some((at, _)) => (&line[sha.len()..at], &line[at + 1..]),
+  // Found by its leading `;` rather than by splitting the line: the value of the
+  // last field is the rest of the line, and a `plain` path is allowed to contain
+  // both `=` and `;`.
+  let (between, identity) = match line.find(";src=") {
+    Some(at) => (&line[sha.len()..at], &line[at + 1..]),
     // The `none` form: a sha is the whole handle, so there is nothing after it.
     None => (&line[sha.len()..], ""),
   };
@@ -603,7 +587,6 @@ fn write(
 mod tests {
   use super::*;
   use crate::manifest::{Record, Status};
-  use crate::provenance::dir_digest;
   use sha2::{Digest, Sha256};
   use std::path::PathBuf;
   use std::sync::atomic::{AtomicUsize, Ordering};
@@ -641,19 +624,16 @@ mod tests {
   struct Lib {
     manifest: Manifest,
     out: PathBuf,
-    salt: String,
     _dir: TempDir,
   }
 
   impl Lib {
     fn new(tag: &str) -> Self {
       let manifest = Manifest::open(Path::new(":memory:")).unwrap();
-      let salt = manifest.library().unwrap().salt;
       let dir = TempDir::new(tag);
       Self {
         manifest,
         out: dir.0.clone(),
-        salt,
         _dir: dir,
       }
     }
@@ -664,8 +644,7 @@ mod tests {
       self.stamped(src, file, |prov| {
         prov.phash = Some("a1b2c3d4e5f60718".into());
         prov.taken = Some("20240714-143022".into());
-        prov.identity =
-          IdentityForm::Name.identity(&self.salt, Path::new(src));
+        prov.identity = IdentityForm::Plain.identity(Path::new(src));
       })
     }
 
@@ -720,7 +699,7 @@ mod tests {
     }
 
     fn run(&self) -> Pass {
-      refresh(&self.manifest, IdentityForm::Name, &self.salt).unwrap()
+      refresh(&self.manifest, IdentityForm::Plain).unwrap()
     }
   }
 
@@ -772,16 +751,11 @@ mod tests {
       let src = format!("/l/{copy}.jpg");
       let line = names
         .iter()
-        .find(|n| n.ends_with(&format!(";name={copy}.jpg")))
+        .find(|n| n.ends_with(&format!(";src={src}")))
         .unwrap_or_else(|| panic!("{src} is not named: {names:?}"));
       assert!(
         line.starts_with(&sha_of(&src)),
         "the sha leads, because it is what matches: {line}"
-      );
-      assert!(
-        line
-          .contains(&format!(";dir={}", dir_digest(&lib.salt, "/l"))),
-        "{line}"
       );
       assert!(
         !line.contains(";d="),
@@ -810,7 +784,7 @@ mod tests {
       assert!(
         names
           .iter()
-          .any(|n| n.ends_with(&format!(";name={copy}.jpg"))),
+          .any(|n| n.ends_with(&format!(";src=/l/{copy}.jpg"))),
         "{copy} is not named: {names:?}"
       );
     }
@@ -882,7 +856,7 @@ mod tests {
     let names = lib.names("a.jpg");
     assert_eq!(names.len(), 1);
     assert!(
-      names[0].ends_with(";name=one;two=three 4.jpg"),
+      names[0].ends_with(";src=/l/one;two=three 4.jpg"),
       "{}",
       names[0]
     );
@@ -980,7 +954,7 @@ mod tests {
     assert_eq!((pass.stamped, pass.unnamed), (1, 1));
     let names = lib.names("a.jpg");
     assert_eq!(names.len(), 1, "the nameable one is there");
-    assert!(names[0].contains(";name=ok.jpg"));
+    assert!(names[0].contains(";src=/l/ok.jpg"));
 
     // Counted every run, and still no second write: the list built is the list in
     // the file, because the unnameable one is left out before the compare.
@@ -1042,7 +1016,7 @@ mod tests {
     let names = lib.names("n.jpg");
     assert_eq!(names.len(), 1);
     assert!(
-      names[0].contains(";name=b.jpg"),
+      names[0].contains(";src=/l/b.jpg"),
       "the cluster is written in the configured form: {}",
       names[0]
     );
@@ -1058,7 +1032,7 @@ mod tests {
     );
     assert_eq!(
       prov.identity,
-      IdentityForm::Name.identity(&lib.salt, Path::new("/l/n.jpg"))
+      IdentityForm::Plain.identity(Path::new("/l/n.jpg"))
     );
 
     let pass = lib.run();
@@ -1081,8 +1055,8 @@ mod tests {
     lib.row(placed("/l/a.jpg", &keeper.to_string_lossy()));
     lib.dup("/l/b.jpg", "/l/a.jpg", Status::DupExact, None);
 
-    // Config says `name`: it decides what a *new* file says, never what an old one
-    // is told.
+    // Config says `plain` for new files; it decides what a *new* file says, never
+    // what an old one is told.
     lib.run();
     assert_eq!(
       lib.names("a.jpg"),
@@ -1091,8 +1065,9 @@ mod tests {
   }
 
   /// The `none` form: nothing but the sha, which is the trade the mode is for —
-  /// perfect for matching, useless for remembering. And a config change to `name`
-  /// does not put a path back into a file whose whole point is that it carries none.
+  /// perfect for matching, useless for remembering. And a configured form that
+  /// would write a path does not put one back into a file whose whole point is that
+  /// it carries none.
   #[test]
   fn a_keeper_written_in_none_lists_nothing_but_shas() {
     let lib = Lib::new("none-form");
@@ -1197,12 +1172,9 @@ mod tests {
   /// that has quietly lost its duplicates.
   #[test]
   fn every_name_the_writer_makes_the_reader_reads_back() {
-    let salt = "0123456789abcdef0123456789abcdef";
     let source =
       "/photos/event-a/DSC 04=12.CR3";
-    for form in
-      [IdentityForm::Plain, IdentityForm::Name, IdentityForm::None]
-    {
+    for form in [IdentityForm::Plain, IdentityForm::None] {
       let row = ClusterRow {
         src_path: source.into(),
         status: Status::DupExact,
@@ -1211,15 +1183,15 @@ mod tests {
         near_dist: None,
         out_path: None,
       };
-      let line = name(form, salt, &row)
-        .expect("a sha makes a source nameable");
+      let line =
+        name(form, &row).expect("a sha makes a source nameable");
       let back =
         parse_name(&line).unwrap_or_else(|| panic!("{line}"));
       assert_eq!(back.sha, "a".repeat(64));
       assert_eq!(back.dist, None);
       assert_eq!(
         back.identity,
-        form.identity(salt, Path::new(source)),
+        form.identity(Path::new(source)),
         "{form:?}: {line}"
       );
 
@@ -1229,7 +1201,7 @@ mod tests {
         near_dist: Some(3),
         ..row
       };
-      let line = name(form, salt, &near).unwrap();
+      let line = name(form, &near).unwrap();
       assert_eq!(parse_name(&line).unwrap().dist, Some(3), "{line}");
     }
 

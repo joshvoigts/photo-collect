@@ -61,10 +61,10 @@ enum Cmd {
     /// Model name sent with each request (default: d1-2B)
     #[arg(long)]
     model: Option<String>,
-    /// What a JPEG says about where it came from: plain (the whole source path),
-    /// name (the filename in the clear, its folder as a salted digest — the
-    /// default), or none. Files already written keep whichever form they were
-    /// written in until they are rewritten for a reason that already exists.
+    /// What a JPEG says about where it came from: plain (the whole source path —
+    /// the default), or none (nothing; `sha=` is the only handle). Files already
+    /// written keep whichever form they were written in until they are rewritten
+    /// for a reason that already exists.
     #[arg(long)]
     identity: Option<String>,
     /// Worker threads (default: one per CPU)
@@ -95,23 +95,16 @@ enum Cmd {
     dry_run: bool,
   },
   /// Show manifest statistics
-  Stats {
-    /// Print the library's path salt in full, to copy somewhere safer. Hidden
-    /// by default on purpose: a `dir=` digest hides a path only while the salt
-    /// is somewhere else, and this output is precisely what gets pasted into a
-    /// bug report beside the JPEG that carries one.
-    #[arg(long)]
-    show_salt: bool,
-  },
+  Stats,
   /// Read the two folders, report where they and the rows disagree, and write the
   /// manifest to agree with them
   ///
   /// The claim the library is built on, made testable: whatever a photo's row knows is
   /// inside the photo's file, so deleting the manifest costs a read pass rather than a
-  /// library. An existing database is renamed aside, never deleted, and its `meta`
-  /// rows — the path salt above all — are carried into the new one. Minting a second
-  /// salt is what would orphan every `dir=` digest in the library, which is the one
-  /// outcome this command is forbidden.
+  /// library. There is nothing else to hand it — no value the photos do not carry, no
+  /// record beside them, no second database to read from — which is why this command
+  /// takes no arguments but a folder and `--dry-run`. An existing database is renamed
+  /// aside, never deleted.
   ///
   /// `--dry-run` is the report with the writing left out: the folders, the rows and
   /// the packets compared, nothing written, and a non-zero exit when they disagree.
@@ -121,13 +114,6 @@ enum Cmd {
     /// under the names `[paths]` gives them.
     #[arg(long)]
     at: Option<PathBuf>,
-    /// The library's path salt: required for a rebuild with no existing manifest to
-    /// inherit it from, and an override when there is one and it disagrees. Refused
-    /// without it in the first case rather than minting one — a fresh salt turns every
-    /// digest already written into a photo into one nothing resolves, and the bill for
-    /// that is one read pass over every source.
-    #[arg(long)]
-    salt: Option<String>,
     /// Report what the folders say and write nothing
     #[arg(long)]
     dry_run: bool,
@@ -292,7 +278,7 @@ fn main() -> Result<()> {
         }
       }
     }
-    Cmd::Rebuild { at, salt, dry_run } => {
+    Cmd::Rebuild { at, dry_run } => {
       let cfg = load_cfg(cli.config.as_deref())?;
       // `[occasions].name` is on for a rebuild the same way it is for a run: a
       // library read back out of its own folders names itself, rather than coming
@@ -307,7 +293,6 @@ fn main() -> Result<()> {
         &config::state_path()?,
         rebuild::Options {
           at: at.as_deref(),
-          salt: salt.as_deref(),
           dry_run,
         },
         writer.as_ref().map(|http| http as &dyn Writer),
@@ -335,7 +320,7 @@ fn main() -> Result<()> {
         std::process::exit(1);
       }
     }
-    Cmd::Stats { show_salt } => {
+    Cmd::Stats => {
       let cfg = load_cfg(cli.config.as_deref())?;
       let m = Manifest::open(&config::state_path()?)?;
       let s = m.stats(cfg.model.category_min)?;
@@ -437,34 +422,6 @@ fn main() -> Result<()> {
          their own form)",
         cfg.output.identity.as_str()
       );
-      // The value with no photo to live in, and the only one the manifest holds
-      // that nothing can recompute — so it is reported here, in one place someone
-      // can copy from. The salt is behind a flag rather than in plain sight: its
-      // whole job is to stay out of band from the `dir=` digests, and a `stats`
-      // pasted into a bug report next to the JPEG it is about is both halves of
-      // the pair. `--show-salt` is deliberate instead.
-      //
-      // `stats` is also what gets reached for when a manifest looks wrong, so a
-      // missing row is printed as a finding rather than `?`-ed: the twenty lines
-      // above it are the reason someone ran it. `ingest` treats the same read as
-      // fatal, because a run with no salt would write digests nothing reproduces.
-      match m.library() {
-        Ok(library) => {
-          let salt = if show_salt {
-            library.salt.clone()
-          } else {
-            "hidden (stats --show-salt)".into()
-          };
-          println!(
-            "library: path salt {salt} — never regenerated, and it lives in \
-             no photo; losing it costs one read pass over the sources, not a \
-             library"
-          );
-        }
-        Err(error) => {
-          println!("library: unreadable — {error:#}");
-        }
-      }
     }
     Cmd::Occasions {
       refresh,

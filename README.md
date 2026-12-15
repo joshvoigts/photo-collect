@@ -96,8 +96,7 @@ failures: 3
   /mnt/share/Photos/2024/DSC_0418.CR3: read timed out after 30s
   /mnt/share/Photos/2023/IMG_2201.jpg: reply held no probabilities at all
 names: 397 of 412 sessions named (from their own categories and captions; [occasions].name)
-identity: name (what the next run writes; files already stamped keep their own form)
-library: payload 1 · path salt hidden (stats --show-salt) — neither is ever regenerated…
+identity: plain (what the next run writes; files already stamped keep their own form)
 ```
 
 Nothing lists photos waiting on you, because nothing is: the pile you would work through is `exclude/`, and every file in it carries the probabilities that put it there. A failure is the one thing with no file to look at, so `stats` prints it with the reason the row recorded — and the original is always one `open` away. (The exception is a `--re-ask` that could not reach the model: the photo keeps the JPEG an earlier run placed, so `rebuild --dry-run` reports it as `unfiled` — the file says keeper, the row says unfinished — and `ingest --retry-errors` is what squares them.)
@@ -147,7 +146,7 @@ near_threshold = 6                        # Hamming distance of 64
 long_side = 2048
 quality = 92
 min_long_side = 640                       # under this, exclude it as a thumbnail; 0 disables
-identity = "name"                         # what a JPEG says about where it came from
+identity = "plain"                        # what a JPEG says about where it came from
 
 [occasions]
 gap_hours = 4                             # the longest gap that is still the same occasion
@@ -225,13 +224,14 @@ Why sixteen independent questions rather than one multiple choice, and why exclu
 
 | | in the JPEG |
 |---|---|
-| `name` *(default)* | `name=DSC_0412.CR3` and `dir=9f2c8ab13c4d5e6f` — a salted digest of the parent folder |
-| `plain` | `src=/photos/source-c/DSC_0412.CR3` |
+| `plain` *(default)* | `src=/photos/source-c/DSC_0412.CR3` |
 | `none` | nothing; `sha=` is the only handle |
 
-A library assembled from four people's drives puts four names and their folder habits into every path, and none of that is yours to publish in a JPEG that leaves the house. The salt is what stops a `dir=` being reversed by someone holding one keeper — which is why `stats` hides it, and why `stats --show-salt` exists so you have one place to back it up from. Losing the salt costs one read pass over the sources, not a library.
+A library assembled from four people's drives puts four names and their folder habits into every path, and none of that is yours to publish in a JPEG that leaves the house — which is what `none` is for. `plain` is the default because it is the form you can read with `exiftool` and no database: the packet says where the photo came from, in the same words `ls` does.
 
-A file keeps whichever form it was written in until it is rewritten for a reason that already existed, so changing this key moves the library forward lazily. ([More](docs/design.md#why-name-is-the-default-identity))
+There is no middle setting, and the reason is the manifest. A form that hashes part of a path and writes the rest in the clear makes the database as durable as the photos, because the hashed part cannot be turned back into a folder without the value it was hashed with — so a recovery needs that value handed to it, and losing it costs a read pass over every source. Both forms here spell their claim in full, so neither can be lost and `rebuild` needs nothing but the folders.
+
+A file keeps whichever form it was written in until it is rewritten for a reason that already existed, so changing this key moves the library forward lazily. ([More](docs/design.md#why-identity-is-two-forms-not-three))
 
 **The manifest is a cache, not the only record.** Everything it knows about a photo lives inside that photo's own file, and `photo-collect rebuild` is the proof: it writes a fresh database out of the two output folders and nothing else — one packet read per JPEG — and prints what it could not recover.
 
@@ -241,7 +241,7 @@ photo-collect rebuild --at /mnt/backup   # out of a copy, nothing configured
 photo-collect rebuild --dry-run          # the report only, and nothing written
 ```
 
-It inherits the library's salt rather than minting one, and a `rebuild` that writes refuses without `--salt` when there is nothing to inherit from. `--dry-run` never asks for it — with no database there are no rows for a salt to answer about, and the report is exactly what you want when the database is the thing that has gone. The database it replaces is kept beside the new one under a timestamped name. [What does and doesn't come back](docs/design.md#what-does-not-come-back).
+It needs nothing beside the folders: no database to inherit a secret from, and no source tree to resolve a name against — every row it writes takes its identity from the packet it read, so the same folders give the same library whether or not the share is mounted. The database it replaces is kept beside the new one under a timestamped name. [What does and doesn't come back](docs/design.md#what-does-not-come-back).
 
 ## Occasions
 

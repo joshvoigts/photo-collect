@@ -112,8 +112,8 @@ impl Library {
     cfg.occasions.min_photos = 2;
     // One source that is not mounted, because that is the ordinary state of a
     // library on a machine that also has a NAS: it costs a run a warning and a
-    // count, and it must cost it nothing else — including the rebuild below, whose
-    // `dir=` digests are resolved against whatever *is* mounted.
+    // count, and it must cost it nothing else — including the rebuild below,
+    // which reads the two folders and no third thing.
     cfg.paths.sources.push(sc.fx.s.with_file_name("asleep"));
     Self { sc, cfg }
   }
@@ -351,16 +351,6 @@ impl Library {
     assert!(!self.sc.fx.db.exists(), "the database is really gone");
   }
 
-  /// The salt a rebuild has to be handed: the value an operator gets from
-  /// `stats --show-salt` after they have already discovered they need it.
-  fn salt(&self) -> String {
-    Manifest::open(&self.sc.fx.db)
-      .unwrap()
-      .library()
-      .unwrap()
-      .salt
-  }
-
   /// A naming model, for the one test that turns `[occasions].name` on.
   ///
   /// It is picky on purpose, from inside the reply: a label has to be asked for with
@@ -392,17 +382,14 @@ impl Library {
   }
 
   /// `photo-collect rebuild`, over the configured folders. `writer` is the naming
-  /// model, which only matters with `[occasions].name` on.
-  fn rebuild(
-    &self,
-    salt: &str,
-    writer: Option<&dyn Writer>,
-  ) -> rebuild::Report {
+  /// model, which only matters with `[occasions].name` on. Nothing else: a rebuild
+  /// takes no arguments beside the folders and `--dry-run`, because there is no
+  /// value left the photos do not carry.
+  fn rebuild(&self, writer: Option<&dyn Writer>) -> rebuild::Report {
     rebuild::run(
       &self.cfg,
       &self.sc.fx.db,
       rebuild::Options {
-        salt: Some(salt),
         ..Default::default()
       },
       writer,
@@ -767,11 +754,10 @@ fn a_library_survives_losing_its_manifest() {
   );
 
   // ── The manifest goes, and the library is read back out of itself. ───────
-  let salt = lib.salt();
   let before = lib.columns();
   lib.lose_manifest();
   let namer = lib.namer();
-  let rebuilt = lib.rebuild(&salt, Some(&namer));
+  let rebuilt = lib.rebuild(Some(&namer));
   assert_eq!(
     (
       rebuilt.keepers,
