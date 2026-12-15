@@ -14,6 +14,7 @@ mod naming;
 mod occasion;
 mod phash;
 mod pipeline;
+mod progress;
 mod provenance;
 mod rebuild;
 mod walk;

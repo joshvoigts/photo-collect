@@ -33,6 +33,7 @@ use crate::manifest::{Manifest, Record, Status, UnreadableRow};
 use crate::model::Writer;
 use crate::naming;
 use crate::occasion;
+use crate::progress::Beat;
 use crate::provenance::{self, Reading};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -106,11 +107,19 @@ impl Packets {
 /// lock is involved: the cursor is an atomic, and each thread keeps its own findings
 /// until they are merged. Both shared values are borrowed out here so the `move`
 /// closures copy a reference rather than try to take the file list with them.
+///
+/// The beat knows its total, because the file list is handed in whole — and the size
+/// of that list is not the same from the two callers. A [`crate::rebuild`] hands in
+/// every JPEG in the folders, which is the pass that dominates a recovery and beats
+/// for minutes; an ingest hands in only the names no row claims, which is normally
+/// nothing, so an ordinary run never prints this line at all.
 fn read_packets(
   files: &[(Folder, PathBuf)],
   workers: usize,
 ) -> Result<Packets> {
   let files: &[(Folder, PathBuf)] = files;
+  let beat = Beat::of_total("reading packets", files.len());
+  let beat = &beat;
   let cursor = AtomicUsize::new(0);
   let next = &cursor;
   std::thread::scope(|scope| {
@@ -121,11 +130,9 @@ fn read_packets(
           while let Some((folder, path)) =
             files.get(next.fetch_add(1, Ordering::Relaxed))
           {
-            mine.insert(
-              path.clone(),
-              *folder,
-              provenance::read_provenance(path),
-            );
+            let reading = provenance::read_provenance(path);
+            beat.tick(None);
+            mine.insert(path.clone(), *folder, reading);
           }
           mine
         })

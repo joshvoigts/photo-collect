@@ -22,6 +22,7 @@
 use crate::config::Config;
 use crate::decide::Decision;
 use crate::manifest::Status;
+use crate::progress::Beat;
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -230,6 +231,11 @@ impl Dirs {
   /// report rather than a thing to re-create: the folders hold what they hold, and
   /// [`crate::rebuild`] then asks each file what it says about itself.
   pub(crate) fn jpegs(&self) -> Vec<(Folder, PathBuf)> {
+    // One `stat` per keeper in a flat folder, most likely on a share — the reason a
+    // folder of thirty thousand keepers is a pass worth a heartbeat rather than a
+    // blink. One beat covers both folders, and every line names the one being listed,
+    // so an operator can see which of the two is slow.
+    let beat = Beat::counting("listing folders", "JPEG");
     let mut out: Vec<(Folder, PathBuf)> = self
       .answers()
       .flat_map(|(folder, dir)| {
@@ -242,6 +248,9 @@ impl Dirs {
           .filter(|path| {
             path.is_file()
               && path.extension().is_some_and(|e| e == "jpg")
+          })
+          .inspect(|_| {
+            beat.tick(Some(dir));
           })
           .map(|path| (folder, path))
           .collect::<Vec<_>>()

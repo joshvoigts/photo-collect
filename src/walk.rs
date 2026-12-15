@@ -1,4 +1,5 @@
 use crate::decode;
+use crate::progress::Beat;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -37,10 +38,14 @@ pub struct WalkResult {
 /// syscalls. Sorting is the reason the five paths printed under the warning are
 /// the same five next time, which every other listing in this tool already
 /// promises and this one did not.
+///
+/// One beat spans the whole scan, so several roots pace as one pass rather than each
+/// restarting the clock.
 pub fn walk_roots(roots: &[PathBuf]) -> WalkResult {
+  let beat = Beat::counting("scanning", "photo");
   let mut out = WalkResult::default();
   for root in roots {
-    let found = walk(root);
+    let found = walk(root, &beat);
     out.files.extend(found.files);
     out.unreadable.extend(found.unreadable);
     out.non_utf8.extend(found.non_utf8);
@@ -65,7 +70,7 @@ pub fn walk_roots(roots: &[PathBuf]) -> WalkResult {
 ///
 /// Not sorted, and unreadable paths are not collapsed: [`walk_roots`] does both
 /// over the whole scan, which is the only order anything reads.
-fn walk(root: &Path) -> WalkResult {
+fn walk(root: &Path, beat: &Beat) -> WalkResult {
   let mut files = Vec::new();
   let mut unreadable = Vec::new();
   let mut non_utf8 = Vec::new();
@@ -129,6 +134,9 @@ fn walk(root: &Path) -> WalkResult {
           size,
           mtime_ns,
         });
+        // The folder is named so a run that goes quiet leaves a line saying where
+        // it was last, which is where a search for the wedge starts.
+        beat.tick(Some(&dir));
       }
     }
   }

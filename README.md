@@ -80,6 +80,34 @@ Of those four, only a criteria change reaches `exclude/`, and only the exclusion
 
 The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys each source by `(path, size, mtime)`, so a re-run only processes what is new or changed, and a killed run resumes where it stopped — a `.part` file left behind by the kill is cleared by the next run. A run also proves both output folders can be written before it asks the model about anything, so a share mounted read-only costs you a sentence at the start rather than thirty thousand decisions. A source tree that has been renamed, remounted, or restored from backup follows its rows instead of being re-ingested ([the cascade](docs/design.md#why-re-running-is-cheap-the-cache-key-and-the-cascade)).
 
+## What a run says while it works
+
+`ingest` names its folders before it reads a single thing, so the question "did this start, and is it pointed where I meant" is answered in the first second:
+
+```
+ingest: /mnt/photos → final /vol/lib/final · exclude /vol/lib/exclude
+```
+
+Then, while the passes that have to read the whole library are still going, one line every five seconds:
+
+```
+… listing folders /vol/lib/exclude · 9021 JPEGs (6.4s)
+… scanning /mnt/photos/2019/03 · 12410 photos (14s)
+… scanning /mnt/photos/2024/06 · 34104 photos (1m04s)
+```
+
+Those two passes — the folders listed, the sources walked — scale with the *library*, not with what is new, so a first ingest over a big one spends minutes there before a single photo is queued. That was the quiet: not a hang, but a run with nothing it could honestly report yet. A pass that finishes inside five seconds prints nothing, so an ordinary run still ends with the one summary line below. The folder each line names is the point: a slow start then says which of your two output folders is the slow one, and how far into the sources the walk has got.
+
+`rebuild` beats those two plus the pass that dominates it — reading every packet — and an ingest beats its packet read as well, but there it is only the JPEGs no row claims a name for, which on an ordinary run is none. Where that line does appear it counts out of a total, because the file list is known before the read starts:
+
+```
+… reading packets · 12400/33480 (22s)
+```
+
+A beat speaks when a thing *finishes*, so a run wedged on one `stat` that never comes back — a share asleep under a folder — goes silent rather than reporting the wedge, and its last `…` line names the folder the pass was last *in*: where to look first, not proof of where it stopped.
+
+During the queue itself a run prints every hundredth photo (`[604/604] placed=590 dup_exact=8 …`), so a long run reports both that it is alive and what it has decided.
+
 A run prints one summary line, in the order it earns the numbers:
 
 ```

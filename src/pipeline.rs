@@ -499,6 +499,40 @@ fn roots(cfg: &Config) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
   Ok((roots, missing))
 }
 
+/// What a run says before it has read a single thing, ahead of the first call that can
+/// block: the folders and the walk scale with the library, so without this a cold start
+/// on a sleeping share is minutes of blank terminal.
+///
+/// `[paths]` is echoed as configured rather than canonicalized — the point is checking
+/// that the run is pointed where the operator meant.
+fn announcement(cfg: &Config, opts: Options) -> String {
+  let shown = |p: Option<&Path>| {
+    p.map(|p| p.display().to_string())
+      .unwrap_or_else(|| "(not set)".to_string())
+  };
+  let sources = if cfg.paths.sources.is_empty() {
+    "(not set)".to_string()
+  } else {
+    cfg
+      .paths
+      .sources
+      .iter()
+      .map(|p| p.display().to_string())
+      .collect::<Vec<_>>()
+      .join(", ")
+  };
+  format!(
+    "{}: {sources} → final {} · exclude {}",
+    if opts.dry_run {
+      "ingest --dry-run"
+    } else {
+      "ingest"
+    },
+    shown(cfg.paths.final_dir.as_deref()),
+    shown(cfg.paths.exclude.as_deref()),
+  )
+}
+
 /// An ingest, as the operator asked for it: the config and the flags turned into
 /// the two models a run is allowed to speak to, and then [`ingest`].
 ///
@@ -556,6 +590,9 @@ pub fn run(
     }
   }
   let writer = Http::wanted(&cfg.describe, &words)?;
+  // After every refusal that needs no reading to discover: a config that will not run
+  // should not get a banner claiming a run that never began.
+  println!("{}", announcement(cfg, opts));
   ingest(
     cfg,
     opts,
@@ -3140,6 +3177,34 @@ mod tests {
       manifest.meta(CRITERIA).unwrap().as_deref(),
       Some(loose.fingerprint().as_str()),
       "but the next run has something to compare against"
+    );
+  }
+
+  /// The line that answers "did this start, and is it pointed where I meant" — so both
+  /// halves are in it, including the half where a key was never set.
+  #[test]
+  fn the_startup_line_names_the_run_and_every_folder() {
+    let cfg = Config {
+      paths: Paths {
+        sources: vec![
+          PathBuf::from("/mnt/photos"),
+          PathBuf::from("/Volumes/SD card"),
+        ],
+        final_dir: Some(PathBuf::from("/vol/lib/final")),
+        exclude: None,
+      },
+      ..Default::default()
+    };
+    assert_eq!(
+      announcement(&cfg, OFF),
+      "ingest: /mnt/photos, /Volumes/SD card → final /vol/lib/final \
+       · exclude (not set)"
+    );
+    // Spelled as the command was.
+    assert_eq!(
+      announcement(&cfg, DRY),
+      "ingest --dry-run: /mnt/photos, /Volumes/SD card → final \
+       /vol/lib/final · exclude (not set)"
     );
   }
 
