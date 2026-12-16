@@ -34,13 +34,21 @@ A caption pass that gives up ends the run instead: `describe::run` returns `Err`
 
 ## describe
 
-A different model than the one that decides. `decide` asks sixteen yes/no questions and reads a calibrated probability off one token — zero generated tokens, and no way to say anything that is not one of those sixteen. A caption needs a vision-language model with a generative head (`[describe].url`, e.g. `lfm-vl`), served by the same `llama-server` binary on its ordinary OpenAI-compatible endpoint.
+A different model than the one that decides. `decide` asks seventeen yes/no questions and reads a calibrated probability off one token — zero generated tokens, and no way to say anything that is not one of those seventeen. A caption needs a vision-language model with a generative head (`[describe].url`, e.g. `lfm-vl`), served by the same `llama-server` binary on its ordinary OpenAI-compatible endpoint.
 
 So what is left there is a prompt and a parser. The request, the retries, and the stripping of provenance that makes a photo safe to send anywhere all live behind `model::Writer`, which the module is handed — the same shape `occasion` uses for the naming pass, and for the same reason: whether a caption is *true of the photo* is a question about these two lines, and nothing about a caption should need a port to be tested.
 
 The purpose is **accessibility first**: alt text for a screen reader, and a sentence that survives a photo being emailed somewhere its filename cannot follow. Search over the captions is a bonus that falls out of having them, and `photo-collect grep` is the keyword stopgap, named for what it is.
 
 Cost is the reason for the two rules that follow. A decision request generates no tokens; a caption generates tens, so the pass is opt-in (`[describe].enabled`) and runs over **keepers only**, after triage — captioning the pile about to be excluded is pure waste. `photos.alt` is the resume marker, but unlike `answers` it is a plain one: NULL means never asked, so the column carries its own progress and a run that is killed resumes where it stopped. There is no prompt recorded in `meta` to invalidate it. Re-captioning a whole library because a sentence was reworded is a hundreds-of-photos request fired off by an editor change nobody meant as a migration, and the only thing a stale caption costs is an older sentence about the same photo. Editing the prompt to mean something *different* is the case that would need it — and the answer there is a deliberate flag, not an implicit one on every run that follows the edit.
+
+## backfill
+
+**A request carries the questions it is asking.** `decide::QUESTIONS` used to be the list a reply was read against, which was fine while every decision request asked all of them. A pass that revisits a decided photo to ask *one* question gets one answer back, and read against seventeen that is a server error sitting on top of a good number. So `Prompt` holds the slice it was built with (`asking`), `systemone_body` renders that slice, and `decide::parse_answers` is handed the same one: request and read keyed together, which is the only way a subset can be a whole request. It is also why `QUESTIONS` is a `static` rather than a `const` — a `const` array is copied into a temporary at every use, so nothing taken out of one outlives the statement, and `Prompt::asking_one` has to name a question to the transport and have the name stand.
+
+Two things the pass cannot do, both because it reads the library rather than the source tree. It writes probabilities and moves no folder, so a question on `[model] exclude_categories` is refused before anything is asked: answering *that* one is deciding where a photo lives, and rows arguing for `exclude/` under a JPEG standing in `final/` is a disagreement only an `ingest` may settle. And it overlays rather than replaces, key by key, because the keeper beside the new number holds sixteen other probabilities somebody already paid for.
+
+The resume marker is the key itself — a keeper whose `answers` mentions the question is not queued — so there is no cursor to remember and nothing to clear after a kill, oldest-first for the reason `caption_targets` gives. `--all` drops that test and re-asks everybody, where byte equality is what keeps the re-run honest: a model that repeats itself has to leave thirty thousand JPEGs untouched, timestamps included, or an operator cannot tell a second opinion from a rewrite.
 
 ## occasion
 

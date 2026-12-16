@@ -1,4 +1,4 @@
-//! The sixteen questions, and the arithmetic that turns sixteen probabilities
+//! The seventeen questions, and the arithmetic that turns seventeen probabilities
 //! into one folder.
 //!
 //! Nothing here talks to a server. The questions are data, the answers are a map,
@@ -41,7 +41,18 @@ pub const DEFAULT_EXCLUDE: [&str; 4] =
 /// Is `id` one of the questions? Config validation uses this so a typo in
 /// `exclude_categories` fails at startup instead of quietly excluding nothing.
 pub fn exists(id: &str) -> bool {
-  QUESTIONS.iter().any(|q| q.id == id)
+  find(id).is_some()
+}
+
+/// The question named `id`, with a lifetime long enough to put in a request.
+///
+/// This is why [`QUESTIONS`] is a `static` and not a `const`: a `const` array is
+/// copied into a temporary at every use, so nothing handed out of one lives beyond
+/// the statement. A pass that asks one question of an already-placed photo
+/// ([`crate::backfill`]) needs to name that question to [`crate::model::Prompt`]
+/// and have the name outlive the call.
+pub fn find(id: &str) -> Option<&'static Question> {
+  QUESTIONS.iter().find(|q| q.id == id)
 }
 
 pub struct Question {
@@ -55,7 +66,7 @@ pub struct Question {
   pub no: &'static str,
 }
 
-/// The sixteen questions asked of every unique photo, in the order they are
+/// The seventeen questions asked of every unique photo, in the order they are
 /// shown and listed.
 ///
 /// This replaces the original three (`keep`, `sensitive`, `blur`). One `keep`
@@ -72,14 +83,21 @@ pub struct Question {
 /// photo having been taken at one. The rest of an occasion — the four hundred
 /// shots of a stranger's elbow by the buffet — is not in any frame; it comes out
 /// of capture times clustering, which is derived rather than asked (see the
-/// occasions step in docs/plan-v2.md).
+/// occasions step in docs/plan-v2.md). The same rule shapes `golden_hour`, which
+/// is named for the *light* rather than for sunset: no frame says whether the sun
+/// is coming up or going down, and the sun itself is often out of the picture, so
+/// what a stranger can actually answer from the photo is whether the light is low
+/// and warm.
 ///
 /// Categories overlap on purpose. A child's birthday is `child`, `occasion` and
 /// probably `food` at once, which is what makes independent yes/no questions
 /// worth more than one multiple-choice question: a `choice`'s options are
 /// softmaxed against each other, so it would have had to pick one and silently
 /// discard the rest.
-pub const QUESTIONS: [Question; 16] = [
+/// A `static` rather than a `const` for one reason: [`find`] can hand out a
+/// question that outlives the expression it was found in, which is what lets a
+/// request carry a subset of the set.
+pub static QUESTIONS: [Question; 17] = [
   // Categories: what the photo is of, or what it is.
   Question {
     id: "portrait",
@@ -122,6 +140,13 @@ pub const QUESTIONS: [Question; 16] = [
     ask: "Is the natural world the subject of this photo?",
     yes: "a landscape, a coast, plants or a garden, the sky or weather, or a wild animal",
     no: "people, buildings, pets or objects are the subject",
+  },
+  Question {
+    id: "golden_hour",
+    role: Role::Category,
+    ask: "Is the warm light of a low sun what this photo is about?",
+    yes: "gold or orange light raking across a face, a field, water, a wall or a room through a window; a sky lit pink or amber; a silhouette against it. The sun itself need not be in the frame",
+    no: "the sun is high and the light white or neutral, or it is night or flat overcast, or the warmth is a lamp, a screen or a filter with nothing of the sort in the scene",
   },
   Question {
     id: "urban",
@@ -220,7 +245,7 @@ impl Answers {
   /// Test-only, and the only shape a fake that stands where the decision endpoint
   /// stands may return. A real response cannot be partial — [`parse_answers`]
   /// refuses one missing any question — so a fake that answered two and had *those*
-  /// stored would leave a library whose every row predates fourteen of the
+  /// stored would leave a library whose every row predates fifteen of the
   /// questions, and [`Answers::covers_current`] would send each one back to the
   /// model on every later run. That presents as a fixture bug rather than as what it
   /// is, which is how the scenario fakes came to be written through here.
@@ -233,7 +258,7 @@ impl Answers {
     for (id, p) in pairs {
       out.insert(id, *p);
     }
-    for q in QUESTIONS {
+    for q in QUESTIONS.iter() {
       if out.0.get(q.id).is_none() {
         out.insert(q.id, 0.0);
       }
@@ -339,12 +364,21 @@ impl Answers {
   }
 }
 
-/// Turn the probabilities in a `/v1/systemone` response into `Answers`, in the
-/// order the questions were sent. Called by [`crate::model`]: reading a response
-/// is arithmetic over the questions, not a fact about sockets.
-pub(crate) fn parse_answers(resp: &Value) -> Result<Answers> {
+/// Turn the probabilities in a `/v1/systemone` response into `Answers`, one per
+/// question in `asked`. Called by [`crate::model`]: reading a response is
+/// arithmetic over the questions, not a fact about sockets.
+///
+/// `asked` is the list that was *sent* rather than the global one, and that is the
+/// whole reason it is a parameter: a backfill asks a single question of a photo it
+/// has already decided, and a reply carrying only that answer is a complete reply.
+/// Read against all seventeen it would be a server error, and a good number would
+/// land on the floor.
+pub(crate) fn parse_answers(
+  resp: &Value,
+  asked: &[Question],
+) -> Result<Answers> {
   let mut out = Answers::default();
-  for q in QUESTIONS {
+  for q in asked {
     let p =
       resp["answers"][q.id]["noul"].as_f64().with_context(|| {
         format!(
@@ -421,10 +455,10 @@ impl Criteria {
   ///
   /// Spelled as named fields rather than position so a person can read it with a
   /// plain `sqlite3` prompt and see what their library was decided by. The
-  /// [`QUESTIONS`] list rides along even though it is not a knob: a build that asks a
-  /// sixteenth question has different criteria whether or not the operator changed a
-  /// setting, and the answer recorded for fifteen of them is not an answer about
-  /// sixteen.
+  /// [`QUESTIONS`] list rides along even though it is not a knob: a build that asks
+  /// one more question has different criteria whether or not the operator changed a
+  /// setting, and what was recorded before that question existed is not an answer
+  /// about it.
   pub fn fingerprint(&self) -> String {
     let mut ids: Vec<&str> =
       self.exclude.iter().map(String::as_str).collect();
@@ -500,7 +534,7 @@ impl Criteria {
 ///
 /// The strongest answer to an excluded question decides it: at or above
 /// `review_lo` the photo is out, under it nothing was objected to. Only the
-/// listed questions are read at all — a bar drawn around all sixteen would throw
+/// listed questions are read at all — a bar drawn around all seventeen would throw
 /// out most of the library, because the categories overlap so much that several
 /// of them sit near 0.5 on an ordinary photo.
 ///
@@ -551,9 +585,13 @@ pub fn tally(rows: &[String], min: f64) -> Vec<(String, i64)> {
 /// The questions as the endpoint wants them: `noul` throughout, each with the
 /// criteria that pin down what yes and no mean for a small model. Rendered here
 /// because they are this file's data; [`crate::model`] is the one that sends them.
-pub(crate) fn questions() -> Value {
+///
+/// The list is a parameter because a request can carry the whole set or one
+/// question out of it, and the reply is read back against the same slice — see
+/// [`parse_answers`].
+pub(crate) fn render(list: &[Question]) -> Value {
   let mut out = Map::new();
-  for q in QUESTIONS {
+  for q in list {
     out.insert(
       q.id.into(),
       json!({
@@ -589,7 +627,7 @@ mod tests {
   /// Answers for the questions named, everything else a confident no.
   fn a(pairs: &[(&str, f64)]) -> Answers {
     let mut out = Answers::default();
-    for q in QUESTIONS {
+    for q in QUESTIONS.iter() {
       let p = pairs
         .iter()
         .find(|(id, _)| *id == q.id)
@@ -600,13 +638,44 @@ mod tests {
     out
   }
 
+  /// The question set has a size limit, and it is a token limit wearing a disguise.
+  ///
+  /// d1-2B answers *any number* of questions in one forward pass, so the count is
+  /// not the constraint — the batch is. llama-server reads one request in one
+  /// batch, so `-b` and `-ub` have to hold the picture *and* every question's
+  /// words, and a picture takes at most half of `-ub`. README launches the decision
+  /// server at `-b 8192 -ub 8192`, which is 4096 tokens of photo and about 4096 of
+  /// words, and this text runs at roughly four characters to a token.
+  ///
+  /// So the ceiling worth asserting is on bytes, and it is the *criteria* that can
+  /// walk past it rather than the count: seventeen terse questions are a quarter of
+  /// the budget, while one question written as a paragraph is cheap, and one
+  /// written as an essay fails every photo in someone's run. Better it fails here.
+  #[test]
+  fn the_question_set_fits_the_batch_the_readme_launches() {
+    // ~2000 tokens at four characters to a token, out of the ~4096 left once a
+    // 4096-token picture is in an 8192-token batch. Today's set is a little over
+    // half this; the room is for the next few questions, not for prose.
+    const MAX_JSON_CHARS: usize = 8_000;
+    let json = render(&QUESTIONS).to_string();
+    assert!(
+      json.len() <= MAX_JSON_CHARS,
+      "the questions render to {} chars (~{} tokens) of the ~4096 left beside \
+       a 4096-token picture in the 8192-token batch README launches with. Trim \
+       a criteria's prose before dropping a question — the count is not what \
+       the server runs out of.",
+      json.len(),
+      json.len() / 4
+    );
+  }
+
   #[test]
   fn the_questions_are_distinct_and_every_one_is_pinned() {
     let ids: Vec<&str> = QUESTIONS.iter().map(|q| q.id).collect();
-    assert_eq!(ids.len(), 16);
+    assert_eq!(ids.len(), 17);
     assert_eq!(
       ids.iter().collect::<std::collections::HashSet<_>>().len(),
-      16,
+      17,
       "question ids are the manifest's JSON keys, so they must be unique"
     );
     assert_eq!(
@@ -614,11 +683,11 @@ mod tests {
         .iter()
         .filter(|q| q.role == Role::Category)
         .count(),
-      14
+      15
     );
     // Every question is a yes about something concrete, including the
     // conditions: `blur`'s yes is what the exclusion list is matched against.
-    for q in QUESTIONS {
+    for q in QUESTIONS.iter() {
       assert!(
         !q.yes.is_empty() && !q.no.is_empty(),
         "{} needs both criteria to answer our question and not a nearby one",
@@ -635,14 +704,15 @@ mod tests {
     }});
     // `portrait` is the first question and is missing here: a short response is
     // a server problem, not a photo that answered no.
-    let err = parse_answers(&resp).unwrap_err().to_string();
+    let err =
+      parse_answers(&resp, &QUESTIONS).unwrap_err().to_string();
     assert!(err.contains("answers.portrait.noul"), "{err}");
   }
 
   /// The rule, stated as a test: nothing is excluded for lacking a category.
   #[test]
   fn nothing_is_excluded_for_lacking_a_category() {
-    // No question fired at all — a photo these sixteen have no word for.
+    // No question fired at all — a photo these questions have no word for.
     assert_eq!(classify(&a(&[]), &d()), Decision::Keep);
     // Including the two that `portrait` cannot cover: a match played at a
     // distance, and a car shot with nobody in it.
@@ -653,6 +723,27 @@ mod tests {
         "{id} needs no permission from another question to be kept"
       );
     }
+  }
+
+  /// What it means for a question to be a **category** rather than a condition:
+  /// it can be listed as a name a person browses by, and it can never be the
+  /// answer that throws a photo out. `golden_hour` is the case worth pinning
+  /// because it is a question added late, to a library whose stored answers
+  /// predate it, and because a sky is the sort of thing an over-eager exclusion
+  /// list would eat.
+  #[test]
+  fn a_golden_hour_is_a_name_and_never_an_objection() {
+    let dusk = a(&[("golden_hour", 0.95)]);
+    assert_eq!(classify(&dusk, &d()), Decision::Keep);
+    assert_eq!(dusk.categories(THR), ["golden_hour"]);
+    assert!(
+      !DEFAULT_EXCLUDE.contains(&"golden_hour"),
+      "a default exclusion would take every golden hour out of the library"
+    );
+    // And it is its own name, not folded into the sky question it overlaps: a
+    // coast at dusk is both, and neither answer is spent answering the other.
+    let both = a(&[("golden_hour", 0.9), ("nature", 0.85)]);
+    assert_eq!(both.categories(THR), ["golden_hour", "nature"]);
   }
 
   /// Only the listed answers exclude — and the same photo is a keeper the
@@ -714,8 +805,8 @@ mod tests {
   }
 
   /// The categories can wobble as much as they like. A question that is not on
-  /// the list cannot reach the decision at all, which is what keeps a dozen
-  /// overlapping questions from throwing out the library.
+  /// the list cannot reach the decision at all, which is what keeps a set of
+  /// questions this overlapping from throwing out the library.
   #[test]
   fn unlisted_questions_cannot_reach_the_decision() {
     let mut pairs: Vec<(&str, f64)> = QUESTIONS
@@ -723,7 +814,14 @@ mod tests {
       .filter(|q| !DEFAULT_EXCLUDE.contains(&q.id))
       .map(|q| (q.id, 0.5))
       .collect();
-    assert_eq!(pairs.len(), 12, "every question nobody excludes");
+    // The count is the thing worth asserting: an empty `pairs` would keep every
+    // photo on earth and say nothing had been tested. It tracks the question set
+    // rather than a number, so a question added here moves the check for free.
+    assert_eq!(
+      pairs.len(),
+      QUESTIONS.len() - DEFAULT_EXCLUDE.len(),
+      "every question nobody excludes"
+    );
     for id in DEFAULT_EXCLUDE {
       pairs.push((id, 0.02));
     }
@@ -740,8 +838,8 @@ mod tests {
 
   /// The exclusion has to still hold up after the run that produced it is gone. A
   /// dropped non-answer is indistinguishable from never having asked, so a row that
-  /// came back with fifteen numbers and a null would otherwise be re-read as a
-  /// photo nobody objected to — and filed back into `final/` on a guess.
+  /// came back with a number for every question but one would otherwise be re-read
+  /// as a photo nobody objected to — and filed back into `final/` on a guess.
   #[test]
   fn a_missing_answer_is_stored_as_one() {
     let mut asked = Answers::default();

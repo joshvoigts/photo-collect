@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
+mod backfill;
 mod cluster;
 mod config;
 mod decide;
@@ -133,6 +134,36 @@ enum Cmd {
     /// Maximum number of rows (default 50, newest first)
     #[arg(long)]
     limit: Option<usize>,
+  },
+  /// Ask one question of the keepers a library already has, from the JPEGs in
+  /// `final/`
+  ///
+  /// For the case where a category joined the question set after the library was
+  /// built. An ordinary `ingest` settles that debt too — by re-decoding every source,
+  /// re-encoding it, re-running both dedupe checks and re-asking every question, per
+  /// photo. This asks the one question of the picture the library already wrote, and
+  /// leaves every other probability on the row exactly where it was.
+  ///
+  /// Nothing moves folder: the pass writes probabilities and re-decides nothing. A
+  /// keeper that owes some *other* question is still owed it, and the last line says
+  /// how many are left for the next `ingest`. Resumable by design — a keeper that has
+  /// the answer is not queued again — so stopping it costs the requests in flight.
+  Backfill {
+    /// The question to ask, named: one of the categories `stats` prints.
+    #[arg(value_name = "QUESTION")]
+    question: String,
+    /// Re-ask keepers that already answered it, and write nothing where the model
+    /// repeats itself. For running a question again after its first calibration
+    /// looked wrong.
+    #[arg(long)]
+    all: bool,
+    /// Concurrent requests (default: `[describe].workers`)
+    #[arg(long)]
+    workers: Option<usize>,
+    /// Report the queue and what it would cost, asking nothing. The one form that
+    /// gets by without `[model].url`
+    #[arg(long)]
+    dry_run: bool,
   },
 }
 
@@ -609,6 +640,79 @@ fn main() -> Result<()> {
           String::new()
         }
       );
+    }
+    Cmd::Backfill {
+      question,
+      all,
+      workers,
+      dry_run,
+    } => {
+      let cfg = load_cfg(cli.config.as_deref())?;
+      // A question is named, not counted: the name is what `stats` prints, what a
+      // JPEG's `ans=` carries, and what a config line would say. A typo is refused
+      // by listing what this build actually asks, the same way a typo in
+      // `exclude_categories` is.
+      let Some(asked) = decide::find(&question) else {
+        bail!(
+          "`{question}` is not a question this build asks. It asks: {}",
+          decide::QUESTIONS
+            .iter()
+            .map(|q| q.id)
+            .collect::<Vec<_>>()
+            .join(" ")
+        );
+      };
+      let m = Manifest::open(&config::state_path()?)?;
+      // The dry run needs no server, which is the point of asking for it before a
+      // long night: nothing here re-decodes a source, so the only thing to price is
+      // the number of requests.
+      if dry_run {
+        let p = backfill::preview(
+          &m,
+          asked,
+          &cfg.model.exclude_categories,
+          all,
+        )?;
+        println!(
+          "{}: {} keepers queued · {} will still owe a question if it \
+           finishes (nothing asked, nothing written)",
+          p.question, p.queued, p.still_owed
+        );
+        return Ok(());
+      }
+      let Some(url) = cfg.model.url.as_deref() else {
+        bail!(
+          "backfill asks the decision model a question: set [model].url (or \
+           run with --dry-run to see the queue)"
+        );
+      };
+      let judge = Http::deciding(url, &cfg.model.name);
+      // Zero means "not set", the way `[workers].count` reads it, rather than a pool
+      // of nobody: `--workers 0` used to spawn no threads and report a clean run that
+      // asked nothing.
+      let workers =
+        workers.filter(|n| *n > 0).unwrap_or(cfg.describe.workers);
+      let report = backfill::run(
+        &m,
+        &judge,
+        asked,
+        &cfg.model.exclude_categories,
+        workers,
+        all,
+      )?;
+      println!("{}", report.line());
+      // Last, because it is the line about the *next* run, and the one that says
+      // whether the library is settled or merely less far behind.
+      println!("{}", report.owed_line());
+      if report.stopped {
+        println!(
+          "stopped after {} failures with nothing answered: check \
+           [model].url ({url}). The library is unchanged past the keepers \
+           counted above, and this command resumes from here.",
+          report.failed
+        );
+        std::process::exit(1);
+      }
     }
   }
   Ok(())

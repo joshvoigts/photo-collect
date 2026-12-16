@@ -352,8 +352,8 @@ const CAPTIONS_PER_LABEL: usize = 12;
 /// recites four of them has started to read like evidence.
 const LANDMARKS_PER_LABEL: usize = 4;
 
-/// Ceiling on the categories. Sixteen questions is the most a session can have,
-/// all of them at once is a photo of everything and nothing, and the top few by
+/// Ceiling on the categories. The whole question set is small enough to name, all
+/// of them at once is a photo of everything and nothing, and the top few by
 /// count is the shape of the afternoon anyway.
 const CATEGORIES_PER_LABEL: usize = 8;
 

@@ -60,8 +60,11 @@ pub const MAX_NAMES: usize = 16;
 /// whole payload* to UTF-16 the moment one non-ASCII byte appears anywhere in it,
 /// so half the ceiling spent on names would leave nothing for the doubling of the
 /// rest, and a quarter survives that twice over. The rest of the packet is bounded
-/// independently — `src=` by `PATH_MAX`, `ans` by sixteen questions, `alt` by the
-/// captioner's 128-token limit — around 3 KiB of text against the 8 KiB left here.
+/// independently — `src=` by `PATH_MAX`, `alt` by the captioner's 128-token limit,
+/// and `ans` by the question set: seventeen answers at their full four decimals is
+/// under 300 bytes, so a question joins the packet for about twenty of them and a
+/// question written as a paragraph buys the packet a good deal more than that —
+/// around 3 KiB of text in total against the 8 KiB left here.
 /// One way to break that arithmetic, worth knowing before it happens: make that
 /// token limit configurable. It would fail as a keeper rewritten on every run, not
 /// as a test failure.

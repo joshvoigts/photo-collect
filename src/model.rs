@@ -1,9 +1,9 @@
 //! The two models, and the one kind of thing either of them is shown.
 //!
 //! `[model]` and `[describe]` are two config sections because they are two models.
-//! The first is asked sixteen yes/no questions and reads a calibrated probability
+//! The first is asked seventeen yes/no questions and reads a calibrated probability
 //! off one token — zero generated tokens per photo, and no way to say anything that
-//! is not one of those sixteen. The second is a vision-language model with a
+//! is not one of those seventeen. The second is a vision-language model with a
 //! generative head, served on the ordinary OpenAI-compatible
 //! `/v1/chat/completions`. So this module holds *two* traits rather than one: a
 //! judge generates nothing and a writer decides nothing, and no call site needs
@@ -32,7 +32,7 @@
 //! sandbox that allows `bind`.
 
 use crate::config::Describe;
-use crate::decide::{self, Answers};
+use crate::decide::{self, Answers, Question};
 use crate::provenance;
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -77,10 +77,19 @@ pub struct Prompt {
   /// What a retry line calls this request, so "model request failed" and "caption
   /// request failed" stay tellable apart in a log that interleaves them.
   what: &'static str,
+  /// Which questions this request asks, in the order they are sent, and the list
+  /// the reply is read back against. Usually all of [`decide::QUESTIONS`]; one
+  /// out of it for a pass revisiting a photo that already answered the rest
+  /// ([`Prompt::asking_one`], [`crate::backfill`]).
+  ///
+  /// Empty for the two prompts a *writer* answers: a caption and a session label
+  /// generate, they are not asked a question, and this field never reaches the
+  /// body they are built into.
+  asking: &'static [Question],
 }
 
 impl Prompt {
-  /// A photo and nothing else: what the decision model is shown. The sixteen
+  /// A photo and nothing else: what the decision model is shown. The seventeen
   /// questions *are* the ask, and they are `decide`'s to render, not the
   /// transport's, so there is no instruction carried here.
   pub fn photo(jpeg: &[u8]) -> Result<Self> {
@@ -89,6 +98,28 @@ impl Prompt {
       instruction: String::new(),
       tokens: 0,
       what: "model",
+      asking: &decide::QUESTIONS,
+    })
+  }
+
+  /// A photo and exactly one question about it.
+  ///
+  /// For the case where a photo has already been decided and one question has
+  /// joined the set since: the picture is re-shown, one number comes back, and the
+  /// reply is complete rather than missing sixteen answers. Cheaper than the full
+  /// ask only in the words it sends — the picture is prefilled either way, so a
+  /// single question costs about what all seventeen cost — which is why this exists
+  /// for *one* photo at a time rather than as a way to spread a decision out.
+  pub fn asking_one(
+    question: &'static Question,
+    jpeg: &[u8],
+  ) -> Result<Self> {
+    Ok(Self {
+      image: Some(bare(jpeg)?),
+      instruction: String::new(),
+      tokens: 0,
+      what: "backfill",
+      asking: std::slice::from_ref(question),
     })
   }
 
@@ -99,6 +130,8 @@ impl Prompt {
       instruction: instruction.to_string(),
       tokens: CAPTION_TOKENS,
       what: "caption",
+      // A writer is told something, not asked anything.
+      asking: &[],
     })
   }
 
@@ -111,6 +144,7 @@ impl Prompt {
       instruction: instruction.into(),
       tokens: LABEL_TOKENS,
       what: "label",
+      asking: &[],
     }
   }
 
@@ -257,6 +291,10 @@ impl Http {
 
 impl Judge for Http {
   /// One request, one read per question, zero output tokens.
+  ///
+  /// The reply is read against the questions *this prompt sent*, so a request that
+  /// carried one question is answered in full by one answer rather than reported as
+  /// sixteen missing ones.
   fn ask(&self, prompt: &Prompt) -> Result<Answers> {
     let body = systemone_body(&self.name, prompt)?;
     let resp = post_json(
@@ -266,7 +304,7 @@ impl Judge for Http {
       &body,
       prompt.what,
     )?;
-    decide::parse_answers(&resp)
+    decide::parse_answers(&resp, prompt.asking)
   }
 }
 
@@ -312,7 +350,7 @@ fn systemone_body(model: &str, prompt: &Prompt) -> Result<Value> {
     // allows a null state for: the image is the whole state.
     "state": null,
     "images": [Prompt::data_url(jpeg)],
-    "questions": decide::questions(),
+    "questions": decide::render(prompt.asking),
   }))
 }
 
@@ -613,16 +651,55 @@ mod tests {
       .expect("a data url")
       .to_string();
     assert_eq!(STANDARD.decode(data).unwrap(), jpeg);
-    // All sixteen, and each with the criteria that pin down what yes means.
+    // All seventeen, and each with the criteria that pin down what yes means.
     let questions = body["questions"].as_object().unwrap();
     assert_eq!(questions.len(), QUESTIONS.len());
-    for q in QUESTIONS {
+    for q in QUESTIONS.iter() {
       let asked = &questions[q.id];
       assert_eq!(asked["type"], "noul");
       assert_eq!(asked["instructions"], q.ask);
       assert_eq!(asked["criteria"]["true"], q.yes);
       assert_eq!(asked["criteria"]["false"], q.no);
     }
+  }
+
+  /// The shape of a revisit: one question sent, one answer awaited.
+  ///
+  /// This is what lets a migration ask about a photo it already decided. Read
+  /// against all seventeen, a reply holding one answer is a server failure — so the
+  /// request and the read have to be keyed to the same slice, and that slice is what
+  /// a `Prompt` carries rather than what the transport assumes.
+  #[test]
+  fn one_question_is_a_whole_request() {
+    let jpeg = provenance::fake_jpeg();
+    let question =
+      decide::find("golden_hour").expect("golden_hour is a question");
+    let prompt = Prompt::asking_one(question, &jpeg).unwrap();
+    let body = systemone_body("d1-2B", &prompt).unwrap();
+    let questions = body["questions"].as_object().unwrap();
+    assert_eq!(questions.len(), 1, "and not the other sixteen");
+    assert_eq!(
+      questions["golden_hour"]["instructions"],
+      question.ask
+    );
+    assert_eq!(
+      questions["golden_hour"]["criteria"]["true"],
+      question.yes
+    );
+    // The photo is the photo, and packet-free as ever: what a backfill hands in is a
+    // stamped keeper read out of `final/`, which is the one file that must not leave.
+    let marker = b"Exif\0\0";
+    let sent = prompt.jpeg().expect("the photo");
+    assert!(
+      !sent.windows(marker.len()).any(|w| w == marker),
+      "the request carries no provenance"
+    );
+    // And a reply with only this answer in it is a complete reply.
+    let resp =
+      json!({ "answers": { "golden_hour": { "noul": 0.75 } } });
+    let answers =
+      decide::parse_answers(&resp, prompt.asking).unwrap();
+    assert_eq!(answers.to_json(), r#"{"golden_hour":0.75}"#);
   }
 
   /// What the request has to get right for llama.cpp's multimodal endpoint, and

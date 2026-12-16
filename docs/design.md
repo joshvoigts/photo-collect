@@ -6,23 +6,25 @@ This is not a spec. Where the two disagree, the code is right and this document 
 
 ## The decision model
 
-### Sixteen yes/no questions, not one multiple choice
+### Seventeen yes/no questions, not one multiple choice
 
-A `choice`'s options are softmaxed against each other, so a child's birthday party would have to be *either* `child` or `occasion`, and the other nine tenths of the answer would be thrown away. Sixteen independent `noul` questions let it be both, and each keeps its own number to threshold.
+A `choice`'s options are softmaxed against each other, so a child's birthday party would have to be *either* `child` or `occasion`, and the other nine tenths of the answer would be thrown away. Seventeen independent `noul` questions let it be both, and each keeps its own number to threshold.
 
-A `noul` answer is read off one token, so a decision costs zero generated tokens per photo. That is the whole reason a 30,000-photo library is affordable on one machine, and it is also why captions need a different model: this one cannot say anything that is not one of those sixteen answers.
+A `noul` answer is read off one token, so a decision costs zero generated tokens per photo. That is the whole reason a 30,000-photo library is affordable on one machine, and it is also why captions need a different model: this one cannot say anything that is not one of those seventeen answers.
+
+Adding a question is therefore cheap in the way that matters and expensive in one that is easy to miss. d1-2B answers any number of questions in a single pass, so the count is not a limit; the batch is, because a picture and every question's words are read together. Which means the cost of a question is its *prose*, and the discipline the question set inherits is short criteria — a question that needs a paragraph to be answered correctly is either asking two questions or is not answerable. A test holds the rendered set under the batch [README](../README.md#the-model-servers) tells people to start the server with, so the set runs out of room here rather than on someone's first run.
 
 ### Every question is answerable from the frame alone
 
-By someone who has never met the photographer. That is why there is no `travel` question: the same beach is a holiday or a Tuesday, and only you know which. It is why `occasion` asks whether a celebration is *visible* — cake and candles, decorations, a gown, a stage, medals — rather than whether the photo was taken at one. The rest of an occasion is not in any frame; it comes out of capture times clustering, and that is [derived](#occasions) rather than asked.
+By someone who has never met the photographer. That is why there is no `travel` question: the same beach is a holiday or a Tuesday, and only you know which. It is why `occasion` asks whether a celebration is *visible* — cake and candles, decorations, a gown, a stage, medals — rather than whether the photo was taken at one. The rest of an occasion is not in any frame; it comes out of capture times clustering, and that is [derived](#occasions) rather than asked. And it is why the sky question is called `golden_hour` rather than `sunset`: no frame tells you whether the sun is rising or setting, and the sun is often out of the picture altogether. What a stranger *can* answer from the photo is whether the light is low and warm, which is the thing you were browsing for in the first place, sun in frame or not.
 
 ### Conditions are not categories
 
-`blur` and `sensitive` judge the photo itself; the other fourteen describe what it is of. Nobody browses a library for `blur`, so the two conditions are stored as probabilities and never listed as names.
+`blur` and `sensitive` judge the photo itself; the other fifteen describe what it is of. Nobody browses a library for `blur`, so the two conditions are stored as probabilities and never listed as names.
 
 ### Exclusion is a list you configure, not a keeper score
 
-Nothing is excluded for being unrecognised. Only the questions on `[model] exclude_categories` are read when a photo is decided, so a wrong `nature` score never sends anyone a photo, and a sunset over a parking lot — something these sixteen questions have no word for — is kept, as it should be. Discarding a photo for a gap in the question set is the one thing a photo should never be blamed for.
+Nothing is excluded for being unrecognised. Only the questions on `[model] exclude_categories` are read when a photo is decided, so a wrong `nature` score never sends anyone a photo, and a kitchen shelf of jars — something no question here has a word for — is kept, as it should be. Discarding a photo for a gap in the question set is the one thing a photo should never be blamed for.
 
 Which answers count as bad is a fact about your library, so it belongs in config rather than in arithmetic. A keeper score would do the opposite: the categories overlap heavily, so "the strongest subject wins" makes the decision turn on which of `child`, `occasion` and `food` happened to score highest.
 

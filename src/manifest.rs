@@ -372,6 +372,23 @@ pub struct CaptionTarget {
   pub out_path: String,
 }
 
+/// A keeper one question has never been asked about, plus the JPEG to ask it of.
+///
+/// The same shape as [`CaptionTarget`] for the same reason: it is a queue for a
+/// pass, not a view of a row, and the answers it carries are the *merge target*
+/// rather than something the ingest owns.
+#[derive(Debug, Clone)]
+pub struct BackfillTarget {
+  pub src_path: String,
+  /// The JPEG we wrote, not the original — see [`CaptionTarget::out_path`].
+  pub out_path: String,
+  /// What the row says today, so the new number is added to the stored ones
+  /// instead of replacing them. `None` is a keeper the model never answered (the
+  /// size floor and a rebuilt packet that ran out of room are the two ways), and it
+  /// merges into an object holding only what this pass brings.
+  pub answers: Option<String>,
+}
+
 /// One stored caption, as the keyword scan returns it.
 #[derive(Debug, Clone)]
 pub struct CaptionHit {
@@ -1574,6 +1591,112 @@ impl Manifest {
       .filter_map(|r| r.ok())
       .collect();
     Ok(rows)
+  }
+
+  /// Keepers whose stored answers say nothing about one question, oldest first.
+  ///
+  /// The queue for [`crate::backfill`], and the same three tests
+  /// [`Manifest::caption_targets`] uses are the whole rule: placed, kept, and
+  /// holding an output JPEG. The photo being asked about is that JPEG rather than
+  /// the source, so a backfill never touches the source tree, decodes nothing, and
+  /// cannot change which folder anything is in.
+  ///
+  /// The `answers` column travels along so the merge has something to merge into
+  /// without a second read per photo. The `instr` test is a prefilter on the JSON
+  /// text, quoted so `"art"` cannot match inside `"screenshot"`; the caller parses
+  /// the object and checks properly before spending a request, so what this can
+  /// cost is a few keepers handed to a pass that then says "already answered",
+  /// never a number written twice or a photo asked about twice.
+  ///
+  /// `all` drops the missing-key test and revisits every keeper, which is what a
+  /// second run after a bad calibration wants.
+  pub fn backfill_targets(
+    &self,
+    id: &str,
+    all: bool,
+  ) -> Result<Vec<BackfillTarget>> {
+    let conn = self.conn();
+    let mut stmt = conn.prepare(
+      "SELECT src_path, out_path, answers FROM photos \
+             WHERE status = ?1 AND decision = ?2 AND out_path IS NOT NULL \
+             AND (?4 OR answers IS NULL \
+                  OR instr(answers, ?3) = 0) \
+             ORDER BY COALESCE(taken_at, ''), src_path",
+    )?;
+    let rows = stmt.query_map(
+      params![
+        Status::Placed.as_str(),
+        Decision::Keep.as_str(),
+        format!("\"{id}\""),
+        all
+      ],
+      |r| {
+        Ok(BackfillTarget {
+          src_path: r.get(0)?,
+          out_path: r.get(1)?,
+          answers: r.get(2)?,
+        })
+      },
+    )?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+  }
+
+  /// Store one row's answers, and nothing else beside them.
+  ///
+  /// Targeted like [`Manifest::set_caption`] rather than written through
+  /// [`Manifest::upsert`], which replaces every column an ingest owns: a pass that
+  /// revisits a finished keeper to add one number must not rewrite that photo's
+  /// folder, capture time or hashes on the way past, and a hand's move is exactly
+  /// the sort of thing an `upsert` driven off stale memory would undo.
+  ///
+  /// Returns false when no row was updated — the photo left the library while its
+  /// request was in flight, which is worth knowing rather than assuming away.
+  pub fn set_answers(
+    &self,
+    src_path: &str,
+    answers: &str,
+  ) -> Result<bool> {
+    let conn = self.conn();
+    let updated = conn.execute(
+      "UPDATE photos SET answers = ?1 WHERE src_path = ?2",
+      params![answers, src_path],
+    )?;
+    Ok(updated > 0)
+  }
+
+  /// How many keepers still hold answers that do not cover the current questions.
+  ///
+  /// The number a one-question migration cannot fix, printed so the operator learns
+  /// what the next `ingest` will spend rather than finding out from its summary line:
+  /// a keeper that owes *any* question goes back to the model under `Cause::Reask`
+  /// and is asked the whole set again.
+  ///
+  /// Same quoted-substring prefilter as [`Manifest::backfill_targets`], and the same
+  /// reason it is safe to trust here: the ids are this build's own, they are matched
+  /// inside their own quotes, and a row with no `answers` at all counts as predating
+  /// them, which is what [`Answers::covers_current`] means of a row the model was
+  /// never asked about.
+  pub fn keepers_predating(&self, ids: &[&str]) -> Result<usize> {
+    let conn = self.conn();
+    let mut stmt = conn.prepare(
+      "SELECT answers FROM photos WHERE status = ?1 AND decision = ?2",
+    )?;
+    let rows = stmt
+      .query_map(
+        params![Status::Placed.as_str(), Decision::Keep.as_str()],
+        |r| r.get::<_, Option<String>>(0),
+      )?
+      .filter_map(|r| r.ok());
+    Ok(
+      rows
+        .filter(|answers| match answers {
+          None => true,
+          Some(text) => {
+            ids.iter().any(|id| !text.contains(&format!("\"{id}\"")))
+          }
+        })
+        .count(),
+    )
   }
 
   /// Keepers waiting for a caption, oldest first — and oldest-first
