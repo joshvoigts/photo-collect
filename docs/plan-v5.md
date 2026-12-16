@@ -117,7 +117,7 @@ Six flags exist to push a changed config into a library ingested under the old o
 
 ## Integration with `photo-frame`
 
-Nothing to build: the frame's × is a rename into `PHOTO_HIDDEN`, and its README already says to point it at `exclude/`. Its *With `photo-collect`* paragraph described reconciliation across `final`, `review` and `exclude`; that now says `final` and `exclude`, which is all there is. What the paragraph promises still holds unchanged — a keeper dragged into `exclude/` reads as `excluded` with the model's `keep` left on record, and an excluded row is never placed again — because `decision_in` keeps the stored word verbatim.
+Nothing to build: the frame's × is a rename into `PHOTO_EXCLUDE`, and its README already says to point it at `exclude/`. Its *With `photo-collect`* paragraph described reconciliation across `final`, `review` and `exclude`; that now says `final` and `exclude`, which is all there is. What the paragraph promises still holds unchanged — a keeper dragged into `exclude/` reads as `excluded` with the model's `keep` left on record, and an excluded row is never placed again — because `decision_in` keeps the stored word verbatim.
 
 Its caveat about hiding during a run was left alone, and landed as the step 4 question it was waiting on — re-audit the folders at the end of a run and the hide sticks regardless of when it lands, where the frame's README still tells the operator not to hide mid-run. It is carried below rather than closed, because step 4 made the fix one call and the count it would print is still undecided.
 
