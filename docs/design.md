@@ -71,7 +71,7 @@ Which makes one thing load-bearing: *which* row a refill reads. A renamed folder
 
 ### Why the disk outranks the manifest
 
-A row that says `placed` is only skipped while its JPEG is actually there. Files you move or delete by hand are re-created on the next run instead of being quietly missing forever. What a run prints follows the folders for the same reason: `placed 15 (keep 4 · exclude 11)` counts where the photos ended up, not what the database believes about them.
+A row that says `placed` is only skipped while its JPEG is actually there. Files you move or delete by hand are re-created on the next run instead of being quietly missing forever. What a run prints follows the folders for the same reason: `wrote 15 (final 4 · exclude 11)` counts where the photos ended up, not what the database believes about them.
 
 Failing never costs you work already done either: a photo placed on an earlier run keeps its JPEG and keeps its row — the run overwrites the failure and the reason onto the row it already had, and gives back its slot in the dedup index so its burst-mates are not filed as duplicates of a photo that was never placed. What it does change is the row's status, and that is a real disagreement for as long as it lasts: the file is standing in `final/` and the row calls the photo unfinished. Nothing merges the two behind your back, which is why `rebuild --dry-run` prints the pair as `unfiled` — and why it no longer has to name a flag to settle it, because a failed row is asked again on the next run whether anybody remembers or not.
 
@@ -119,7 +119,7 @@ Either optional feature only ever adds. A build with one decoder fewer never und
 
 A RAW is recorded `unsupported` *before its bytes are read*, so a library full of RAW costs a default build a row per file and nothing else.
 
-And the count of what is waiting lives in the rows, not in the run that noticed it, so it survives to the runs that did nothing: an idle ingest ends `nothing to do · 3140 rows this build cannot read`, and `stats` prints it. Without that, the steady state of a library this build cannot fully read is a tool that says nothing is left to do — the one thing the summary line must never say.
+And the count of what is waiting lives in the rows, not in the run that noticed it, so it survives to the runs that did nothing: an idle ingest ends `nothing queued · 42279 photos untouched · 3140 rows this build cannot read`, and `stats` prints it. Without that, the steady state of a library this build cannot fully read is a tool that says nothing is left to do — the one thing the summary line must never say.
 
 ## Why `status` is a type
 

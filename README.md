@@ -78,7 +78,7 @@ Of those four, only a criteria change reaches `exclude/`, and only the exclusion
 
 `ingest` needs a model to decide with: `[model].url`, or `--server`. There is no flag that converts a library without one, because there is no folder left to put the undecided results in honestly. `--dry-run` is the run that asks for nothing and so needs nothing.
 
-The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys each source by `(path, size, mtime)`, so a re-run only processes what is new or changed, and a killed run resumes where it stopped — a `.part` file left behind by the kill is cleared by the next run. A run also proves both output folders can be written before it asks the model about anything, so a share mounted read-only costs you a sentence at the start rather than thirty thousand decisions. A source tree that has been renamed, remounted, or restored from backup follows its rows instead of being re-ingested ([the cascade](docs/design.md#why-re-running-is-cheap-the-cache-key-and-the-cascade)).
+The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys each source by `(path, size, mtime)`, so a re-run only processes what is new or changed, and a killed run resumes where it stopped — a `.part` file left behind by the kill is cleared by the next run. A run also proves both output folders can be written before it asks the model about anything, so a share mounted read-only costs you a sentence at the start rather than thirty thousand decisions. A source tree that has been renamed, remounted, or restored from backup follows its rows instead of being re-ingested ([the cascade](docs/design.md#why-re-running-is-cheap-the-cache-key-and-the-cascade)) — and a run says which of its three cases each queued photo falls under before it starts, [below](#what-a-run-says-while-it-works), so "cheap instead of re-ingested" is a printed number rather than a promise.
 
 ## What a run says while it works
 
@@ -106,21 +106,51 @@ Those two passes — the folders listed, the sources walked — scale with the *
 
 A beat speaks when a thing *finishes*, so a run wedged on one `stat` that never comes back — a share asleep under a folder — goes silent rather than reporting the wedge, and its last `…` line names the folder the pass was last *in*: where to look first, not proof of where it stopped.
 
-During the queue itself a run prints every hundredth photo (`[604/604] placed=590 dup_exact=8 …`), so a long run reports both that it is alive and what it has decided.
-
-A run prints one summary line, in the order it earns the numbers:
+Once the walk is over, a run with work to do says what that work is made of before it opens a single photo:
 
 ```
-scanned 34104 · queued 604 · placed 590 (keep 512 · exclude 78) · dup_exact 8 · dup_near 6 · small 0 · unsupported 0 · errors 0 · gone 0
+queued 25159: 23100 cache key moved · 1203 no row · 856 missing JPEG
+```
+
+This is the answer to "is this run redoing something I already paid for", and it comes at the front because that is when the question gets asked — a run you stop twenty thousand photos in prints no summary at all. `no row` is a path the manifest has never read, which is the only thing knowable this early: a photo that is genuinely new and one whose folder was renamed both look like that, and rule 2 has not hashed anything yet. So this line is a forecast and the `cascade:` line under the summary is the invoice — a renamed share prints `no row` at full volume and then reports `renamed` with nothing in `asked`. `cache key moved` is a source whose `(size, mtime)` changed — touched, restored, re-exported — and its content hash usually settles that for one database update rather than a re-encode, which the run reports at the end as `re-keyed`. `missing JPEG` is a keeper or an exclusion whose file went away: it is written back out of the row's own answers, so it costs an encode and no request. `new question` is the one that reopens a photo a model has already answered, so a queue full of them means this binary is asking something an older one never did; `retry` is a failed row being asked again, and `source returned` a retired row's source turning up. What any of them really costs is `asked`, below.
+
+During the queue itself a run prints every hundredth photo, in the summary's words for the numbers a run in progress can honestly answer:
+
+```
+[700/25159 done] asked 12 · wrote 588 (final 576 · exclude 0 · small 12) · dup 46 · unsupported 0 · errors 0
+```
+
+The `[n/total]` head counts photos finished, out of the *queue* — not out of the library the scan reported a minute earlier. What it leaves out is what a run in progress cannot know yet: `untouched` until the queue is built, `gone` until the retirements run, and the `exact`/`near` split, which is worth one number while the line is moving.
+
+A run then prints one summary line, in the order it earns the numbers, plus a second one only when the cascade moved rows:
+
+```
+scanned 34104 · untouched 33500 · queued 604 · asked 590 · wrote 590 (final 512 · exclude 78 · small 0) · dup 14 (exact 8 · near 6) · unsupported 0 · errors 0 · gone 0
 cascade: 41 renamed · 306 re-keyed
 ```
 
-An idle run ends `nothing to do · 3140 rows this build cannot read` when a stripped binary is sitting on formats it can't decode — it never says nothing is left to do when the build is what's short.
+It reads as four questions in the order they get answered — what did you look at, what did you need to do, what did it cost, what is different now — and one word per idea:
+
+| word | meaning |
+|---|---|
+| `scanned` | source files the walk found, under every root it searched |
+| `untouched` | of those, the ones the run never opened: their rows matched their files and their folders. This is the cache key doing its job, the number to watch on a re-run, and the one figure on the line that is derived rather than counted — `scanned − queued`, always |
+| `queued` | the ones it owed something to — the same number as the `queued …` line above, and the denominator of `[n/total]` |
+| `asked` | photos handed to the decision model, counted as they leave the machine, so one that timed out still counts. The only number on the line that costs money — and a floor on the spend rather than the total, because one ask is retried up to three times inside the client on transport trouble and 429/5xx |
+| `wrote` | JPEGs written, into either folder. Deliberately not `placed`, which means "standing in `final/`" everywhere else in this tool while this count includes exclusions |
+| `final` · `exclude` · `small` | where those writes landed, with the size floor's share called out: `final + exclude + small = wrote` |
+| `dup` | sources folded into a keeper rather than written — `exact` by content hash, `near` by perceptual hash. They own no file, so they are not in `wrote` |
+| `unsupported` | photos this *binary* cannot decode, a HEIC without `heic`. Not the standing count `stats` prints: a run records only what it met today |
+| `errors` · `gone` | rows that failed, and rows whose source stopped being under a root this run searched |
+
+Every one of those is *this run's* number. The library's own totals — how many keepers, how much space, what is out — are `stats`, which reads the manifest rather than the run. And what the cascade did to rows that were not re-decided is the line under it: `renamed` moved to a new source path, `re-keyed` had its `(size, mtime)` refreshed after the content hash vouched for the bytes, `re-stamped` had its packet rewritten to name a path that moved.
+
+An idle run ends `nothing queued · 42279 photos untouched · 3140 rows this build cannot read` when a stripped binary is sitting on formats it can't decode — it never says nothing is left to do when the build is what's short.
 
 A run that stopped asking says so under its summary, last on the screen because it is the thing to act on, and exits non-zero:
 
 ```
-scanned 34104 · queued 34104 · placed 0 (keep 0 · exclude 0) · dup_exact 0 · dup_near 0 · small 0 · unsupported 0 · errors 8 · gone 0
+scanned 34104 · untouched 0 · queued 34104 · asked 8 · wrote 0 (final 0 · exclude 0 · small 0) · dup 0 · unsupported 0 · errors 8 · gone 0
 stopped: 8 photos in a row got no answer from the decision model, so the other 34096 wait for the next run — as do the captions and the session names · check [model].url and [model].name; each reason is printed above, beside its own path
 ```
 

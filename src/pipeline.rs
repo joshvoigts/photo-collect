@@ -63,23 +63,78 @@ pub enum Captions {
 
 #[derive(Debug, Default)]
 pub struct Summary {
+  /// Source files the walk found under every root it searched. Every other count
+  /// here is a subset of this one; [`Summary::untouched`] is the remainder.
   pub scanned: usize,
-  pub todo: usize,
+  /// Photos the run decided it owed something to: the queue.
+  ///
+  /// Named `queued` because that is the word every other pass in this tool already
+  /// uses for "a piece of work this run has taken on" (`captions: N keepers
+  /// queued`, `names: N sessions queued`), and because the same number was spelled
+  /// three ways until now — `todo` in the field, `queued` on the line, `to process`
+  /// on a dry run.
+  ///
+  /// It is *not* a promise to convert anything. A queued photo is one whose row or
+  /// folder asked a question; the content hash then answers most of them, and the
+  /// `queued:` line printed at the front says how many of each kind there were.
+  pub queued: usize,
+  /// Photos this run handed to the *decision* model.
+  ///
+  /// The one number on the line that measures money rather than files, and the only
+  /// one that answers the question a re-run always raises: the queue holds 25,000
+  /// photos, and how many of them cost a request? `wrote` cannot answer it, because
+  /// a JPEG re-rendered out of its own row and a JPEG bought with sixteen new
+  /// answers are the same `wrote`. This counts photos handed over, not replies that
+  /// came back, so a run against a dead endpoint still reports what it spent — which
+  /// is also why the word is `asked` and not `decided`: an unanswered request was
+  /// still asked, and decided nothing.
+  ///
+  /// It is a floor on the request count rather than the request count: the client
+  /// retries one ask up to three times on transport trouble and 429/5xx, so a flaky
+  /// endpoint costs more calls than this says. Counting attempts instead would make
+  /// the number move with the retry policy rather than with the library.
+  ///
+  /// The decision endpoint only. Captions and session names are slow in wall-clock
+  /// terms and report their own counts at the end of a run.
+  pub asked: usize,
   pub gone: usize,
   /// Source roots this run did not fully scan: missing ones, and ones the
   /// walk found no photos under. Their rows are left alone.
   pub skipped_roots: usize,
-  pub placed: usize,
+  /// JPEGs this run wrote, into either folder.
+  ///
+  /// `wrote`, and not the word the status column uses. `placed` means "standing in
+  /// `final/`" everywhere else in this tool — in `Status::Placed`, in `stats`, in
+  /// `occasions` — and this count never meant that: it counts exclusions too, so
+  /// one word was carrying two meanings, and `placed 588 (exclude 12)` argued with
+  /// itself. What happened to the photo is `wrote`; where it landed is the
+  /// `final`/`exclude` split beside it; what it cost is `asked`.
+  ///
+  /// Duplicates are not in here (they own no file), and neither is a photo this
+  /// build cannot decode. `keepers + exclusions + too_small = wrote`, which
+  /// [`Summary::line`] spells as one parenthesised group so the arithmetic is
+  /// visible.
+  pub wrote: usize,
   pub dup_exact: usize,
   pub dup_near: usize,
-  /// Keepers: the photos this run filed in `final/`.
-  pub keep: usize,
-  /// The photos this run filed in `exclude/`, less the ones counted under
-  /// [`Summary::too_small`]. Both are folder counts rather than `decision` counts:
-  /// a refill of a hand's veto carries `keep` and goes out, and the line has to
-  /// agree with the folders it is reporting on.
-  pub exclude: usize,
+  /// Of the photos this run wrote, the ones that landed in `final/`.
+  ///
+  /// A *folder* count, not a `decision` count: see [`Summary::exclusions`] for the
+  /// one case where the two part company.
+  pub keepers: usize,
+  /// Of the photos this run wrote, the ones that landed in `exclude/`, less those
+  /// counted under [`Summary::too_small`].
+  ///
+  /// Both halves of the folder split count folders rather than the `decision`
+  /// column, because the folders are the record: a refill of a hand's veto carries
+  /// `decision = keep` and goes out, and a line that reported it under `final`
+  /// would disagree with the directory the operator can `ls`.
+  pub exclusions: usize,
   /// Photos excluded by the size floor, before the model was asked.
+  ///
+  /// Carved out of the `exclude/` count on purpose: the floor and the answers
+  /// answer different questions — what your `[output].min_long_side` did, and what
+  /// the model said — and one number cannot report both.
   pub too_small: usize,
   /// Photos this build cannot decode at all: a HEIC without `heic`, a RAW
   /// without `raw`. The number exists because the alternative is a run that
@@ -98,13 +153,19 @@ pub struct Summary {
   /// Rows the cascade moved to a new path: the same photo, renamed parent,
   /// restored copy. A rename asks the model nothing and, for a row that already has
   /// its JPEG, encodes nothing either. A row that was still owed a photo keeps that
-  /// debt and this run pays it, so a rename can show up under `placed` as well — and
-  /// a run that only moved rows shows `renamed` with no `placed` at all.
+  /// debt and this run pays it, so a rename can show up under `wrote` as well — and
+  /// a run that only moved rows shows `renamed` with no `wrote` at all.
   pub renamed: usize,
   /// Rows whose `(size, mtime)` was refreshed because the content hash said these
   /// are the bytes the row already had. What a touched tree costs instead of a
   /// re-ingest, which is the number that says rule 1 and rule 2 did their job.
-  pub retouched: usize,
+  ///
+  /// One stem at every layer now — `rekeyed` in the counter, `rekeyed` here, and
+  /// `re-keyed` on the `cascade:` line, hyphenated because a person is reading a
+  /// sentence rather than a field name. It used to be `touched` in the worker,
+  /// which read like the opposite of [`Summary::untouched`] while counting
+  /// something quite different.
+  pub rekeyed: usize,
   /// Keepers whose packet was rewritten to name the path their source moved to.
   /// The only files the cascade writes, and the only thing a rename costs a library
   /// that has already been stamped: one full read and one full write each, which is
@@ -141,25 +202,29 @@ pub struct Summary {
 
 impl Summary {
   /// The line an ingest prints: every number the run has, in the order the run
-  /// earns them — the walk, the queue, the placements, the dedup, the failures,
-  /// the retirements.
+  /// earns them — the walk, the queue, the spend, the writes, the dedup, the
+  /// failures, the retirements.
   ///
   /// It lives with the struct because it is the one place the run's own numbers
   /// are read: spelled out in `main` instead, a counter added to `Summary` would
   /// print nothing, and a summary line that quietly leaves a number out is a
   /// summary line that lies. The cascade's three are [`Summary::cascade`]'s, and
-  /// the walk's four are shared with [`Summary::preview`] and [`Summary::idle`].
+  /// the walk's are shared with [`Summary::preview`] and [`Summary::idle`].
+  ///
+  /// Read left to right it is also the run's whole story in four questions: how
+  /// much did you look at (`scanned`), how much did you need to do (`untouched`,
+  /// `queued`), what did it cost (`asked`), and what is different on disk now
+  /// (`wrote` and where it landed).
   pub fn line(&self) -> String {
     format!(
-      "scanned {} · queued {} · placed {} (keep {} · exclude {}) · dup_exact {} · dup_near {} · small {} · unsupported {} · errors {} · gone {}{}",
+      "scanned {} · untouched {} · queued {} · asked {} · wrote {} {} · {} · unsupported {} · errors {} · gone {}{}",
       self.scanned,
-      self.todo,
-      self.placed,
-      self.keep,
-      self.exclude,
-      self.dup_exact,
-      self.dup_near,
-      self.too_small,
+      self.untouched(),
+      self.queued,
+      self.asked,
+      self.wrote,
+      self.landed(),
+      self.dup(),
       self.unsupported,
       self.errors,
       self.gone,
@@ -167,19 +232,78 @@ impl Summary {
     )
   }
 
-  /// What a `--dry-run` prints: what the walk found and what it would hand to a
-  /// model, and nothing about decisions it never made.
-  pub fn preview(&self) -> String {
-    let tail = self.skipped();
+  /// The photos the walk found and the queue had no use for: their rows matched
+  /// their files and their folders, so they were never opened.
+  ///
+  /// This subtraction is the whole "a re-run is cheap" claim, and until now it was
+  /// the one number on the page an operator had to work out — `scanned 42279 ·
+  /// queued 25159` says 17120 only to somebody holding a calculator.
+  ///
+  /// Called *untouched* rather than *unchanged* because it is a claim about this
+  /// run, not about the bytes: every file in here was left unopened, which is what
+  /// the cache key bought, and a row whose status this build cannot read sits in
+  /// here too — left alone, not verified as the same photo.
+  ///
+  /// A stopped run under-reports it on purpose: the photos still in its queue were
+  /// never opened either, and [`Summary::stopped_line`] counts them where they
+  /// belong, beside the reason.
+  pub fn untouched(&self) -> usize {
+    self.scanned.saturating_sub(self.queued)
+  }
+
+  /// Where the run's writes landed, in the folders' own words: `(final 576 ·
+  /// exclude 12 · small 0)`.
+  ///
+  /// Printed as one group beside `wrote`, and always printed, because `wrote` on
+  /// its own is the ambiguous word it was: the split is what makes it mean "files
+  /// written" rather than "keepers".
+  fn landed(&self) -> String {
     format!(
-      "scanned {} photos, {} to process{}",
-      self.scanned, self.todo, tail
+      "(final {} · exclude {} · small {})",
+      self.keepers, self.exclusions, self.too_small
     )
   }
 
-  /// What a run with nothing queued prints. The retirements ride at the end
-  /// because they are the only thing such a run can report having done, and a
-  /// source tree that went quiet is news precisely when nothing else is.
+  /// `dup 46 (exact 10 · near 36)`, or just `dup 0`.
+  ///
+  /// The total is the number the line has to carry; the split is detail, and a
+  /// line with two permanent numbers for one idea is a line where both get
+  /// sannmed. Unlike [`Summary::landed`], then, the paren comes and goes — which
+  /// is right for a different reason: nobody ever misread what `dup` meant.
+  fn dup(&self) -> String {
+    let both = self.dup_exact + self.dup_near;
+    if both == 0 {
+      "dup 0".to_string()
+    } else {
+      format!(
+        "dup {both} (exact {} · near {})",
+        self.dup_exact, self.dup_near
+      )
+    }
+  }
+
+  /// What a `--dry-run` prints: what the walk found and what a real run would
+  /// queue, in the same words the real run uses, and nothing about decisions it
+  /// never made.
+  pub fn preview(&self) -> String {
+    let tail = self.skipped();
+    format!(
+      "scanned {} photos · {} untouched · {} queued{}",
+      self.scanned,
+      self.untouched(),
+      self.queued,
+      tail
+    )
+  }
+
+  /// What a run with nothing queued prints: the queue's own word, and how many
+  /// photos it therefore left unopened. The library's size belongs on this line
+  /// because this is the line a nightly ingest prints, and "nothing queued" about
+  /// a share that did not mount is exactly the reassurance nobody asked for.
+  ///
+  /// The retirements ride at the end because they are the only thing such a run can
+  /// report having done, and a source tree that went quiet is news precisely when
+  /// nothing else is.
   ///
   /// `unreadable` is handed in rather than taken from `self`, and that is the
   /// point of it: it is the one number on this line the run did not earn. It
@@ -188,7 +312,7 @@ impl Summary {
   /// [`Summary::unsupported`] counts what *this* run recorded — and a run with
   /// nothing queued recorded nothing, so reading the second number off the first
   /// would have this line tell someone with three thousand RAWs on a share that
-  /// there is nothing to do. That is the one thing it must never say, and it
+  /// there is nothing left to do. That is the one thing it must never say, and it
   /// costs one indexed count on the one run with nothing else to spend.
   pub fn idle(&self, unreadable: usize) -> String {
     let gone = if self.gone > 0 {
@@ -203,7 +327,13 @@ impl Summary {
     } else {
       String::new()
     };
-    format!("nothing to do{}{}{}", self.skipped(), gone, waiting)
+    format!(
+      "nothing queued · {} photos untouched{}{}{}",
+      self.untouched(),
+      self.skipped(),
+      gone,
+      waiting
+    )
   }
 
   /// The tail an ingest's summary grows when the cascade moved rows: printed
@@ -219,7 +349,7 @@ impl Summary {
     let mut parts: Vec<String> = Vec::new();
     for (count, word) in [
       (self.renamed, "renamed"),
-      (self.retouched, "re-keyed"),
+      (self.rekeyed, "re-keyed"),
       (self.restamped, "re-stamped"),
     ] {
       if count > 0 {
@@ -266,19 +396,20 @@ impl Summary {
   /// the point. A counter added to `Summary` needs no third thought here.
   fn absorb(&mut self, counts: Summary) {
     self.scanned += counts.scanned;
-    self.todo += counts.todo;
+    self.queued += counts.queued;
+    self.asked += counts.asked;
     self.gone += counts.gone;
     self.skipped_roots += counts.skipped_roots;
-    self.placed += counts.placed;
+    self.wrote += counts.wrote;
     self.dup_exact += counts.dup_exact;
     self.dup_near += counts.dup_near;
-    self.keep += counts.keep;
-    self.exclude += counts.exclude;
+    self.keepers += counts.keepers;
+    self.exclusions += counts.exclusions;
     self.too_small += counts.too_small;
     self.unsupported += counts.unsupported;
     self.errors += counts.errors;
     self.renamed += counts.renamed;
-    self.retouched += counts.retouched;
+    self.rekeyed += counts.rekeyed;
     self.restamped += counts.restamped;
     // The one field that is not a count, and so the one that does not add: it
     // describes the run rather than a number of things it did, and `ingest` writes
@@ -301,11 +432,16 @@ impl Summary {
 
 #[derive(Default)]
 struct Counters {
-  placed: AtomicUsize,
+  /// JPEGs written, either folder. See [`Summary::wrote`].
+  wrote: AtomicUsize,
+  /// Requests made of the decision model. See [`Summary::asked`].
+  asked: AtomicUsize,
   dup_exact: AtomicUsize,
   dup_near: AtomicUsize,
-  keep: AtomicUsize,
-  exclude: AtomicUsize,
+  /// Of this run's writes, the ones into `final/`.
+  keepers: AtomicUsize,
+  /// Of this run's writes, the ones into `exclude/`, less [`Self::too_small`].
+  exclusions: AtomicUsize,
   too_small: AtomicUsize,
   /// Photos whose format this build cannot decode. Not `errors`: nothing
   /// failed, the decoder was simply never compiled in.
@@ -314,7 +450,7 @@ struct Counters {
   /// Rows the cascade moved to a new source path.
   renamed: AtomicUsize,
   /// Rows whose cache key was refreshed and nothing else happened.
-  touched: AtomicUsize,
+  rekeyed: AtomicUsize,
   /// Keepers whose packet was rewritten to name a source that moved.
   restamped: AtomicUsize,
 }
@@ -323,9 +459,10 @@ impl Counters {
   /// What the workers counted, as a [`Summary`] whose walk fields are zero.
   ///
   /// The one place each atomic is read, and the one place the two lists of numbers
-  /// stand beside each other: `touched` is the counter and `retouched` is the
-  /// number an operator reads, and the day they are wired up apart is the day a
-  /// re-keyed library prints as a restamped one.
+  /// stand beside each other, so that a counter and the number an operator reads
+  /// are one word apiece rather than three: `rekeyed` here, `rekeyed` there,
+  /// `re-keyed` on the line. The day they are wired up apart is the day a re-keyed
+  /// library prints as a restamped one.
   ///
   /// The walk's four fields are written out rather than left to `..Default::default()`
   /// on purpose. A fifth one added to `Summary` then fails to compile here, where
@@ -338,19 +475,20 @@ impl Counters {
       // The walk's, not the workers'. `ingest` folds these in, and `absorb` is
       // where the two halves meet.
       scanned: 0,
-      todo: 0,
+      queued: 0,
       gone: 0,
       skipped_roots: 0,
-      placed: read(&self.placed),
+      asked: read(&self.asked),
+      wrote: read(&self.wrote),
       dup_exact: read(&self.dup_exact),
       dup_near: read(&self.dup_near),
-      keep: read(&self.keep),
-      exclude: read(&self.exclude),
+      keepers: read(&self.keepers),
+      exclusions: read(&self.exclusions),
       too_small: read(&self.too_small),
       unsupported: read(&self.unsupported),
       errors: read(&self.errors),
       renamed: read(&self.renamed),
-      retouched: read(&self.touched),
+      rekeyed: read(&self.rekeyed),
       restamped: read(&self.restamped),
       // The run's own read of the folders, folded in by `ingest`: nothing a worker
       // does belongs in it, and nothing in it belongs to the workers' half.
@@ -799,7 +937,8 @@ pub(crate) fn ingest(
     }
   }
 
-  let mut todo: Vec<(Found, Cause)> = Vec::new();
+  let mut queue: Vec<(Found, Cause)> = Vec::new();
+  let mut mix = QueueMix::default();
   let mut seen: Vec<String> = Vec::with_capacity(walked.files.len());
   // Which rows this build cannot read, settled once, before the queue is built —
   // and it has to be settled here rather than discovered one photo at a time,
@@ -846,17 +985,42 @@ pub(crate) fn ingest(
     let why = cause(row.as_ref(), &f);
     seen.push(key);
     if why != Cause::Skip {
-      todo.push((f, why));
+      if let Some(reason) = Reason::of(row.as_ref(), why) {
+        mix.bump(reason);
+      }
+      queue.push((f, why));
     }
   }
 
   let mut summary = Summary {
     scanned: seen.len(),
-    todo: todo.len(),
+    queued: queue.len(),
     skipped_roots: missing.len() + roots.len() - populated.len(),
     folders: recon,
     ..Default::default()
   };
+
+  // What the queue is made of, before the first file is opened. A run over a
+  // library it has seen before prints `cache key moved` and `missing JPEG` and
+  // nothing else, and that is the whole cheap-re-run claim readable at a glance.
+  //
+  // It deliberately does not try to say which of its own words will turn out to
+  // have been cheap. `no row` is the honest ceiling on what a path with no row
+  // amounts to, and a renamed tree prints it in volume precisely because rule 2 has
+  // not had its turn yet — hashing the queue to tell a renamed photo from a new one
+  // is the pass this run is trying to avoid. So the front line is a forecast and the
+  // `cascade:` line under the summary is the invoice; see `Reason::New` for why the
+  // wording was changed rather than improved.
+  //
+  // Printed at the front rather than folded into the summary, because a run that
+  // is stopped twenty thousand photos in has no summary, and because the question
+  // it answers — should I let this finish, or is the config wrong? — gets asked in
+  // the first ten seconds. One site serves the dry run too, which puts the detail
+  // above `preview`'s headline: the queue count is repeated right below it, so the
+  // two stay legible in either order.
+  if !queue.is_empty() {
+    println!("{}", mix.line(queue.len()));
+  }
 
   if opts.dry_run {
     println!("{}", summary.preview());
@@ -890,7 +1054,7 @@ pub(crate) fn ingest(
     Ok(n)
   };
 
-  if todo.is_empty() {
+  if queue.is_empty() {
     summary.gone = retire(&manifest)?;
     // The standing count rather than this run's, for the reason in
     // [`Summary::idle`]: on the one run that prints nothing else, silence about
@@ -925,7 +1089,7 @@ pub(crate) fn ingest(
   let health = Arc::new(ModelHealth::default());
 
   let workers = cfg.worker_count();
-  let total = todo.len();
+  let total = queue.len();
   // Workers pull the next file from a shared queue. A std mpsc receiver
   // cannot be shared, and dynamic pulling beats static chunking when one
   // worker draws a handful of large RAWs.
@@ -937,7 +1101,7 @@ pub(crate) fn ingest(
   // index's own first-write-wins rule makes it stable across runs; a scenario that
   // cares about it, like the one in `tests::scenario`, has to name its copies
   // accordingly and say so.
-  let queue = Arc::new(Mutex::new(todo));
+  let queue = Arc::new(Mutex::new(queue));
   let scanned = Arc::new(scanned);
 
   // Scoped, so a worker borrows the run's one judge and the run's one `Criteria`
@@ -993,16 +1157,24 @@ pub(crate) fn ingest(
           process_file(&f, &ctx, why);
           let n = done.fetch_add(1, Ordering::Relaxed) + 1;
           if n.is_multiple_of(100) || n == total {
+            // The summary's words in the summary's order, so the two lines read
+            // as one vocabulary — minus the two numbers a run in progress has no
+            // honest answer for: `untouched` until the walk is over the whole
+            // queue is unknown, and `gone` is settled only once the retirements
+            // run. The `[n/total]` head says what it counts, because `total` is
+            // the queue and the walk's number was printed a minute ago.
+            let got = |c: &AtomicUsize| c.load(Ordering::Relaxed);
             println!(
-                            "[{n}/{total}] placed={} dup_exact={} dup_near={} small={} unsupported={} keep={} exclude={} errors={}",
-                            counters.placed.load(Ordering::Relaxed),
-                            counters.dup_exact.load(Ordering::Relaxed),
-                            counters.dup_near.load(Ordering::Relaxed),
-                            counters.too_small.load(Ordering::Relaxed),
-                            counters.unsupported.load(Ordering::Relaxed),
-                            counters.keep.load(Ordering::Relaxed),
-                            counters.exclude.load(Ordering::Relaxed),
-                            counters.errors.load(Ordering::Relaxed),
+                            "[{n}/{total} done] asked {} · wrote {} (final {} · exclude {} · small {}) · dup {} · unsupported {} · errors {}",
+                            got(&counters.asked),
+                            got(&counters.wrote),
+                            got(&counters.keepers),
+                            got(&counters.exclusions),
+                            got(&counters.too_small),
+                            got(&counters.dup_exact)
+                              + got(&counters.dup_near),
+                            got(&counters.unsupported),
+                            got(&counters.errors),
                         );
           }
         }
@@ -1639,6 +1811,156 @@ fn needs_processing(row: Option<&Record>, f: &Found) -> bool {
   cause(row, f) != Cause::Skip
 }
 
+/// Why the queue holds a file, spelled for the operator rather than for the
+/// cascade.
+///
+/// [`Cause`] is the machine's answer and is deliberately coarse: `Work` covers a
+/// failed row, an `unsupported` row, a folder row that lost its JPEG and a retired
+/// row whose source came back — four things that cost wildly different amounts of
+/// time, and four the operator has to tell apart to answer the one question a big
+/// run always raises: *is this work I already paid for?* A queue of 25,000 with
+/// `asked` climbing at 1.0 is a library being decided; the same queue with `asked`
+/// flat is a folder of JPEGs being re-made out of rows that were never in doubt.
+///
+/// So this is [`Cause`] read once more, together with the row the queue had
+/// already fetched, and nothing else: no new state on the row, no flag, no
+/// second opinion about what needs doing. It agrees or disagrees with `cause` in
+/// the same breath, which is the only reason the line can be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reason {
+  /// No row at this path — the one reason that does *not* mean the photo is new,
+  /// which is why the word printed here is about the path and not about the photo.
+  ///
+  /// A renamed or restored tree is exactly this shape: no row at the new key, so
+  /// `cause` answers `Cache`, rule 2 then follows the row by content hash, and the
+  /// run pays nothing. Read as "genuinely new" at twenty thousand photos that is
+  /// the worst available headline — it looks like a first ingest, so the operator
+  /// stops the run that was about to move the library for one `UPDATE` each. Both
+  /// cases really do arrive at paths nobody has read, and what tells them apart is
+  /// `renamed` and `asked` at the end of the run, which is where the cost is.
+  New,
+  /// A row, and only its `(size, mtime)` moved. The content hash is asked first,
+  /// and when it matches the whole cost is one `UPDATE` — printed as `re-keyed`
+  /// on the `cascade:` line at the end.
+  CacheKey,
+  /// A folder row — `placed` or `excluded` — whose JPEG is not where the row says
+  /// it is. Re-rendered out of the row's own answers, so an encode but no
+  /// request. The ordinary shape of a library whose `exclude/` was tidied up.
+  Refill,
+  /// The row's answers predate the questions it is being asked. The one reason
+  /// that reopens a photo a model has already answered, and the one that should
+  /// make a person read the build's changelog before letting the run finish.
+  Reask,
+  /// An open row — a failure, or a format this build cannot decode — owed
+  /// another attempt.
+  Retry,
+  /// A `gone` row's source turned up again. Whether its JPEG survived the trip is
+  /// the only question left, and `cause` answers it: a JPEG still standing is
+  /// re-met by hash and costs one `UPDATE`, and one that went missing with the
+  /// source is owed a photo — and a retired row names no folder, so there is no
+  /// decision to re-render and that one goes back to the model.
+  Returned,
+}
+
+impl Reason {
+  /// Every reason, in the order [`QueueMix::line`] prints them.
+  const ALL: [Reason; 6] = [
+    Reason::New,
+    Reason::CacheKey,
+    Reason::Refill,
+    Reason::Reask,
+    Reason::Retry,
+    Reason::Returned,
+  ];
+
+  /// The word the operator reads. Each one states what the run *found*, never what
+  /// it guesses: `no row` rather than `new`, because a rename is a path nobody has
+  /// read and a first ingest is a path nobody has read, and only the run's end
+  /// knows which of the two this was.
+  fn label(self) -> &'static str {
+    match self {
+      Reason::New => "no row",
+      Reason::CacheKey => "cache key moved",
+      Reason::Refill => "missing JPEG",
+      Reason::Reask => "new question",
+      Reason::Retry => "retry",
+      Reason::Returned => "source returned",
+    }
+  }
+
+  /// The reason a queued file is queued, or `None` for a file the queue has no
+  /// use for — which is [`Cause::Skip`], and a file that skips is never in the
+  /// queue to be asked.
+  fn of(row: Option<&Record>, why: Cause) -> Option<Reason> {
+    let Some(r) = row else {
+      // `cause` answers `Cache` for a file with no row, and "the cache key moved"
+      // would be a lie about a photo nobody has met: there is no key to have
+      // moved. It is new, or it is the same photo under a name the manifest has
+      // not heard, and rule 2 gets the first look at either.
+      return (why != Cause::Skip).then_some(Reason::New);
+    };
+    match why {
+      Cause::Skip => None,
+      Cause::Reask => Some(Reason::Reask),
+      // Checked ahead of the cause, because a retired row's news is about the
+      // *source* rather than about the container: `cause` already answers for it
+      // before it ever looks at `(size, mtime)`, and "the source is back" is the
+      // fact worth printing whether or not the key also moved.
+      _ if r.status == Status::Gone => Some(Reason::Returned),
+      Cause::Cache => Some(Reason::CacheKey),
+      Cause::Work => Some(match r.status {
+        Status::Error | Status::Unsupported => Reason::Retry,
+        status => {
+          debug_assert!(
+            Folder::of_status(status).is_some(),
+            "`cause` returned Work for a {status} row, and `Reason` has \
+             no arm for a status that names no folder"
+          );
+          Reason::Refill
+        }
+      }),
+    }
+  }
+}
+
+/// The reasons a run's queue holds what it holds, counted.
+#[derive(Debug, Default)]
+struct QueueMix(Vec<(Reason, usize)>);
+
+impl QueueMix {
+  fn bump(&mut self, why: Reason) {
+    match self.0.iter_mut().find(|(r, _)| *r == why) {
+      Some((_, n)) => *n += 1,
+      None => self.0.push((why, 1)),
+    }
+  }
+
+  /// How many files the queue holds for this reason. Zero for one it never saw,
+  /// which is what lets [`Self::line`] print in a fixed order while the tally
+  /// fills in whatever order the walk happened to find things.
+  fn count(&self, why: Reason) -> usize {
+    self
+      .0
+      .iter()
+      .find(|(r, _)| *r == why)
+      .map(|(_, n)| *n)
+      .unwrap_or(0)
+  }
+
+  /// The line a run prints once it has built its queue: what is waiting, and what
+  /// each kind of waiting costs. `queued` is repeated from the summary rather than
+  /// left to the sum of the parts, so a `Reason` that no arm of [`Reason::of`]
+  /// answers for shows up as the parts not adding up.
+  fn line(&self, queued: usize) -> String {
+    let parts: Vec<String> = Reason::ALL
+      .iter()
+      .filter(|r| self.count(**r) > 0)
+      .map(|r| format!("{} {}", self.count(*r), r.label()))
+      .collect();
+    format!("queued {queued}: {}", parts.join(" · "))
+  }
+}
+
 /// Whether a row claims a JPEG and that JPEG is not there. Statting each placed
 /// row on every run is the price of trusting the disk over the database, and it is
 /// a cheap price.
@@ -1749,14 +2071,14 @@ fn relocate(
   // stale. Refresh it and stop: this is what a touched tree costs. When the row is
   // *not* settled nothing is refreshed — it is about to be written whole by the pass
   // below, which owns the fresh `(size, mtime)`, and counting a re-key the run did not
-  // end up needing would put the same photo under `re-keyed` and `placed` at once.
+  // end up needing would put the same photo under `re-keyed` and `wrote` at once.
   if let Some(row) = rows.iter().find(|r| r.src_path == key) {
     let out = output_of(row);
     if !settled(row, &out) {
       return Ok(Moved::No);
     }
     ctx.manifest.relocate(key, key, f.size, f.mtime_ns)?;
-    ctx.counters.touched.fetch_add(1, Ordering::Relaxed);
+    ctx.counters.rekeyed.fetch_add(1, Ordering::Relaxed);
     return Ok(Moved::Done(out));
   }
 
@@ -2219,6 +2541,10 @@ fn process_one(
     // have left the machine, and cannot.
     let prompt = Prompt::photo(&jpeg)
       .context("asking the model about a photo")?;
+    // Counted here, at the one place a photo leaves this machine, and counted
+    // before the reply: [`Summary::asked`] is a record of what was spent, so a
+    // request that timed out costs exactly what it cost.
+    ctx.counters.asked.fetch_add(1, Ordering::Relaxed);
     let a = match judge.ask(&prompt) {
       Ok(a) => {
         ctx.health.answered();
@@ -2280,24 +2606,26 @@ fn process_one(
   };
   ctx.manifest.upsert(&rec)?;
 
-  ctx.counters.placed.fetch_add(1, Ordering::Relaxed);
+  ctx.counters.wrote.fetch_add(1, Ordering::Relaxed);
   if too_small {
     ctx.counters.too_small.fetch_add(1, Ordering::Relaxed);
   }
-  // Counted off the folder rather than the word. They are the same for everything a
-  // model decided, but a re-rendered veto carries `keep` under an `excluded` status,
-  // and a run printing `placed 1 (keep 1 · exclude 0)` about a photo it filed in
-  // `exclude/` would put the one number in the line that argues with the library it
-  // describes. `small` stays apart on purpose: a photo the floor threw out is counted
-  // by the rule that threw it out and not as an exclusion, because the two numbers
-  // answer different questions — what the model said, and what the operator's
-  // `[output].min_long_side` did.
+  // Counted off the folder rather than the word, which is what makes
+  // `keepers + exclusions + too_small = wrote` true by construction here rather
+  // than by arithmetic in [`Summary`]. They are the same for everything a model
+  // decided, but a re-rendered veto carries `keep` under an `excluded` status, and
+  // a run printing `wrote 1 (final 1 · exclude 0 · small 0)` about a photo it
+  // filed in `exclude/` would put the one number in the line that argues with the
+  // library it describes. `small` stays apart on purpose: a photo the floor threw
+  // out is counted by the rule that threw it out and not as an exclusion, because
+  // the two numbers answer different questions — what the model said, and what the
+  // operator's `[output].min_long_side` did.
   match (folder, too_small) {
     (Folder::Final, _) => {
-      ctx.counters.keep.fetch_add(1, Ordering::Relaxed);
+      ctx.counters.keepers.fetch_add(1, Ordering::Relaxed);
     }
     (Folder::Exclude, false) => {
-      ctx.counters.exclude.fetch_add(1, Ordering::Relaxed);
+      ctx.counters.exclusions.fetch_add(1, Ordering::Relaxed);
     }
     (Folder::Exclude, true) => {}
   }
@@ -2690,6 +3018,273 @@ mod tests {
       "`is_terminal` and the queue have to agree about which photos a run \
        leaves alone: the table says {from_the_table:?}, the type says \
        {from_the_type:?}"
+    );
+  }
+
+  /// The same queue read a second way: the reason a run prints, rather than the
+  /// [`Cause`] its cascade acts on.
+  ///
+  /// The line a person decides "let it finish, or the config is wrong" from, so the
+  /// mapping earns the same table as `cause` — and the table is driven by `cause`
+  /// itself rather than by restated expectations, because the two are one decision
+  /// read by two readers. The failure this guards is the summary and the front of
+  /// the run saying different things about the same photo.
+  ///
+  /// Every row uses a *stale* cache key (`found(2, 2)` against a size-1, mtime-1
+  /// row) so nothing lands on `Skip` and the whole mapping is visible. What each
+  /// status owes, JPEG present and JPEG gone, comes from the table above; what is
+  /// pinned here is the reading of it an operator gets — that a folder emptied by
+  /// hand prints as `missing JPEG` rather than as the `retry` of a library nobody
+  /// can finish, and that a retired row's news is `source returned` rather than
+  /// `cache key moved`. Which of these actually costs a request is a fact about the
+  /// content hash as much as about the reason, so it is pinned where the model is
+  /// faked: `touching_a_source_re_keys_it_rather_than_re_encoding_it` and
+  /// `a_deleted_exclusion_is_written_and_its_neighbour_left_alone`.
+  #[test]
+  fn every_queued_file_has_exactly_one_reason() {
+    let dir = TempDir::new("reason");
+    let present = dir.0.join("a.jpg");
+    std::fs::write(&present, b"a jpeg").unwrap();
+    let missing = dir.0.join("not-here.jpg");
+    let heic = if Format::Heic.supported() {
+      Reason::Retry
+    } else {
+      Reason::CacheKey
+    };
+    let at = |status: Status, out: &Path| Record {
+      src_path: "/x/a.jpg".into(),
+      size: 1,
+      mtime_ns: 1,
+      status,
+      format: (status == Status::Unsupported)
+        .then(|| Format::Heic.to_string()),
+      decision: Some(Decision::Keep.as_str().into()),
+      out_path: Some(out.to_string_lossy().into_owned()),
+      ..Default::default()
+    };
+    // `(status, queued-for with its jpeg standing, queued-for with it gone)`.
+    let table: Vec<(Status, Reason, Reason)> = vec![
+      // A keeper that lost its file is re-rendered out of its own answers, so the
+      // run pays for an encode and nothing else. A keeper whose key moved pays for
+      // one `UPDATE`.
+      (Status::Placed, Reason::CacheKey, Reason::Refill),
+      (Status::DupExact, Reason::CacheKey, Reason::CacheKey),
+      (Status::DupNear, Reason::CacheKey, Reason::CacheKey),
+      (Status::Unsupported, heic, heic),
+      // A failure has nothing on the row to retry from, so it is the one shape
+      // that is always owed a question.
+      (Status::Error, Reason::Retry, Reason::Retry),
+      // `gone` reads as the source coming back whether or not its key also moved:
+      // that is the news, and it is the reason checked ahead of `Cause::Cache`.
+      (Status::Gone, Reason::Returned, Reason::Returned),
+      // An exclusion is a folder's row like any other, and a refill reads its own
+      // word off itself — a hand's veto included.
+      (Status::Excluded, Reason::CacheKey, Reason::Refill),
+    ];
+    for (status, with, without) in &table {
+      for (want, out, said) in [
+        (with, present.as_path(), "standing"),
+        (without, missing.as_path(), "gone"),
+      ] {
+        let row = at(*status, out);
+        assert_eq!(
+          Reason::of(Some(&row), cause(Some(&row), &found(2, 2))),
+          Some(*want),
+          "a {status} row with its jpeg {said} is queued for one reason"
+        );
+      }
+    }
+
+    // The two shapes the table cannot reach: no row at all, and no work at all.
+    assert_eq!(
+      Reason::of(None, Cause::Cache),
+      Some(Reason::New),
+      "a path nobody has read is not one whose cache key moved"
+    );
+    let settled = at(Status::Placed, present.as_path());
+    assert_eq!(
+      Reason::of(Some(&settled), cause(Some(&settled), &found(1, 1))),
+      None,
+      "and a file the queue has no use for has no reason"
+    );
+  }
+
+  /// The line, what it leaves out, and the one word it is not allowed to overpromise.
+  #[test]
+  fn the_queue_line_names_only_what_happened() {
+    let mut mix = QueueMix::default();
+    mix.bump(Reason::New);
+    mix.bump(Reason::New);
+    mix.bump(Reason::Refill);
+    assert_eq!(
+      mix.line(3),
+      "queued 3: 2 no row · 1 missing JPEG",
+      "in declaration order, whatever order the walk found them, and a reason \
+       the run never saw is no part of the line"
+    );
+    // The one label that is load-bearing for a decision somebody makes in the first
+    // ten seconds. A renamed tree arrives at paths with no row, so this is the word
+    // twenty thousand photos print before rule 2 has had its turn to follow them by
+    // content hash — and a queue that reads as a first ingest is a queue an operator
+    // stops, discarding the free re-key the cascade bought. So the word has to be
+    // about what the run actually knows at that point, which is the manifest's
+    // silence about a *path*, and never about whether the photo is new: the old
+    // wording ("never seen") was a claim about the photo, and wrong for a rename.
+    assert!(
+      ["row", "path"]
+        .iter()
+        .any(|word| Reason::New.label().contains(word)),
+      "\"{}\" speaks about the photo, which is more than a queue built before the \
+       first hash can know — a renamed source prints this word too",
+      Reason::New.label()
+    );
+    // Every label is used, so a `Reason` added to the enum cannot arrive without
+    // one — and the queue size is printed rather than summed, so the parts are
+    // free to leave a `Reason::of` arm unanswered and show up as the arithmetic
+    // not adding up.
+    for r in Reason::ALL {
+      assert!(
+        !r.label().is_empty(),
+        "a reason with no label prints a hole in the line"
+      );
+    }
+  }
+
+  /// The summary line's wording, pinned end to end, and the two rules its numbers
+  /// have to satisfy.
+  ///
+  /// `line()` is the whole interface between a run and the person watching it, and
+  /// the wording is now load-bearing in a way it was not when the fields were the
+  /// only spelling: `wrote` and `final` mean what the folders mean, `untouched` is
+  /// a subtraction, and `dup` folded two numbers into one. A test that prints the
+  /// line is the only way to notice when one of those drifts.
+  ///
+  /// Below the exact string, the rule the loop over the fields checks: *every
+  /// number the struct holds is a number the line prints, and prints once*. That is
+  /// the failure `line`'s own doc names — a counter added to `Summary` and quietly
+  /// never read — with the reverse caught alongside it, since one word per idea is
+  /// the line's own rule too. The cascade's three are checked against
+  /// [`Summary::cascade`] for the same reason, since they print on a line of their
+  /// own.
+  #[test]
+  fn the_summary_line_prints_every_number_the_run_has() {
+    // Every value below is chosen so its digits appear nowhere else on the line,
+    // which is what makes the loop under it able to fail: `contains` is satisfied by
+    // a substring, so a fixture reading `asked 12 … small 12` lets a `line()` that
+    // dropped `asked` pass on the strength of `small`. `exclusions: 0` was the worst
+    // of these — zero is on the line whatever the code does. The partition
+    // (`final + exclude + small = wrote`) and the subtraction (`scanned - queued`)
+    // still hold, so the numbers look odd and the arithmetic they check does not.
+    let run = Summary {
+      scanned: 40063,
+      queued: 971,
+      asked: 26,
+      gone: 4009,
+      wrote: 1455,
+      dup_exact: 101,
+      dup_near: 3607,
+      keepers: 576,
+      exclusions: 830,
+      too_small: 49,
+      unsupported: 19,
+      errors: 233,
+      renamed: 41,
+      rekeyed: 306,
+      restamped: 7,
+      ..Default::default()
+    };
+    assert_eq!(
+      run.line(),
+      "scanned 40063 · untouched 39092 · queued 971 · asked 26 · wrote 1455 \
+       (final 576 · exclude 830 · small 49) · dup 3708 (exact 101 · near 3607) · \
+       unsupported 19 · errors 233 · gone 4009",
+      "the story in four questions: what you looked at, what you needed to \
+       do, what it cost, what is different now"
+    );
+    assert_eq!(
+      run.cascade(),
+      "41 renamed · 306 re-keyed · 7 re-stamped"
+    );
+
+    // Nothing was opened, so nothing was written: the split is a partition of
+    // `wrote`, and the walk's remainder is `untouched`. Both are arithmetic the
+    // worker upholds by construction (`process_one` bumps the folder with the
+    // write) rather than something `line()` gets to invent.
+    assert_eq!(
+      run.keepers + run.exclusions + run.too_small,
+      run.wrote,
+      "the parenthesised group is the whole of `wrote`, with nothing \
+       counted twice and nothing left out"
+    );
+    assert_eq!(
+      run.untouched(),
+      run.scanned - run.queued,
+      "`untouched` is the walk minus the queue, which is the only thing \
+       that makes it a claim about the cache key rather than a new count"
+    );
+
+    // Every number the struct holds is a number the line prints, and prints once:
+    // one word per idea is the line's own rule, so a counter printed twice is as
+    // much a finding as one printed never. A counter added to `Summary` tomorrow and
+    // forgotten in `line()` fails here, rather than arriving as the silence `line`'s
+    // doc says it must not.
+    let onces =
+      |hay: &str, n: usize| hay.matches(&n.to_string()).count();
+    let line = run.line();
+    for n in [
+      run.scanned,
+      run.untouched(),
+      run.queued,
+      run.asked,
+      run.wrote,
+      run.keepers,
+      run.exclusions,
+      run.too_small,
+      run.dup_exact,
+      run.dup_near,
+      run.unsupported,
+      run.errors,
+      run.gone,
+    ] {
+      assert_eq!(
+        onces(&line, n),
+        1,
+        "{n} is not printed exactly once: {line}"
+      );
+    }
+    let cascade = run.cascade();
+    for n in [run.renamed, run.rekeyed, run.restamped] {
+      assert_eq!(
+        onces(&cascade, n),
+        1,
+        "{n} is not printed exactly once on the cascade line: {cascade}"
+      );
+    }
+
+    // The one line that is not a count, and so the one that does not ride on the
+    // summary above: an unreadable root has to reach the operator through the
+    // same tail on every line the run prints.
+    let limped = Summary {
+      scanned: 100,
+      skipped_roots: 2,
+      ..Default::default()
+    };
+    assert!(
+      limped.line().ends_with(" · sources skipped 2"),
+      "{}",
+      limped.line()
+    );
+    assert_eq!(
+      limped.preview(),
+      "scanned 100 photos · 100 untouched · 0 queued · sources skipped 2",
+      "a dry run says the same words as the run it prices"
+    );
+    assert_eq!(
+      limped.idle(7),
+      "nothing queued · 100 photos untouched · sources skipped 2 · \
+       7 rows this build cannot read",
+      "and the idle run says how much of the library it left alone, which \
+       is the difference between an empty share and a finished one"
     );
   }
 
@@ -3240,7 +3835,7 @@ mod tests {
     // the first thing anyone does with one.
     let priced = run(&cfg, DRY, &db).unwrap();
     assert_eq!(
-      priced.todo, 1,
+      priced.queued, 1,
       "the one photo, quoted and not touched"
     );
   }
@@ -3285,7 +3880,7 @@ mod tests {
     // and the session has to notice.
     move_to(&out_path_of(&fx, "b.jpg"), &fx.x);
     let summary = kept(&cfg, &fx.db).unwrap();
-    assert_eq!(summary.todo, 0, "nothing to re-encode here");
+    assert_eq!(summary.queued, 0, "nothing to re-encode here");
     let m = Manifest::open(&fx.db).unwrap();
     let list = m
       .sessions(
@@ -3364,7 +3959,7 @@ mod tests {
     // sessions to label: the guard's own reason does not reach it.
     let priced = run(&cfg, DRY, &fx.db).unwrap();
     assert_eq!(
-      priced.todo, 1,
+      priced.queued, 1,
       "the one photo, priced and not processed"
     );
   }
@@ -3400,7 +3995,10 @@ mod tests {
     // a run that wants no names is not missing anything.
     cfg.occasions.name = false;
     let summary = keep_everything(&cfg, OFF, &fx.db).unwrap();
-    assert_eq!(summary.todo, 0, "the work was done by the run above");
+    assert_eq!(
+      summary.queued, 0,
+      "the work was done by the run above"
+    );
     assert_eq!(
       Manifest::open(&fx.db)
         .unwrap()
@@ -3434,7 +4032,7 @@ mod tests {
     cfg.describe.url = Some("http://127.0.0.1:1".into());
     cfg.describe.enabled = true;
 
-    assert_eq!(run(&cfg, DRY, &fx.db).unwrap().todo, 0);
+    assert_eq!(run(&cfg, DRY, &fx.db).unwrap().queued, 0);
     let m = Manifest::open(&fx.db).unwrap();
     let counts = m.caption_counts().unwrap();
     assert_eq!(
@@ -3478,8 +4076,8 @@ mod tests {
     // The source changes, so the row is live again.
     make_jpeg(&fx.s.join("a.jpg"), 1);
     let again = kept(&cfg, &fx.db).unwrap();
-    assert_eq!(again.todo, 1, "a changed file is reprocessed");
-    assert_eq!(again.placed, 1);
+    assert_eq!(again.queued, 1, "a changed file is reprocessed");
+    assert_eq!(again.wrote, 1);
 
     // Re-encoded into `final/`, the folder the keeper never needed to leave, and the
     // caption is exactly where it was.
@@ -3711,7 +4309,7 @@ mod tests {
 
     // Terminal: a second run does not reconsider it.
     let again = run(&cfg, OFF, &fx.db).unwrap();
-    assert_eq!(again.todo, 0);
+    assert_eq!(again.queued, 0);
     assert_eq!(std::fs::read_dir(&fx.x).unwrap().count(), 1);
   }
 
@@ -3728,7 +4326,7 @@ mod tests {
     make_jpeg_sized(&fx.s.join("big.jpg"), 0, 96);
     let summary = kept(&cfg, &fx.db).unwrap();
     assert_eq!(summary.dup_near, 0, "the thumbnail is not a keeper");
-    assert_eq!(summary.placed, 1);
+    assert_eq!(summary.wrote, 1);
     assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 1);
   }
 
@@ -4217,7 +4815,7 @@ mod tests {
 
     let summary = sc.run(&cfg, OFF).unwrap();
     assert_eq!(
-      (summary.placed, summary.keep, summary.exclude),
+      (summary.wrote, summary.keepers, summary.exclusions),
       (4, 1, 3)
     );
     assert_eq!(
@@ -4262,7 +4860,7 @@ mod tests {
 
     let summary = sc.run(&cfg, OFF).unwrap();
     assert_eq!(
-      (summary.exclude, summary.too_small, summary.placed),
+      (summary.exclusions, summary.too_small, summary.wrote),
       (0, 1, 2),
       "`exclude` counts the model's decisions and nothing excluded this; the one \
        photo out of the library is the thumbnail, and it is counted as the rule \
@@ -4298,7 +4896,7 @@ mod tests {
 
     let summary = sc.run(&cfg, OFF).unwrap();
     assert_eq!(
-      (summary.keep, summary.exclude),
+      (summary.keepers, summary.exclusions),
       (1, 1),
       "no number is not a confident no"
     );
@@ -4345,7 +4943,7 @@ mod tests {
     // Nothing was re-encoded to settle it either: the file the run moved is the
     // file the row points at, which is the whole reason accepting a pile is free.
     assert_eq!(
-      sc.run(&cfg, OFF).unwrap().todo,
+      sc.run(&cfg, OFF).unwrap().queued,
       0,
       "an accepted photo is finished work, not a row waiting to be re-made"
     );
@@ -4450,7 +5048,7 @@ mod tests {
     sc.run(&cfg, OFF).unwrap();
     assert_eq!(sc.asked(), 2);
     assert_eq!(
-      sc.run(&cfg, OFF).unwrap().todo,
+      sc.run(&cfg, OFF).unwrap().queued,
       0,
       "answers that cover the questions settle every row"
     );
@@ -4490,7 +5088,7 @@ mod tests {
     cfg.output.min_long_side = 64;
 
     let summary = sc.run(&cfg, OFF).unwrap();
-    assert_eq!((summary.too_small, summary.keep), (1, 1));
+    assert_eq!((summary.too_small, summary.keepers), (1, 1));
     assert_eq!(
       sc.asked(),
       1,
@@ -4515,7 +5113,7 @@ mod tests {
       summary.dup_exact, 0,
       "the second was not filed as a duplicate of a photo that was never placed"
     );
-    assert_eq!(summary.placed, 0);
+    assert_eq!(summary.wrote, 0);
     assert_eq!(
       (listing(&sc.fx.f).len(), listing(&sc.fx.x).len()),
       (0, 0),
@@ -4548,7 +5146,7 @@ mod tests {
 
     sc.say("a.jpg", KEEP);
     let retried = sc.run(&cfg, OFF).unwrap();
-    assert_eq!(retried.placed, 1);
+    assert_eq!(retried.wrote, 1);
     assert_eq!(sc.landed_in("a.jpg"), "final");
     assert_eq!(
       (listing(&sc.fx.f).len(), listing(&sc.fx.x).len()),
@@ -4673,7 +5271,7 @@ mod tests {
     let run = sc.run(&cfg, OFF).unwrap();
 
     assert_eq!(
-      run.placed, 1,
+      run.wrote, 1,
       "the one photo answered before the model went away"
     );
     assert_eq!(
@@ -4729,7 +5327,7 @@ mod tests {
       "and the run asked about every photo it queued"
     );
     assert_eq!(sc.asked(), 10, "all ten, none left behind");
-    assert_eq!(run.placed, 2, "the two that were answered");
+    assert_eq!(run.wrote, 2, "the two that were answered");
   }
 
   /// A photo that never reaches a model leaves the count alone, and that is the
@@ -4761,7 +5359,7 @@ mod tests {
 
     let run = sc.run(&cfg, OFF).unwrap();
     assert_eq!(
-      run.placed, 10,
+      run.wrote, 10,
       "the whole library re-rendered out of its own rows"
     );
     assert_eq!(
@@ -4883,7 +5481,7 @@ mod tests {
     let cfg = sc.config();
 
     let first = sc.run(&cfg, OFF).unwrap();
-    assert_eq!((first.errors, first.placed), (1, 1));
+    assert_eq!((first.errors, first.wrote), (1, 1));
     assert_eq!(sc.landed_in("a.jpg"), "none");
     assert_eq!(listing(&sc.fx.f).len(), 1);
     assert_eq!(sc.asked(), 2, "the keeper and the refusal");
@@ -4893,7 +5491,7 @@ mod tests {
     let again = sc.run(&cfg, OFF).unwrap();
     assert_eq!(again.errors, 1, "asked again, and failed again");
     assert_eq!(
-      again.todo, 1,
+      again.queued, 1,
       "the keeper is finished; the refusal is not"
     );
     assert_eq!(
@@ -4938,7 +5536,7 @@ mod tests {
     sc.say("a.jpg", BLUR);
     let again = sc.run(&cfg, OFF).unwrap();
     assert_eq!(
-      again.todo, 0,
+      again.queued, 0,
       "a decided photo is not reopened by an ordinary run, however the model's mind \
        would have changed"
     );
@@ -4952,7 +5550,7 @@ mod tests {
     drop(m);
     let asked = sc.run(&cfg, OFF).unwrap();
     assert_eq!(
-      asked.todo, 1,
+      asked.queued, 1,
       "a question nobody answered is what sends a keeper back"
     );
     assert_eq!(sc.landed_in("a.jpg"), "exclude");
@@ -5175,13 +5773,13 @@ mod tests {
     // Dry run touches nothing.
     let dry = run(&cfg, DRY, &db).unwrap();
     assert_eq!(dry.scanned, 3);
-    assert_eq!(dry.todo, 3);
-    assert_eq!(dry.placed, 0);
+    assert_eq!(dry.queued, 3);
+    assert_eq!(dry.wrote, 0);
     assert!(std::fs::read_dir(&f).unwrap().next().is_none());
 
     let summary = kept(&cfg, &db).unwrap();
     assert_eq!(summary.scanned, 3);
-    assert_eq!(summary.placed, 2, "a (or b) and c should be placed");
+    assert_eq!(summary.wrote, 2, "a (or b) and c should be placed");
     assert_eq!(
       summary.dup_exact, 1,
       "the byte-identical copy is skipped"
@@ -5213,7 +5811,7 @@ mod tests {
 
     // Re-running is a no-op: nothing new to process.
     let again = kept(&cfg, &db).unwrap();
-    assert_eq!(again.todo, 0, "second run should find nothing new");
+    assert_eq!(again.queued, 0, "second run should find nothing new");
 
     // Manifest reflects the outcome.
     let m = Manifest::open(&db).unwrap();
@@ -5333,7 +5931,7 @@ mod tests {
       summary.dup_exact, 1,
       "the copy on the other drive is the same photo"
     );
-    assert_eq!(summary.placed, 2);
+    assert_eq!(summary.wrote, 2);
   }
 
   /// Naming a root and a folder inside it must not walk the inner one twice:
@@ -5352,7 +5950,7 @@ mod tests {
     let summary = kept(&cfg, &fx.db).unwrap();
     assert_eq!(summary.scanned, 2, "each photo is discovered once");
     assert_eq!(summary.dup_exact, 0);
-    assert_eq!(summary.placed, 2);
+    assert_eq!(summary.wrote, 2);
   }
 
   /// One unmounted drive must not look like a mass deletion, and must not
@@ -5365,14 +5963,14 @@ mod tests {
 
     let mut cfg = fx.config();
     cfg.paths.sources = vec![fx.s.clone(), s2.clone()];
-    assert_eq!(kept(&cfg, &fx.db).unwrap().placed, 1);
+    assert_eq!(kept(&cfg, &fx.db).unwrap().wrote, 1);
 
     // The second drive goes away mid-life; the first keeps working.
     drop(keep);
     make_jpeg(&fx.s.join("b.jpg"), 1);
     let summary = kept(&cfg, &fx.db).unwrap();
     assert_eq!(
-      summary.placed, 1,
+      summary.wrote, 1,
       "the drive that is there is still processed"
     );
     assert_eq!(
@@ -5393,14 +5991,14 @@ mod tests {
 
     let mut cfg = fx.config();
     cfg.paths.sources = vec![fx.s.clone(), s2.clone()];
-    assert_eq!(kept(&cfg, &fx.db).unwrap().placed, 1);
+    assert_eq!(kept(&cfg, &fx.db).unwrap().wrote, 1);
 
     // Unmounted: the folder is still there, with nothing in it.
     std::fs::remove_file(s2.join("a.jpg")).unwrap();
     make_jpeg(&fx.s.join("b.jpg"), 1); // something new on the root that is there
 
     let summary = kept(&cfg, &fx.db).unwrap();
-    assert_eq!(summary.placed, 1);
+    assert_eq!(summary.wrote, 1);
     assert_eq!(summary.gone, 0, "an empty root is not a deletion");
     assert_eq!(summary.skipped_roots, 1);
   }
@@ -5427,7 +6025,7 @@ mod tests {
       summary.dup_exact, 0,
       "b must not be filed as a duplicate of a failure"
     );
-    assert_eq!(summary.placed, 0);
+    assert_eq!(summary.wrote, 0);
     assert!(std::fs::read_dir(&fx.f).unwrap().next().is_none());
     assert!(std::fs::read_dir(&fx.x).unwrap().next().is_none(),);
   }
@@ -5503,7 +6101,7 @@ mod tests {
 
     // The next run asks again — there is no flag about it — and this time places it.
     let retried = keep_everything(&cfg, OFF, &fx.db).unwrap();
-    assert_eq!(retried.placed, 1);
+    assert_eq!(retried.wrote, 1);
     assert_eq!(std::fs::read_dir(&fx.f).unwrap().count(), 1);
   }
 
@@ -5514,7 +6112,7 @@ mod tests {
   fn a_vanished_output_is_placed_again() {
     let fx = Fixture::new("vanish");
     make_jpeg(&fx.s.join("a.jpg"), 0);
-    assert_eq!(kept(&fx.config(), &fx.db).unwrap().placed, 1);
+    assert_eq!(kept(&fx.config(), &fx.db).unwrap().wrote, 1);
 
     let m = Manifest::open(&fx.db).unwrap();
     let key = fx.s.join("a.jpg").to_string_lossy().into_owned();
@@ -5523,10 +6121,10 @@ mod tests {
 
     let again = kept(&fx.config(), &fx.db).unwrap();
     assert_eq!(
-      again.todo, 1,
+      again.queued, 1,
       "the row is live again now that the file is gone"
     );
-    assert_eq!(again.placed, 1);
+    assert_eq!(again.wrote, 1);
     assert!(
       Path::new(&out).exists(),
       "the name it owns is reused: {out}"
@@ -5575,7 +6173,12 @@ mod tests {
   fn touching_a_source_re_keys_it_rather_than_re_encoding_it() {
     let fx = Fixture::new("touched");
     make_jpeg(&fx.s.join("a.jpg"), 0);
-    kept(&fx.config(), &fx.db).unwrap();
+    let first = kept(&fx.config(), &fx.db).unwrap();
+    assert_eq!(
+      first.asked, 1,
+      "the counter moves when a photo really is asked, so the zero below \
+       means something"
+    );
     let out = out_path_of(&fx, "a.jpg");
     let bytes = std::fs::read(&out).unwrap();
 
@@ -5583,18 +6186,23 @@ mod tests {
     let again = kept(&fx.config(), &fx.db).unwrap();
 
     assert_eq!(
-      again.todo, 1,
+      again.queued, 1,
       "the cache key did move, so it was looked at"
     );
     assert_eq!(
-      again.placed, 0,
+      again.wrote, 0,
       "and the content hash answered for it"
+    );
+    assert_eq!(
+      again.asked, 0,
+      "and the same is true of the expensive half: a photo re-met by hash \
+       is not a photo re-decided"
     );
     assert_eq!(
       again.dup_exact, 0,
       "which is not the same as being a duplicate"
     );
-    assert_eq!(again.retouched, 1, "{}", again.todo);
+    assert_eq!(again.rekeyed, 1, "{}", again.queued);
     assert_eq!(
       std::fs::read(&out).unwrap(),
       bytes,
@@ -5610,7 +6218,7 @@ mod tests {
       1_700_000_000 * 1_000_000_000,
       "and the row now matches the file, so the next run does not look again"
     );
-    assert_eq!(kept(&fx.config(), &fx.db).unwrap().todo, 0);
+    assert_eq!(kept(&fx.config(), &fx.db).unwrap().queued, 0);
   }
 
   /// A moved cache key *and* a missing JPEG: the ordinary shape of a tidied-up library
@@ -5644,9 +6252,9 @@ mod tests {
     .unwrap();
     let again = sc.run(&cfg, OFF).unwrap();
 
-    assert_eq!(again.placed, 1, "the missing target was made");
+    assert_eq!(again.wrote, 1, "the missing target was made");
     assert_eq!(
-      (again.keep, again.exclude),
+      (again.keepers, again.exclusions),
       (0, 1),
       "as the exclusion the row already said it was"
     );
@@ -5664,7 +6272,7 @@ mod tests {
       1_700_000_000 * 1_000_000_000,
       "and the cache key was refreshed on the way, so the next run looks at nothing"
     );
-    assert_eq!(sc.run(&cfg, OFF).unwrap().todo, 0);
+    assert_eq!(sc.run(&cfg, OFF).unwrap().queued, 0);
   }
 
   /// Rule 2: a renamed parent directory is a rename, not a loss.
@@ -5706,7 +6314,7 @@ mod tests {
       again.renamed, 2,
       "the keeper moved, and so did the copy that shared its bytes"
     );
-    assert_eq!(again.placed, 0, "and no JPEG was written for either");
+    assert_eq!(again.wrote, 0, "and no JPEG was written for either");
     assert_eq!(
       again.dup_exact, 0,
       "neither was filed as a duplicate of its own about-to-be-gone row"
@@ -5855,7 +6463,7 @@ mod tests {
       "the failed row followed its source"
     );
     assert_eq!(
-      again.placed, 1,
+      again.wrote, 1,
       "and the photo it stands for got the JPEG it owed"
     );
 
@@ -5930,9 +6538,9 @@ mod tests {
     let again = kept(&fx.config(), &fx.db).unwrap();
 
     assert_eq!(again.renamed, 1, "the row followed its source");
-    assert_eq!(again.placed, 1, "and the JPEG it owed was written");
+    assert_eq!(again.wrote, 1, "and the JPEG it owed was written");
     assert_eq!(
-      (again.keep, again.exclude),
+      (again.keepers, again.exclusions),
       (0, 1),
       "written as the exclusion it already was, not as a fresh answer"
     );
@@ -5989,7 +6597,7 @@ mod tests {
     assert_eq!(again.renamed, 0, "an unread root proves nothing");
     assert_eq!(again.gone, 0, "and it retires nothing either");
     assert_eq!(
-      again.placed + again.dup_exact,
+      again.wrote + again.dup_exact,
       1,
       "the file is processed, which is what it was before rule 2 existed"
     );
@@ -6032,17 +6640,17 @@ mod tests {
     let fx = Fixture::new("moves");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     make_jpeg(&fx.s.join("b.jpg"), 1);
-    assert_eq!(kept(&fx.config(), &fx.db).unwrap().placed, 2);
+    assert_eq!(kept(&fx.config(), &fx.db).unwrap().wrote, 2);
 
     // One keeper dragged out of the library by a hand.
     move_to(&out_path_of(&fx, "b.jpg"), &fx.x);
 
     let again = kept(&fx.config(), &fx.db).unwrap();
     assert_eq!(
-      again.todo, 0,
+      again.queued, 0,
       "triaged photos must not be processed again"
     );
-    assert_eq!(again.placed, 0);
+    assert_eq!(again.wrote, 0);
 
     let m = Manifest::open(&fx.db).unwrap();
     let accepted = m.get(&key(&fx, "a.jpg")).unwrap().unwrap();
@@ -6130,7 +6738,7 @@ mod tests {
     }
     let again = sc.run(&cfg, OFF).unwrap();
 
-    assert_eq!(again.placed, 2, "both files are targets again");
+    assert_eq!(again.wrote, 2, "both files are targets again");
     assert_eq!(
       sc.asked() - asked,
       0,
@@ -6154,7 +6762,7 @@ mod tests {
       Some("exclude")
     );
     assert_eq!(
-      sc.run(&cfg, OFF).unwrap().todo,
+      sc.run(&cfg, OFF).unwrap().queued,
       0,
       "and the library is finished again, not waiting for another pass"
     );
@@ -6168,10 +6776,15 @@ mod tests {
     let fx = Fixture::new("exclude-gone");
     make_jpeg(&fx.s.join("a.jpg"), 0);
     make_jpeg(&fx.s.join("b.jpg"), 1);
-    kept(&fx.config(), &fx.db).unwrap();
+    let first = kept(&fx.config(), &fx.db).unwrap();
+    assert_eq!(first.asked, 2, "two photos, two questions");
     // A veto, and the run that reads it off the folder.
     move_to(&out_path_of(&fx, "a.jpg"), &fx.x);
-    kept(&fx.config(), &fx.db).unwrap();
+    let vetoed = kept(&fx.config(), &fx.db).unwrap();
+    assert_eq!(
+      vetoed.asked, 0,
+      "a JPEG dragged into `exclude/` is an answer, and costs no request"
+    );
     let a = key(&fx, "a.jpg");
     assert_eq!(
       Manifest::open(&fx.db)
@@ -6189,8 +6802,14 @@ mod tests {
     let again = kept(&fx.config(), &fx.db).unwrap();
 
     assert_eq!(
-      again.placed, 1,
+      again.wrote, 1,
       "one file was missing, so one was made"
+    );
+    assert_eq!(
+      again.asked, 0,
+      "and it was written out of the row. `wrote` counts a re-render and a \
+       fresh decision alike, so this is the only number on the line that says \
+       which"
     );
     let row =
       Manifest::open(&fx.db).unwrap().get(&a).unwrap().unwrap();
@@ -6552,7 +7171,7 @@ mod tests {
     // The remedy, and the only one: the next run asks again about the failed row and
     // settles it without moving the photo.
     let settled = keep_everything(&fx.config(), OFF, &fx.db).unwrap();
-    assert_eq!(settled.placed, 1);
+    assert_eq!(settled.wrote, 1);
     assert!(reported(&fx.config(), &fx.db).is_settled());
   }
 
@@ -6893,7 +7512,7 @@ mod tests {
       .expect("a vetoed photo keeps its packet");
 
     std::fs::remove_file(out_path_of(&fx, "a.jpg")).unwrap();
-    assert_eq!(kept(&cfg, &fx.db).unwrap().placed, 1);
+    assert_eq!(kept(&cfg, &fx.db).unwrap().wrote, 1);
 
     let row = Manifest::open(&fx.db)
       .unwrap()
@@ -7002,7 +7621,7 @@ mod tests {
     let again = kept(&fx.config(), &fx.db).unwrap();
 
     assert_eq!(
-      again.placed, 1,
+      again.wrote, 1,
       "the photo is re-placed rather than filed against its own copy"
     );
     assert_eq!(
@@ -7056,7 +7675,7 @@ mod tests {
     let before = std::fs::read(&out).unwrap();
 
     let again = kept(&fx.config(), &fx.db).unwrap();
-    assert_eq!(again.todo, 0, "nothing to process");
+    assert_eq!(again.queued, 0, "nothing to process");
     assert_eq!(
       std::fs::read(&out).unwrap(),
       before,
@@ -7127,7 +7746,7 @@ mod tests {
     }
 
     let summary = outcome.unwrap();
-    assert_eq!((summary.scanned, summary.todo), (1, 1));
+    assert_eq!((summary.scanned, summary.queued), (1, 1));
   }
 
   /// The other half of that pair: a real run finds out in the first second.
@@ -7187,7 +7806,7 @@ mod tests {
     assert!(!fx.f.exists() && !fx.x.exists());
 
     let summary = kept(&fx.config(), &fx.db).unwrap();
-    assert_eq!(summary.keep, 1, "and nothing about a folder");
+    assert_eq!(summary.keepers, 1, "and nothing about a folder");
     for dir in [&fx.f, &fx.x] {
       assert!(dir.is_dir(), "{dir:?} should have been made");
     }

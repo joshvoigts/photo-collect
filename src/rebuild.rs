@@ -1902,7 +1902,7 @@ mod tests {
         again.gone, 0,
         "a placeholder is not a deleted photo"
       );
-      assert_eq!(again.placed, 0, "{form:?}: nothing was re-encoded");
+      assert_eq!(again.wrote, 0, "{form:?}: nothing was re-encoded");
       assert_eq!(
         again.renamed,
         pending(&blind_keys),
@@ -1938,10 +1938,10 @@ mod tests {
 
     let after = ask_and_keep(&cfg, &fx.db).unwrap();
     assert_eq!(
-      after.todo, 0,
+      after.queued, 0,
       "not one keeper looks changed: size and mtime came out of the packet"
     );
-    assert_eq!(after.placed, 0);
+    assert_eq!(after.wrote, 0);
     assert_eq!(after.gone, 0);
   }
 
@@ -2001,7 +2001,7 @@ mod tests {
     let again = ask_and_keep(&cfg, &fx.db).unwrap();
     assert_eq!(again.renamed, 1, "the hash became a path");
     assert_eq!(
-      again.placed, 0,
+      again.wrote, 0,
       "and no second JPEG was written for it"
     );
     let m = Manifest::open(&fx.db).unwrap();

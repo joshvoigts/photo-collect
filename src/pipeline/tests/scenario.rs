@@ -589,9 +589,20 @@ fn a_library_survives_losing_its_manifest() {
     "the share that was not mounted is a count, not a smaller library"
   );
   assert_eq!(
-    (first.placed, first.keep, first.exclude),
+    (first.wrote, first.keepers, first.exclusions),
     (6, 2, 3),
     "five photos the folders sorted, and the thumbnail the floor sorted"
+  );
+  assert_eq!(
+    first.keepers + first.exclusions + first.too_small,
+    first.wrote,
+    "the parenthesised group on the line is the whole of `wrote`"
+  );
+  assert_eq!(
+    first.untouched(),
+    0,
+    "a first run opened every photo it found, so it has nothing to report \
+     as untouched"
   );
   assert_eq!(
     (first.dup_exact, first.dup_near, first.too_small),
@@ -678,7 +689,7 @@ fn a_library_survives_losing_its_manifest() {
   let before_moves = lib.contents();
   let second = lib.run(OFF, None).unwrap();
   assert_eq!(
-    second.todo, 1,
+    second.queued, 1,
     "a folder move is not a decision to redo — the one photo queued is \
      `dodgy.jpg`, retried because a failed target is a missing one"
   );
@@ -926,7 +937,7 @@ fn a_library_survives_losing_its_manifest() {
   // nothing to ask, which is the idempotence the key promises an overnight ingest.
   let third = lib.run(OFF, Some(&namer)).unwrap();
   assert_eq!(
-    third.todo, 4,
+    third.queued, 4,
     "the two copies, the RAW and the refused photo: every photo whose row the \
      rebuild could not finish — and in a build without `raw`, the RAW had no row \
      at all to correct until this run wrote one"
@@ -1102,7 +1113,7 @@ fn a_wobble_is_an_answer_and_nobody_asks_again() {
       .unwrap();
   let second = lib.run(OFF, None).unwrap();
   assert_eq!(
-    second.todo,
+    second.queued,
     1,
     "an exclusion is terminal, wobble or not — the one item on the list is the \
      refused photo, which is owed a JPEG on every run"
@@ -1170,7 +1181,7 @@ fn a_third_frame_moves_the_size_the_keeper_quotes() {
   lib.admit_copy("portrait-third.jpg", "portrait.jpg");
   let third = lib.run(OFF, None).unwrap();
   assert_eq!(
-    (third.scanned, third.dup_exact, third.todo),
+    (third.scanned, third.dup_exact, third.queued),
     (11, 1, 2),
     "one new source, answered by a content hash, and the refused photo asked \
      again because a failed target is a missing one"
@@ -1253,7 +1264,7 @@ fn a_renamed_source_retitles_its_keeper_and_its_size() {
   .unwrap();
   let again = sc.run(&cfg, OFF).unwrap();
   assert_eq!(
-    (again.scanned, again.todo, again.renamed, again.restamped, again.placed),
+    (again.scanned, again.queued, again.renamed, again.restamped, again.wrote),
     (1, 1, 1, 1, 0),
     "the cascade followed the row by content hash, rewrote the packet that names \
      the source, and encoded nothing"
@@ -1261,7 +1272,9 @@ fn a_renamed_source_retitles_its_keeper_and_its_size() {
   assert_eq!(
     sc.asked(),
     1,
-    "and a rename asks the model nothing about a photo it already decided"
+    "and a rename asks the model nothing about a photo it already decided — which \
+     is the half the front of the run could not know, since it called this photo \
+     `no row` before anything had been hashed. See Reason::New."
   );
 
   let row = sc.row("example-location-zoo.jpg");
@@ -1423,7 +1436,7 @@ fn one_reader_reports_the_same_drift_at_both_costs() {
      never who decided"
   );
   assert_eq!(
-    run.placed, 1,
+    run.wrote, 1,
     "the one JPEG that was owed, re-rendered out of its row"
   );
   assert_eq!(
