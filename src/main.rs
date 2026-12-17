@@ -332,6 +332,19 @@ fn main() -> Result<()> {
           .join("  ")
       };
       println!("status:   {}", fmt(&s.by_status));
+      // A `gone` row claims only that its *source* is away, so its keeper can go on
+      // standing in `final/` where a file manager shows it. That is the one way this
+      // library disagrees with the line above — and the count is the shape it has to
+      // take, because a per-file report of retired photos would print one line per
+      // photo on an unmounted drive, which is the same reason `Finding::Unfiled`
+      // leaves `gone` alone.
+      if s.gone_with_output > 0 {
+        println!(
+          "          {} of the retired ones still name a JPEG, which `placed:`, \
+           `occasions` and `grep` do not count",
+          s.gone_with_output
+        );
+      }
       if !s.by_decision.is_empty() {
         println!("decision: {}", fmt(&s.by_decision));
       }

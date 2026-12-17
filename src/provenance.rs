@@ -1256,6 +1256,16 @@ pub struct Retitled {
 /// a photo whose source this tool has not been able to name *yet*.
 pub const PENDING: char = '#';
 
+/// The prefix [`crate::manifest::Manifest::exchange`] parks two rows behind for
+/// the length of one transaction.
+///
+/// A unique key cannot be traded in a single statement — whichever row moves
+/// first lands on the other's — so an exchange needs a third name neither path
+/// has. It is written and unwritten inside one transaction, so nobody else can
+/// read it; it starts with [`PENDING`] so that even the impossible leak is a row
+/// admitting it names nowhere rather than a claim laid on somebody's file.
+pub const SWAP: &str = "#swap:";
+
 /// Whether this `src_path` is a placeholder rather than a place.
 ///
 /// The cascade treats the two differently on purpose: a real path that has gone

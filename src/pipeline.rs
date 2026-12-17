@@ -36,6 +36,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -2036,6 +2037,7 @@ fn relocate(
   ctx: &Ctx<'_>,
   key: &str,
   sha: &str,
+  mine: Option<&Record>,
 ) -> Result<Moved> {
   /// A row that owns no JPEG by design, so its having none is not a hole to fill.
   /// A folder's row — `placed`, `excluded` — is the opposite case: it lost a
@@ -2051,14 +2053,7 @@ fn relocate(
   if rows.is_empty() {
     return Ok(Moved::No);
   }
-  let output_of = |r: &Record| -> Option<PathBuf> {
-    r.out_path
-      .as_deref()
-      .filter(|p| !p.is_empty())
-      .map(Path::new)
-      .filter(|p| p.exists())
-      .map(Path::to_path_buf)
-  };
+  let output_of = claimed_output;
   // Whether the rename is the end of the story for this row: it either stands behind
   // a JPEG that is on disk, or its status never has a file. Anything else is a row
   // that owes a photo, and follows its source only so that the pass below writes it
@@ -2104,7 +2099,10 @@ fn relocate(
     .max_by_key(|r| claim(r));
 
   let Some(owner) = owner else {
-    return Ok(Moved::No);
+    // Nothing provable moved one row at a time. There is one shape left where a
+    // move is still provable, and it needs both rows at once: the two files
+    // traded places, so every path a row might follow is occupied by the other.
+    return traded_places(f, ctx, key, sha, mine, &rows);
   };
   let from = owner.src_path.as_str();
   let out = output_of(owner);
@@ -2123,52 +2121,268 @@ fn relocate(
     idx.repoint(from, key, sha, phash);
   }
   ctx.counters.renamed.fetch_add(1, Ordering::Relaxed);
-  // The packet names the source it came from, and that just changed. Its own form
-  // decides whether it says anything at all, so a rename never quietly loosens a
-  // library written in `none`; a keeper that carries no packet at all is left alone,
-  // since a pass starting from a finished JPEG has no sha to put in one.
   if let Some(out) = &out {
-    match provenance::retitle(out, key) {
-      Ok(renamed) => {
-        if renamed.wrote {
-          ctx.counters.restamped.fetch_add(1, Ordering::Relaxed);
-          // A longer path makes a longer packet, and the row's `out_bytes` is a
-          // claim about the size of this exact file — handed over by the writer
-          // rather than statted back, as in every other pass that rewrites one.
-          if let Some(bytes) = renamed.bytes {
-            if let Err(error) = ctx.manifest.set_out_bytes(key, bytes)
-            {
-              eprintln!(
-                "restamped {} for {key} but could not record its \
-                 size: {error:#}",
-                out.display()
-              );
-            }
-          }
-        }
-        // A longer path can push fields out of the packet, and a keeper that lost
-        // its `alt=` to a rename is a caption paid for and thrown away.
-        if !renamed.dropped.is_empty() {
-          eprintln!(
-            "retitled {} to {key} and left out {}; the file will not \
-             match the manifest until it is re-encoded",
-            out.display(),
-            provenance::omitted(&renamed.dropped)
-          );
-        }
-      }
-      Err(error) => eprintln!(
-        "renamed {from} to {key} but could not rewrite what {} says \
-         about it: {error:#}; `rebuild --dry-run` will report it as \
-         disagreeing until it is re-encoded",
-        out.display()
-      ),
-    }
+    restamp(out, key, from, ctx);
   }
   Ok(if settled(owner, &out) {
     Moved::Done(out)
   } else {
     Moved::Renamed(Box::new(owner.clone()))
+  })
+}
+
+/// The JPEG a row claims, and only while it is standing: `out_path` is the claim
+/// and the file on disk is the fact.
+fn claimed_output(r: &Record) -> Option<PathBuf> {
+  r.out_path
+    .as_deref()
+    .filter(|p| !p.is_empty())
+    .map(Path::new)
+    .filter(|p| p.exists())
+    .map(Path::to_path_buf)
+}
+
+/// A file's `(size, mtime_ns)` — the cache key the queue is built on — read off the
+/// disk in the one spelling [`crate::walk`] gives every other file.
+fn cache_key_of(path: &Path) -> Option<(i64, i64)> {
+  let md = std::fs::metadata(path).ok()?;
+  let ns = md
+    .modified()
+    .ok()
+    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+    .map(|d| d.as_nanos() as i64)?;
+  Some((md.len() as i64, ns))
+}
+
+/// Rewrite what a finished JPEG says about where it came from, after its source
+/// moved.
+///
+/// Split out of [`relocate`] because a pair move retitles two files at once. The
+/// packet names the source it came from, and that just changed. Its own form
+/// decides whether it says anything at all, so a move never quietly loosens a
+/// library written in `none`; a keeper that carries no packet at all is left alone,
+/// since a pass starting from a finished JPEG has no sha to put in one.
+fn restamp(out: &Path, key: &str, from: &str, ctx: &Ctx<'_>) {
+  match provenance::retitle(out, key) {
+    Ok(renamed) => {
+      if renamed.wrote {
+        ctx.counters.restamped.fetch_add(1, Ordering::Relaxed);
+        // A longer path makes a longer packet, and the row's `out_bytes` is a
+        // claim about the size of this exact file — handed over by the writer
+        // rather than statted back, as in every other pass that rewrites one.
+        if let Some(bytes) = renamed.bytes {
+          if let Err(error) = ctx.manifest.set_out_bytes(key, bytes) {
+            eprintln!(
+              "restamped {} for {key} but could not record its \
+               size: {error:#}",
+              out.display()
+            );
+          }
+        }
+      }
+      // A longer path can push fields out of the packet, and a keeper that lost
+      // its `alt=` to a rename is a caption paid for and thrown away.
+      if !renamed.dropped.is_empty() {
+        eprintln!(
+          "retitled {} to {key} and left out {}; the file will not \
+           match the manifest until it is re-encoded",
+          out.display(),
+          provenance::omitted(&renamed.dropped)
+        );
+      }
+    }
+    Err(error) => eprintln!(
+      "renamed {from} to {key} but could not rewrite what {} says \
+       about it: {error:#}; `rebuild --dry-run` will report it as \
+       disagreeing until it is re-encoded",
+      out.display()
+    ),
+  }
+}
+
+/// The one move rule 2 cannot make one row at a time, and the proof that lets it
+/// be made anyway: two sources that traded places.
+///
+/// A row follows its bytes only when the path it left is *gone*, because a photo
+/// in two places is a duplicate rather than a move. Two files that swap leave both
+/// paths occupied, so neither row can follow and nothing is provable one row at a
+/// time. What used to happen then is what the cascade exists to erase: rule 1
+/// answered each file's bytes with the *other* row, both keepers were filed a
+/// duplicate of each other, both JPEGs were deleted as stale, and `final/` came
+/// out empty above two terminal rows no later run would read again.
+///
+/// Ask about the pair instead, and it is as provable as a rename. Three things
+/// have to hold, and together they say "these two names are the wrong way round"
+/// rather than guessing which way is right:
+///
+/// - **This row contradicts the file it is keyed by.** It owns a JPEG and its own
+///   `sha256` is not these bytes, so the photo it stands for is somewhere else. A
+///   row with no recorded hash has nothing to contradict and no claim to move.
+/// - **The row claiming these bytes is still standing on its own path, inside a root
+///   this run scanned, and owns a JPEG too.** The occupied path is the whole reason
+///   the single rename was refused, and a file at both ends is what makes the pair
+///   worth exchanging: two rows that each owe a photo are a better question for rule
+///   3, which is allowed to ask one. The scanned root is the warrant
+///   [`relocate`] asks for under its own name — a run restructures the trees it
+///   looked at, and no more — because `rows_for_sha` answers from the whole library,
+///   including rows under a root that is not in `sources` today or whose scan failed.
+///   Trading one of those in or out would move a photo somewhere this run cannot
+///   check afterwards, the retirement pass included.
+/// - **The file over there is this row's own bytes**, by content hash — the same
+///   evidence every other move here rests on. Names, times and which file looks
+///   likelier to have moved are not asked and cannot answer.
+///
+/// Then both rows move in one transaction, each taking the cache key of the file it
+/// lands on, and the run's own dedup index and both packets follow. A fix that
+/// leaves the index naming the paths the rows have left has only moved the problem
+/// into the rest of this run, and a JPEG still stamped with the source it no longer
+/// has is the finding `rebuild` would report back.
+///
+/// `Ok(Moved::No)` is the answer every time one of the three fails to hold, which
+/// leaves the file where it would otherwise have been: at rule 1, refusing to be
+/// filed a duplicate of a keeper that is standing in plain sight. The one exception
+/// is the write itself refusing, which is read back rather than assumed — see
+/// [`already_traded`] — because the common reason for it is that a second worker on
+/// the other half of this pair already took the trade, and trading twice would trade
+/// it back. That is why the hashes travel with the write: this proof is read over a
+/// file read and three queries, and nothing holds the library still across them.
+fn traded_places(
+  f: &Found,
+  ctx: &Ctx<'_>,
+  key: &str,
+  sha: &str,
+  mine: Option<&Record>,
+  rows: &[Record],
+) -> Result<Moved> {
+  // (a) The row keyed by this path is contradicted by the file standing on it.
+  let (Some(mine), Some(stored)) =
+    (mine, mine.and_then(|r| r.sha256.as_deref()))
+  else {
+    return Ok(Moved::No);
+  };
+  if stored == sha {
+    return Ok(Moved::No);
+  }
+  let Some(mine_out) = claimed_output(mine) else {
+    return Ok(Moved::No);
+  };
+
+  // (b) The other claimant, still on its own path with a JPEG of its own.
+  // `rows_for_sha` already answers with the rows that have something to show
+  // first, so the first match is the deterministic one.
+  //
+  // It has to be a path inside a root this run scanned, which is the same
+  // warrant the single-row rename asks for and for the same reason: a run only
+  // restructures the trees it looked at. `rows_for_sha` reads every row in the
+  // library, including the ones from a source that is not in `sources` today and
+  // the ones under a root whose scan failed, and trading a row into or out of one
+  // of those would move it somewhere this run cannot check up on afterwards —
+  // including out of reach of the retirement pass, which only works under the
+  // roots it scanned. The bytes prove these two names are the wrong way round;
+  // the scan proves both names belong to the library being run.
+  let Some(other) = rows.iter().find(|r| {
+    let p = Path::new(&r.src_path);
+    r.src_path != key
+      && ctx.scanned.iter().any(|root| p.starts_with(root))
+      && p.exists()
+      && claimed_output(r).is_some()
+  }) else {
+    return Ok(Moved::No);
+  };
+  let other_path = Path::new(&other.src_path);
+
+  // (c) The read that makes it a proof rather than a guess: the bytes over there
+  // have to be the ones this row's JPEG was written from. One file, and only on
+  // this branch — the branch that would otherwise stop at an error, and a branch
+  // `Cause::Work` never reaches at all. A file that cannot be read proves nothing,
+  // so it is `No` rather than a failure: the photo keeps its JPEG and its row
+  // either way, which is the whole point.
+  let Ok(bytes) = std::fs::read(other_path) else {
+    return Ok(Moved::No);
+  };
+  if provenance::hex(&Sha256::digest(&bytes)) != stored {
+    return Ok(Moved::No);
+  }
+  let Some((other_size, other_mtime)) = cache_key_of(other_path)
+  else {
+    return Ok(Moved::No);
+  };
+
+  // Both hashes go with the write, which re-checks them inside its own
+  // transaction: everything above is read some time before, and a second worker
+  // on the other half of this same pair may already have traded both rows. Trading
+  // them a second time trades them back, so the write is only taken against the
+  // state this proof was made from.
+  if !ctx.manifest.exchange(
+    key,
+    &other.src_path,
+    (f.size, f.mtime_ns),
+    (other_size, other_mtime),
+    stored,
+    sha,
+  )? {
+    return already_traded(ctx, key, sha);
+  }
+
+  // The index is what files the next copy of these bytes, and both rows just
+  // changed hands in it: the one that left `key` owned `stored`, and the one that
+  // left `other` owns the bytes standing here.
+  let hash = |h: Option<&String>| {
+    h.and_then(|h| u64::from_str_radix(h, 16).ok())
+  };
+  {
+    let mut idx = ctx.index.lock().unwrap_or_else(|e| e.into_inner());
+    idx.swap_paths(
+      key,
+      &other.src_path,
+      stored,
+      hash(mine.phash.as_ref()),
+      sha,
+      hash(other.phash.as_ref()),
+    );
+  }
+  ctx.counters.renamed.fetch_add(2, Ordering::Relaxed);
+  // Both packets name a source that has just moved, and each names the *other*
+  // one's now.
+  restamp(&mine_out, &other.src_path, key, ctx);
+  if let Some(other_out) = claimed_output(other) {
+    restamp(&other_out, key, &other.src_path, ctx);
+  }
+  Ok(Moved::Exchanged)
+}
+
+/// What to make of a pair move that was refused, which is either "no such pair" or
+/// "somebody already did this", and the row says which.
+///
+/// [`Manifest::exchange`] turns away a trade whose rows no longer hold the hashes it
+/// was proved on, and the ordinary reason is the one thing here that is not a problem:
+/// another worker drew the other half of this pair and traded both rows while this
+/// proof was being read. The library is then already in the state this branch exists
+/// to reach, so the answer is to read it rather than to argue with it. A row keyed by
+/// this path that records these very bytes and owns a JPEG is a settled photo: nothing
+/// to write, nothing to ask, and nothing counted a second time — the worker that took
+/// the trade counted both rows and re-titled both packets.
+///
+/// The JPEG this photo *was* standing behind when the run read its row is not deleted
+/// on the way out either. It belongs to the other source now, and `try_process` asks
+/// the manifest before removing a file for exactly that reason.
+///
+/// Everything else is the honest `No`: no such pair, or a pair the hashes do not
+/// explain, which is rule 1's question — and rule 1 refuses to file a keeper the
+/// duplicate of a photo standing in plain sight.
+fn already_traded(
+  ctx: &Ctx<'_>,
+  key: &str,
+  sha: &str,
+) -> Result<Moved> {
+  let now = ctx.manifest.get(key)?;
+  let settled = now
+    .as_ref()
+    .filter(|r| r.sha256.as_deref() == Some(sha))
+    .and_then(claimed_output);
+  Ok(match settled {
+    Some(out) => Moved::Done(Some(out)),
+    None => Moved::No,
   })
 }
 
@@ -2181,6 +2395,15 @@ enum Moved {
   /// design — a duplicate's row that followed its folder. Both are finished, which
   /// is why they need nothing written and no model asked.
   Done(Option<PathBuf>),
+  /// Both files moved and neither left: two sources traded places, each now
+  /// standing on the path the *other* row is keyed by, so no single rename can be
+  /// proved and rule 3 would file each keeper the duplicate of the other. The pair
+  /// move is proved instead (see [`relocate`]), which takes two rows, their two
+  /// cache keys and the JPEG claims of both in one transaction — and answers
+  /// nothing, encodes nothing, and deletes nothing. Nothing to hand back, which is
+  /// precisely the point: the JPEG this photo was standing behind before the run
+  /// read its row belongs to the other source now.
+  Exchanged,
   /// A row followed the file here and still owes a JPEG: an errored photo whose
   /// failure left no file behind, or a keeper or exclusion whose JPEG a hand deleted
   /// alongside its source. The row is safe now — keyed by this path, answered for in
@@ -2208,11 +2431,47 @@ fn process_file(f: &Found, ctx: &Ctx<'_>, cause: Cause) {
     // it there means every later copy is recorded as a duplicate of a file
     // that was never placed — and "duplicate" is terminal, so one inference
     // error would lose a whole burst for good.
+    //
+    // Only what *this attempt* reserved, and only what a file still backs. The
+    // row's own `sha256` and `phash` are the manifest's claim about this path, and
+    // `mark_error` below keeps them, so erasing those too means the copy of this
+    // photo further along the same queue is a duplicate of nothing and gets placed
+    // as a keeper of its own — which is exactly the refusal this photo may have
+    // arrived at.
+    //
+    // But a claim is only worth keeping while the JPEG it stands for is on disk,
+    // which is the whole reason this cleanup exists: a row that never got a file —
+    // a first failure, a keeper whose JPEG a hand deleted — records bytes and owns
+    // nothing, and filing a later copy the duplicate of *that* is the very bug the
+    // paragraph above was written about. So the row's hashes go back into the index
+    // when the row has a live output to point at and stay out when it has not, and
+    // the copy gets asked about, which costs one request and keeps a photo.
     {
+      let kept = ctx
+        .manifest
+        .get(&key)
+        .ok()
+        .flatten()
+        .filter(|r| claimed_output(r).is_some());
       let mut idx =
         ctx.index.lock().unwrap_or_else(|e| e.into_inner());
       idx.sha.retain(|_, path| *path != key);
       idx.near.retain(|(_, path)| *path != key);
+      if let Some(r) = kept {
+        if let Some(sha) = r.sha256 {
+          // Only if nothing else took the claim in the meantime: first write
+          // wins here too, which is what makes a sha answer with the row that
+          // has something to show for it.
+          idx.sha.entry(sha).or_insert_with(|| key.clone());
+        }
+        if let Some(hex) = r
+          .phash
+          .as_deref()
+          .and_then(|h| u64::from_str_radix(h, 16).ok())
+        {
+          idx.near.push((hex, key.clone()));
+        }
+      }
     }
     // A failure writes no file, so the row moves nothing but its own state:
     // `mark_error` keeps the output path an earlier success left, and with it
@@ -2262,11 +2521,66 @@ fn try_process(
     cause,
   )?;
   if let Some(old) = &previous {
-    if placed.as_deref() != Some(Path::new(old)) {
-      let _ = std::fs::remove_file(old);
+    let stale = match &placed {
+      // A different file now stands for this photo, so this one is a stale
+      // output of it and ours to remove.
+      Placed::Ours(out) => out.as_path() != Path::new(old),
+      // A duplicate, or a format that never produced a file: same answer.
+      Placed::Nothing => true,
+      // The row that wrote this JPEG left for another source during this very
+      // attempt, so the file answers for *that* photo now and this run has no
+      // claim on it at all. See [`Placed::NotOurs`].
+      Placed::NotOurs => false,
+    };
+    // And even a stale one goes only while nobody else is standing on it.
+    // `Placed::NotOurs` already covers the case this run can see — the row moved
+    // out from under this photo, and this photo knows it — but a *second worker*
+    // reading the same pair mid-exchange cannot: it took `previous` from the row
+    // before the rows traded, so from where it sits a keeper it never wrote looks
+    // like a stale output of its own. Deleting what a row still names is the one
+    // way this tool takes a photo out of `final/` with no verdict behind it, so the
+    // check is made against the manifest rather than against this worker's memory.
+    //
+    // Asked only once a file is actually on its way out, which is the rare answer:
+    // a re-render reuses the name it already owns, so most reprocessed photos get
+    // here with `stale` false and need no question asked of anything.
+    if stale {
+      let claimed = ctx
+        .manifest
+        .output_claimed(old, key)
+        // A database this run cannot read is not a licence to delete: a file left
+        // standing beside a row that stopped naming it is a `rebuild` finding, and
+        // a file deleted on a guess is a photo gone.
+        .unwrap_or(true);
+      if !claimed {
+        let _ = std::fs::remove_file(old);
+      }
     }
   }
-  Ok(placed)
+  Ok(match placed {
+    Placed::Ours(out) => Some(out),
+    Placed::Nothing | Placed::NotOurs => None,
+  })
+}
+
+/// What an attempt left in the output folders, which is all [`try_process`] needs
+/// in order to decide whether the JPEG an earlier run wrote for this photo is
+/// still its own to remove.
+///
+/// Three answers rather than an `Option` because "this attempt produced nothing"
+/// and "this attempt produced nothing *and that old file is not ours*" are
+/// different, and only one of them is a reason to delete.
+enum Placed {
+  /// This photo has this JPEG — written now, or handed back because this build
+  /// cannot improve on what is already standing.
+  Ours(PathBuf),
+  /// No file: a duplicate, or a format this build never could read. Anything this
+  /// row was standing behind is a stale output of it.
+  Nothing,
+  /// No file, and the JPEG this row was standing behind belongs to another photo
+  /// now: its row followed its own bytes to a different source during this run,
+  /// taking its claim with it. Placed by *that* row, and not ours to touch.
+  NotOurs,
 }
 
 /// `previous` is a live output an earlier run placed for this photo, if any; it
@@ -2274,8 +2588,8 @@ fn try_process(
 /// cannot improve on it. `cause` is why this file is here at all, which decides
 /// whether a content hash is allowed to answer for it — see [`relocate`].
 /// Returns the path written — or `previous`, for a format this build cannot read
-/// and a photo it already has — or `None` when the file produced no output at all
-/// (a duplicate, or a format this build cannot read and never could).
+/// and a photo it already has — or [`Placed::Nothing`] when the file produced no
+/// output at all (a duplicate, or a format this build cannot read and never could).
 ///
 /// `row` is the manifest's row for this source, which is where a re-render takes
 /// its answer from rather than asking the model again — see the decision below. Rule 2
@@ -2287,7 +2601,7 @@ fn process_one(
   previous: Option<&str>,
   row: Option<&Record>,
   cause: Cause,
-) -> Result<Option<PathBuf>> {
+) -> Result<Placed> {
   let format = decode::format_for_ext(&f.path)
     .context("unrecognized photo format")?;
 
@@ -2314,7 +2628,7 @@ fn process_one(
     // photo stays where the folder put it until a build that can read it turns
     // up — which is the same deal [`cause`] offers its row, from the other side.
     if let Some(previous) = previous {
-      return Ok(Some(previous.into()));
+      return Ok(Placed::Ours(previous.into()));
     }
     let rec = Record {
       src_path: key.into(),
@@ -2326,7 +2640,7 @@ fn process_one(
     };
     ctx.manifest.upsert(&rec)?;
     ctx.counters.unsupported.fetch_add(1, Ordering::Relaxed);
-    return Ok(None);
+    return Ok(Placed::Nothing);
   }
 
   let bytes = std::fs::read(&f.path)
@@ -2336,8 +2650,18 @@ fn process_one(
   // Rule 2 of the cascade, and the only thing allowed to answer a file without
   // decoding, encoding or asking anything. See [`relocate`].
   let renamed = if cause == Cause::Cache {
-    match relocate(f, ctx, key, &sha)? {
-      Moved::Done(out) => return Ok(out),
+    match relocate(f, ctx, key, &sha, row)? {
+      Moved::Done(out) => {
+        return Ok(match out {
+          Some(out) => Placed::Ours(out),
+          None => Placed::Nothing,
+        })
+      }
+      // The two files traded places and each row followed its own bytes, so the
+      // JPEG this photo was standing behind when the run read its row answers
+      // for the *other* source now. Nothing is written here, and — the point of
+      // the variant — nothing is deleted either.
+      Moved::Exchanged => return Ok(Placed::NotOurs),
       // `Renamed` falls through on purpose: the row is no longer in danger, but
       // the photo it stands for still has no JPEG, and writing it is rule 3.
       Moved::Renamed(r) => Some(r),
@@ -2351,6 +2675,53 @@ fn process_one(
   // when the file turned up somewhere the manifest had not seen it, which is when the
   // first is empty, and the only time getting this wrong costs a hand its answer.
   let answering = renamed.as_deref().or(row);
+
+  // A duplicate verdict is the only verdict that writes no file, which makes it the
+  // only one that can take a photo *away*: `try_process` deletes the JPEG a row
+  // stood behind as soon as this attempt produces something else, and `upsert`
+  // replaces that row's decision, its probabilities and its caption with a note
+  // that it is a copy of something. For a row owning no file — which is every row a
+  // duplicate verdict is written for — that is the whole cost of it.
+  //
+  // It is not nothing for a row standing behind a JPEG, and that pair is not a
+  // duplicate either. The row records the bytes its JPEG was made from, and these
+  // are not them, so two files disagree about this name: the photo that belongs
+  // here has moved somewhere rule 2 could not follow, because the path the row left
+  // is *occupied* — which is the one thing that rule reads as "not a move". The
+  // common shape of that is a pair of files that traded places, and rule 2 proves
+  // and takes it before this point ([`traded_places`]), so what reaches here is the
+  // residue: a disagreement the hashes do not explain. What an earlier build did
+  // with it was measured, on the swap and on shapes beside it: it filed each of two
+  // keepers the duplicate of the other, deleted both JPEGs, and left `final/` empty
+  // above two terminal rows no later run would look at again.
+  //
+  // So it is refused as a failure, the state this tool already has for "the run
+  // could not finish this": `mark_error` keeps the hashes, the answer, the caption
+  // and the row's claim to its JPEG; the reason is printed now and read back by
+  // `stats` later; and `error` is owed another attempt on sight, so the run that
+  // finds the disagreement settled takes the photo without being asked. Nothing is
+  // asked *of* anybody: this tool does not move source files and does not suggest
+  // that a person should, and the message says what was declined rather than
+  // pointing at `rebuild`, which reads the same packet this row was keyed by and
+  // would write the same disagreement back.
+  //
+  // `None` for a row with no `sha256` at all: nothing this row says contradicts the
+  // file, and a duplicate verdict about a photo whose bytes were never recorded is
+  // not a claim this pass can refute.
+  //
+  // Only the exact verdict below is refused with it, which leaves one honest hole:
+  // a *near*-duplicate verdict retires a JPEG the same way, on a row whose recorded
+  // bytes say just as plainly that these are not its own. It is left alone because
+  // the judgement behind it is about pixels rather than bytes, and a photo edited in
+  // place changes its hash and legitimately meets a burst-mate — refusing that
+  // would strand a keeper in `error` over a dedup of the picture that is now really
+  // standing there. The asymmetry is a decision, not an oversight: bytes can prove a
+  // lie, pixels cannot.
+  let not_my_bytes: Option<&str> =
+    match (previous, row.and_then(|r| r.sha256.as_deref())) {
+      (Some(old), Some(stored)) if stored != sha => Some(old),
+      _ => None,
+    };
 
   // Exact-duplicate check. The hash is reserved under the lock so two
   // workers can never both claim the same bytes. The index has an entry for
@@ -2366,6 +2737,18 @@ fn process_one(
       .filter(|other| other != key)
   };
   if let Some(other) = exact_of {
+    if let Some(old) = not_my_bytes {
+      bail!(
+        "{key} holds the bytes the manifest keys at {other}, while its own row \
+         still stands behind {old}: two files disagree about that name and this \
+         run will not guess which photo owns it. Nothing was moved or deleted — \
+         both keep their JPEGs, their answers and their rows — and every run \
+         says so until the file standing at one of the two names is the one its \
+         row was written from. `stats` lists it with this reason; `rebuild` \
+         cannot settle it either, because a rebuilt row takes its path out of \
+         that same packet."
+      );
+    }
     let rec = Record {
       src_path: key.into(),
       size: f.size,
@@ -2377,7 +2760,7 @@ fn process_one(
     };
     ctx.manifest.upsert(&rec)?;
     ctx.counters.dup_exact.fetch_add(1, Ordering::Relaxed);
-    return Ok(None);
+    return Ok(Placed::Nothing);
   }
 
   let decoded =
@@ -2438,7 +2821,7 @@ fn process_one(
         };
         ctx.manifest.upsert(&rec)?;
         ctx.counters.dup_near.fetch_add(1, Ordering::Relaxed);
-        return Ok(None);
+        return Ok(Placed::Nothing);
       }
       // NearPolicy::Keep falls through; the near-duplicate is placed like
       // any other photo and flagged in its row.
@@ -2629,7 +3012,7 @@ fn process_one(
     }
     (Folder::Exclude, true) => {}
   }
-  Ok(Some(out_path))
+  Ok(Placed::Ours(out_path))
 }
 
 /// Which folder an answer puts a photo in.

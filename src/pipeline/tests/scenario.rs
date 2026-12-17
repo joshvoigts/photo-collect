@@ -1296,6 +1296,333 @@ fn a_renamed_source_retitles_its_keeper_and_its_size() {
   );
 }
 
+/// Two keepers that trade places on the source drive — the one move the cascade
+/// used to be unable to prove, because rule 2 believes a move only when the path the
+/// row left is *gone*, and here each old path is holding the other photo. Filing
+/// either as the duplicate of the other deletes both JPEGs and leaves `final/` empty
+/// above two terminal rows no later run ever looks at, which is what this scenario
+/// measured before the pair move existed.
+///
+/// Now the pair is proved and taken: both rows follow their own bytes, both JPEGs
+/// stay exactly where they are, and nothing is asked. That is the answer this tool
+/// owes a source tree it never touches — the repair happens in the manifest, and a
+/// person who moved those two files on purpose is not then asked to move them back.
+#[test]
+fn two_sources_that_trade_places_follow_their_own_bytes() {
+  let mut sc = Scenario::tagged("swap");
+  sc.photo("a.jpg", Verdict::Say(KEEP));
+  sc.photo("b.jpg", Verdict::Say(KEEP));
+  let cfg = sc.config();
+  sc.run(&cfg, OFF).unwrap();
+  let before = listing(&sc.fx.f);
+  assert_eq!(before.len(), 2, "two keepers, two JPEGs");
+  let out_a = sc.row("a.jpg").out_path.clone().unwrap();
+  let out_b = sc.row("b.jpg").out_path.clone().unwrap();
+
+  // The files trade places, bytes untouched, so each path now holds the photo
+  // the *other* row is keyed by.
+  trade_places(&sc, "a.jpg", "b.jpg");
+
+  let healed = sc.run(&cfg, OFF).unwrap();
+  assert_eq!(
+    (healed.queued, healed.errors, healed.dup_exact, healed.wrote),
+    (2, 0, 0, 0),
+    "both photos were settled, and neither was re-encoded nor filed a duplicate"
+  );
+  assert_eq!(
+    sc.asked(),
+    2,
+    "the exchange asked the model nothing, on top of the first run's two"
+  );
+  assert_eq!(healed.renamed, 2, "both rows moved, as one pair");
+  assert_eq!(
+    healed.rekeyed, 1,
+    "and the second file met a row already standing on its path, which is the \
+     cheap answer rather than a second move"
+  );
+  assert_eq!(listing(&sc.fx.f), before, "both JPEGs still stand");
+
+  // Each row now names the path its own bytes are standing at, and so names the
+  // JPEG those bytes were written from.
+  let at_a = sc.row("a.jpg");
+  let at_b = sc.row("b.jpg");
+  assert_eq!(at_a.out_path.as_deref(), Some(out_b.as_str()));
+  assert_eq!(at_b.out_path.as_deref(), Some(out_a.as_str()));
+  for (name, r) in [("a.jpg", &at_a), ("b.jpg", &at_b)] {
+    assert_eq!(
+      r.status,
+      Status::Placed,
+      "{name} is finished, not held"
+    );
+    assert_eq!(r.decision.as_deref(), Some(Decision::Keep.as_str()));
+    assert!(
+      r.error.is_none(),
+      "{name} has nothing left to complain about"
+    );
+  }
+
+  // And each JPEG says the same thing as the row pointing at it, which is the
+  // half a manifest-only fix forgets: `rebuild` reads files, not rows.
+  let says = |out: &str| {
+    provenance::from_exif(&std::fs::read(out).unwrap())
+      .unwrap()
+      .unwrap_or_else(|| panic!("{out} is not stamped"))
+      .identity
+  };
+  let named =
+    |name: &str| cfg.output.identity.identity(&sc.fx.s.join(name));
+  assert_eq!(
+    says(&out_a),
+    named("b.jpg"),
+    "photo A's file knows it came from `b.jpg` now"
+  );
+  assert_eq!(says(&out_b), named("a.jpg"));
+  assert_eq!(
+    stale_sizes(&sc.fx.db),
+    Vec::<String>::new(),
+    "and the rows still quote the size of the file they point at"
+  );
+
+  // Settled once, settled for good: a run over the same library has nothing to
+  // say, which is the difference between a repair and an argument.
+  let again = sc.run(&cfg, OFF).unwrap();
+  assert_eq!(
+    (again.queued, again.errors, again.renamed, again.rekeyed),
+    (0, 0, 0, 0),
+    "{again:?}"
+  );
+  assert_eq!(sc.landed_in("a.jpg"), "final");
+  assert_eq!(sc.landed_in("b.jpg"), "final");
+}
+
+/// The shape the pair move cannot prove, and must not: one photo's file dropped
+/// onto the other's name while its own source stands untouched. There is no
+/// exchange here — the bytes over there are not this row's — so nothing is
+/// provable about which photo owns which name, and the run says so instead of
+/// filing a keeper the duplicate of something.
+///
+/// The hold is the whole answer this tool has, and it is deliberately expensive
+/// in attention rather than cheap in files: both JPEGs stand, both rows keep their
+/// answers, the reason is on the row and in `stats`, and the photo is asked again
+/// on every run until the disagreement is gone.
+#[test]
+fn a_file_that_is_somebody_else_holds_its_keeper() {
+  let mut sc = Scenario::tagged("intruder");
+  sc.photo("a.jpg", Verdict::Say(KEEP));
+  sc.photo("b.jpg", Verdict::Say(KEEP));
+  let cfg = sc.config();
+  sc.run(&cfg, OFF).unwrap();
+  let before = listing(&sc.fx.f);
+
+  // `a.jpg` is replaced by a byte-identical copy of `b.jpg`, which stays where
+  // it is. Photo A's source is gone and nothing traded places for it.
+  std::fs::copy(sc.fx.s.join("b.jpg"), sc.fx.s.join("a.jpg"))
+    .unwrap();
+
+  let held = sc.run(&cfg, OFF).unwrap();
+  assert_eq!(
+    (held.queued, held.errors, held.dup_exact, held.wrote),
+    (1, 1, 0, 0),
+    "the photo was neither filed a duplicate of its copy nor re-encoded"
+  );
+  assert_eq!(listing(&sc.fx.f), before, "both JPEGs still stand");
+  assert_eq!(
+    sc.asked(),
+    2,
+    "and nothing new was asked: the run stopped before the model"
+  );
+
+  let r = sc.row("a.jpg");
+  assert_eq!(r.status, Status::Error, "a to-do item, not a verdict");
+  assert_eq!(
+    r.decision.as_deref(),
+    Some(Decision::Keep.as_str()),
+    "the answer the old file earned stays on the row"
+  );
+  assert!(
+    r.out_path.as_deref().is_some_and(|p| Path::new(p).exists()),
+    "and so does the JPEG it was written for"
+  );
+  assert!(
+    r.error.as_deref().is_some_and(|e| e.contains("two files disagree")),
+    "the row says why, and says it without telling anybody to move a file: {:?}",
+    r.error
+  );
+  assert!(
+    !r.error
+      .as_deref()
+      .unwrap()
+      .contains("tell the two sources apart"),
+    "and it does not tell anybody to rearrange the library: {:?}",
+    r.error
+  );
+  let untouched = sc.row("b.jpg");
+  assert_eq!(
+    untouched.status,
+    Status::Placed,
+    "the copy's own row is no part of this"
+  );
+}
+
+/// Swap two source files' paths, keeping each one's own bytes and mtime. Three
+/// renames because a path is a path: `mv a b` alone loses a photo.
+fn trade_places(sc: &Scenario, a: &str, b: &str) {
+  let tmp = sc.fx.s.join("trading-place");
+  std::fs::rename(sc.fx.s.join(a), &tmp).unwrap();
+  std::fs::rename(sc.fx.s.join(b), sc.fx.s.join(a)).unwrap();
+  std::fs::rename(&tmp, sc.fx.s.join(b)).unwrap();
+}
+
+/// A failure gives back the place it reserved in the dedup index — but only the
+/// place *it* reserved. The row's own hashes are the manifest's claim about that
+/// path, and dropping those along with the reservation means the copy of the photo
+/// further along the same queue is a duplicate of nothing, and so gets asked about
+/// and placed as a keeper of its own: one wobble becomes two, and the second one
+/// costs a model call to say the thing the index already knew.
+#[test]
+fn a_failure_gives_back_only_its_own_claim() {
+  let mut sc = Scenario::tagged("failed-claim");
+  // `z` sorts last, so the queue takes it first — and the order is the whole
+  // test, since an index rebuilt next run would have its claim back anyway.
+  sc.photo("z.jpg", Verdict::Say(KEEP));
+  let cfg = sc.config();
+  sc.run(&cfg, OFF).unwrap();
+
+  // A byte-identical second source, then the first one goes unreadable: a card
+  // that came back half-written. It fails at the decoder, which is after the
+  // index reservation and so is the failure that gets to clean it up.
+  sc.copy("a.jpg", "z.jpg");
+  std::fs::write(sc.fx.s.join("z.jpg"), b"half a JPEG at best")
+    .unwrap();
+
+  let run = sc.run(&cfg, OFF).unwrap();
+  assert_eq!(
+    (run.errors, run.dup_exact, run.wrote),
+    (1, 1, 0),
+    "the unreadable photo failed on its own merits, and its copy was never a \
+     candidate for the model"
+  );
+}
+
+/// The other half of the same rule: a failed photo gives back *no* claim when it has
+/// no JPEG of its own to back one.
+///
+/// A row that never got a file still records a content hash, and putting that hash
+/// back into the index is precisely the thing this cleanup exists to prevent — the
+/// copy leaning on it is filed `dup_exact` of a row that owns nothing, and
+/// `dup_exact` is terminal, so a photo disappears from `final/` with only a failed
+/// row standing for it. A claim is worth restoring while the file it describes is on
+/// disk, and not otherwise: the copy is asked about and placed on its own, which
+/// costs one request and keeps a photo.
+#[test]
+fn a_failure_with_no_file_backs_no_claim() {
+  let mut sc = Scenario::tagged("no-claim");
+  sc.photo("z.jpg", Verdict::Say(KEEP));
+  let cfg = sc.config();
+  sc.run(&cfg, OFF).unwrap();
+
+  // A byte-identical second source; then the keeper's JPEG is deleted by hand and
+  // its source corrupted. The row still holds both the hash and the output path,
+  // and the file behind that path is gone — which is what turns the row's hash from
+  // a claim on a photo into a claim on nothing.
+  sc.copy("a.jpg", "z.jpg");
+  std::fs::remove_file(sc.row("z.jpg").out_path.unwrap()).unwrap();
+  std::fs::write(sc.fx.s.join("z.jpg"), b"half a JPEG at best")
+    .unwrap();
+
+  let run = sc.run(&cfg, OFF).unwrap();
+  assert_eq!(
+    (run.errors, run.dup_exact, run.wrote),
+    (1, 0, 1),
+    "the corrupted photo failed on its own merits, and its copy became a keeper \
+     rather than a duplicate of a row with no file"
+  );
+  assert_eq!(
+    sc.asked(),
+    2,
+    "the copy reached the model, which is what the missing JPEG costs"
+  );
+  assert_eq!(sc.landed_in("a.jpg"), "final");
+}
+
+/// A row standing outside the roots this run was pointed at is no half of an
+/// exchange, however neatly its bytes fit.
+///
+/// This is a genuine swap, so the three things the pair move asks all really do hold
+/// here, and the single rename still refuses — which makes this the one rule that
+/// would let a run restructure a folder it never opened. It would drag the run's row
+/// out onto the unscanned path, past the retirement pass that only works under
+/// scanned roots, and drag an unrelated row in to take its place. What the bytes
+/// prove is a pair; what the scan proves is that both halves belong to the library
+/// being run.
+#[test]
+fn a_row_outside_the_scanned_roots_is_not_traded_in() {
+  let mut sc = Scenario::tagged("unscanned");
+  sc.photo("a.jpg", Verdict::Say(KEEP));
+  let extra = extra_root("unscanned-drive");
+  // Photo E starts on the second drive, so it is placed by a run that saw that
+  // drive and is no part of the library the next run is looking at.
+  sc.photo("e.jpg", Verdict::Say(KEEP));
+  std::fs::rename(sc.fx.s.join("e.jpg"), extra.0.join("e.jpg"))
+    .unwrap();
+
+  let mut wide = sc.config();
+  wide.paths.sources.push(extra.0.clone());
+  sc.run(&wide, OFF).unwrap();
+  let before = listing(&sc.fx.f);
+  assert_eq!(before.len(), 2, "one keeper on each drive");
+
+  // The two files trade places across the drives. Seen from the drive this run is
+  // pointed at, that is a photo whose row is contradicted by the file on its name,
+  // whose bytes belong to a row standing — with a JPEG of its own, and hashing to
+  // exactly what this row recorded — on a path outside every root being scanned.
+  let tmp = sc.fx.s.join("trading-place");
+  std::fs::rename(sc.fx.s.join("a.jpg"), &tmp).unwrap();
+  std::fs::rename(extra.0.join("e.jpg"), sc.fx.s.join("a.jpg"))
+    .unwrap();
+  std::fs::rename(&tmp, extra.0.join("e.jpg")).unwrap();
+
+  // Only the first drive is in `sources` now: the second is on its way out of the
+  // machine, or was never mounted when this run started.
+  let narrow = sc.config();
+  let held = sc.run(&narrow, OFF).unwrap();
+  assert_eq!(
+    (held.errors, held.dup_exact, held.renamed, held.wrote),
+    (1, 0, 0, 0),
+    "refused rather than traded: no row crossed between the two drives"
+  );
+  assert_eq!(listing(&sc.fx.f), before, "both JPEGs still stand");
+
+  let m = Manifest::open(&sc.fx.db).unwrap();
+  let e_key = extra.0.join("e.jpg").to_string_lossy().into_owned();
+  let e = m
+    .get(&e_key)
+    .unwrap()
+    .expect("the row on the unscanned drive");
+  assert_eq!(
+    e.status,
+    Status::Placed,
+    "and nothing was read into its row by a run that never looked at its root"
+  );
+  assert!(
+    e.out_path.as_deref().is_some_and(|p| Path::new(p).exists()),
+    "the drive this run never opened still names the JPEG it was placed with"
+  );
+  let a = m
+    .get(&sc.fx.s.join("a.jpg").to_string_lossy().into_owned())
+    .unwrap()
+    .expect("the row under the scanned root");
+  assert_eq!(
+    a.status,
+    Status::Error,
+    "the disagreement is a to-do item, and it is said rather than guessed"
+  );
+  assert!(a
+    .out_path
+    .as_deref()
+    .is_some_and(|p| Path::new(p).exists()));
+}
+
 /// Step 4: one reader of the library, at two costs, reporting the same thing.
 ///
 /// `rebuild --dry-run` opens every JPEG and reports; `ingest` stats the rows, opens

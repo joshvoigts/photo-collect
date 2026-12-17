@@ -1,6 +1,6 @@
 use crate::decide::Decision;
 use crate::naming;
-use crate::provenance::PENDING;
+use crate::provenance::{PENDING, SWAP};
 use anyhow::{Context, Result};
 use rusqlite::types::Type;
 use rusqlite::{
@@ -11,7 +11,7 @@ use std::error::Error as StdError;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 /// What a row says about where its photo is, and what a later run may still do
 /// about it.
@@ -445,6 +445,11 @@ pub struct Stats {
   /// Bytes actually written to the output folders.
   pub placed_out_bytes: i64,
   pub near_flagged: i64,
+  /// Retired rows that still name a JPEG. A `gone` row claims only that its
+  /// *source* is away, so its keeper can go on standing in `final/` — the one
+  /// number here a person can contradict with `ls`, and the reason `placed:`,
+  /// `occasions` and `grep` come up short beside a file that is plainly there.
+  pub gone_with_output: i64,
 }
 
 /// The whole schema, run on every open.
@@ -481,6 +486,20 @@ pub struct Stats {
 /// re-reading captions the files already carry. It costs no judgement, because every
 /// judgement still travels inside the photo it is about. That is the whole
 /// distinction step 6 was drawing, and these two rows sit on the right side of it.
+///
+/// Four of the five indexes serve a listing, and two serve a run. `photos_sha` is
+/// [`Manifest::rows_for_sha`], which the cascade asks once for every file whose cache
+/// key moved — so a `touch` over a seventy-five thousand photo tree asks it
+/// seventy-five thousand times, and without the index every one of those is a scan of
+/// all seventy-five thousand rows. `photos_out` is [`Manifest::output_claimed`], asked
+/// before the tool deletes a JPEG: a lookup by output name, which no listing ever did
+/// before the run grew a rule about which files are its own to remove.
+///
+/// Both are held to their plans by tests — `a_sha_lookup_is_not_a_full_scan` and
+/// `an_output_claim_is_not_a_full_scan` — because an index no test asks for is an
+/// index a later schema edit drops quietly, and the two queries whose plans are checked
+/// are named in [`ROWS_FOR_SHA_SQL`] and [`OUTPUT_CLAIMED_SQL`] so the tests hold *the
+/// statements the code runs* rather than a hand-retyped copy.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS photos (
   id          INTEGER PRIMARY KEY,
@@ -515,6 +534,8 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE INDEX IF NOT EXISTS photos_status ON photos(status);
 CREATE INDEX IF NOT EXISTS photos_decision ON photos(decision);
 CREATE INDEX IF NOT EXISTS photos_occasion ON photos(occasion_id);
+CREATE INDEX IF NOT EXISTS photos_sha ON photos(sha256);
+CREATE INDEX IF NOT EXISTS photos_out ON photos(out_path);
 "#;
 
 /// The `meta` key holding [`crate::decide::Criteria::fingerprint`]: the criteria the
@@ -526,6 +547,27 @@ pub const CAPTION_PROMPT: &str = "caption_prompt";
 
 const SELECT_COLS: &str = "src_path, size, mtime_ns, sha256, phash, format, taken_at, status, \
                            decision, answers, near_of, near_dist, out_path, out_bytes, error";
+
+/// The whole of [`Manifest::rows_for_sha`], named so the test that holds it to the
+/// `photos_sha` index asks about *this* statement rather than a copy of it. A plan
+/// test over a hand-retyped query passes happily while the real query degrades.
+static ROWS_FOR_SHA_SQL: LazyLock<String> = LazyLock::new(|| {
+  format!(
+    "SELECT {SELECT_COLS} FROM photos \
+       WHERE sha256 = ?1 AND sha256 != '' \
+       ORDER BY (out_path IS NULL), src_path"
+  )
+});
+
+/// The whole of [`Manifest::output_claimed`], for the same reason
+/// [`ROWS_FOR_SHA_SQL`] exists: this is a lookup by output name, which no listing in
+/// this tool ever did before a run grew a rule about deleting files, so nothing else
+/// in the schema would notice the index go.
+static OUTPUT_CLAIMED_SQL: LazyLock<String> = LazyLock::new(|| {
+  "SELECT EXISTS(SELECT 1 FROM photos WHERE out_path = ?1 \
+     AND src_path != ?2)"
+    .to_string()
+});
 
 /// The dedup index: everything needed to test a new photo against what has
 /// already been ingested.
@@ -572,6 +614,49 @@ impl HashIndex {
     self.near.retain(|(_, path)| path != old);
     if let Some(h) = phash {
       self.near.push((h, new.to_string()));
+    }
+  }
+
+  /// Trade the two paths the index knows about, after [`Manifest::exchange`]
+  /// traded the rows behind them.
+  ///
+  /// The pair version of [`HashIndex::repoint`], and it cannot be two of those:
+  /// `repoint` drops the moved row's perceptual entry whatever it holds, which is
+  /// right for a single row that may legitimately have none, and wrong for an
+  /// exchange — applying the second half would erase the first. Both rows here keep
+  /// their own hashes, so both are dropped and then both re-put. `sha_a` and
+  /// `phash_a` belong to the row that left `a` for `b`.
+  ///
+  /// Re-put means *entered if nobody took it first*, exactly as [`HashIndex::repoint`]
+  /// and the rest of the index do. Both `retain` calls above clear only the entries
+  /// that named `a` or `b`, so a hash still claimed by a third source survived — and
+  /// overwriting that would hand a third photo's bytes to one of these two, filing
+  /// every later copy of it a duplicate of the wrong photo. A pair move is allowed to
+  /// move its own two claims and nothing else.
+  pub fn swap_paths(
+    &mut self,
+    a: &str,
+    b: &str,
+    sha_a: &str,
+    phash_a: Option<u64>,
+    sha_b: &str,
+    phash_b: Option<u64>,
+  ) {
+    self.sha.retain(|_, path| path != a && path != b);
+    self.near.retain(|(_, path)| path != a && path != b);
+    self
+      .sha
+      .entry(sha_a.to_string())
+      .or_insert_with(|| b.to_string());
+    self
+      .sha
+      .entry(sha_b.to_string())
+      .or_insert_with(|| a.to_string());
+    if let Some(h) = phash_a {
+      self.near.push((h, b.to_string()));
+    }
+    if let Some(h) = phash_b {
+      self.near.push((h, a.to_string()));
     }
   }
 }
@@ -876,11 +961,37 @@ impl Manifest {
   /// that wanted them wanted `get`.
   pub fn rows_for_sha(&self, sha: &str) -> Result<Vec<Record>> {
     let conn = self.conn();
-    let mut stmt = conn.prepare(&format!(
-            "SELECT {SELECT_COLS} FROM photos WHERE sha256 = ?1 AND sha256 != '' ORDER BY (out_path IS NULL), src_path"
-        ))?;
+    let mut stmt = conn.prepare(&ROWS_FOR_SHA_SQL)?;
     let rows = stmt.query_map(params![sha], row_to_record)?;
     Ok(rows.filter_map(|r| r.ok()).collect())
+  }
+
+  /// Whether any row besides `except` names `out_path` as its output.
+  ///
+  /// Asked before a run deletes the JPEG an earlier run wrote for a photo it is
+  /// redoing. "We replaced it" is only a reason to delete when the file is still
+  /// *ours* — and a row can hand one over mid-run: two sources that trade places
+  /// move a row, and with it its claim, onto the path another worker is working
+  /// from. Deleting what another row still points at is the one way this tool
+  /// takes a keeper out of `final/` without a verdict behind it.
+  ///
+  /// The manifest is a cache of what has been done to the photos, and this is the
+  /// one question it is asked about a file rather than about a source: the rows are
+  /// the register of which JPEGs are still spoken for, and an outstanding claim
+  /// settles whether the folder is allowed to shrink. A file nobody claims is
+  /// nobody's loss; a file somebody claims is theirs to keep.
+  pub fn output_claimed(
+    &self,
+    out_path: &str,
+    except: &str,
+  ) -> Result<bool> {
+    let conn = self.conn();
+    let claimed: bool = conn.query_row(
+      &OUTPUT_CLAIMED_SQL,
+      params![out_path, except],
+      |r| r.get(0),
+    )?;
+    Ok(claimed)
   }
 
   /// Move a row to a new source path — the whole of what a renamed parent
@@ -920,8 +1031,9 @@ impl Manifest {
     // A path is a primary key, and two sources can arrive at one in the same run —
     // the bytes of a renamed photo plus a *changed* file already sitting at the
     // destination. Refuse rather than let the `UPDATE` fail over it: the second file
-    // is then processed normally, which is the only honest answer about two files
-    // that disagree about one name.
+    // is then processed normally, and a row that owns a JPEG refuses the duplicate
+    // verdict that would have taken it — which is the honest answer about two files
+    // that disagree about one name. See `not_my_bytes` in `pipeline::process_one`.
     if old != new {
       let taken: i64 = conn.query_row(
         "SELECT COUNT(*) FROM photos WHERE src_path = ?1",
@@ -953,6 +1065,106 @@ impl Manifest {
       )?;
     }
     Ok(moved > 0)
+  }
+
+  /// Trade two rows' source paths, and the JPEG claims and cache keys that come
+  /// with them: the pair move two sources that swapped places needs, and the one
+  /// write that cannot be two [`Manifest::relocate`] calls.
+  ///
+  /// `at` and `with` are the two paths; `*_file` is the `(size, mtime_ns)` of the
+  /// file *now* standing at each of them, and `*_sha` the `sha256` the row currently
+  /// keyed by that path records. Each row follows the bytes it owns to the other
+  /// path, so each takes the cache key of the file it lands on: the row at `at`
+  /// leaves for `with` carrying `with_file`, and the row at `with` arrives at `at`
+  /// carrying `at_file`. Everything else travels untouched, which is the whole point
+  /// — a caption, a decision and a JPEG survive the exchange; only the answer to
+  /// "which file are you" changes. Both of the follow-ups `relocate` owes come
+  /// along: a `gone` row is proved placed by a source standing at either path, and
+  /// the `near_of` links that name one of them are re-pointed in the same
+  /// transaction.
+  ///
+  /// `false` unless the pair is still exactly as described, which is the whole of the
+  /// safety here. Half a swap would leave two rows each recording the other's photo
+  /// as its own — the state this exists to repair, written down as fact — and so is a
+  /// *whole* swap of two rows that no longer hold the bytes the caller proved, which
+  /// is what a second worker on the same pair does to a swap the first one already
+  /// took: it trades the two rows straight back, and leaves the library with rows and
+  /// packets pointing at each other's sources. So the guard is the two content hashes
+  /// as well as the two paths.
+  ///
+  /// That is also why the caller needs no lock of its own. The proof is read some time
+  /// before this runs — it costs a file read the single-row rename never does — and
+  /// between the two the other worker may already have moved both rows. Re-checking
+  /// the hashes here, inside the one transaction, on this connection's one mutex,
+  /// makes the write validate the state it was proved against instead of trusting that
+  /// nothing happened since. A `false` answer therefore means either "no such pair"
+  /// or "already settled": the caller tells those apart by reading the row, which is
+  /// the same reading it started from.
+  ///
+  /// This method reads no source file, so the hashes it is handed are the entire
+  /// difference between a rename and a guess.
+  pub fn exchange(
+    &self,
+    at: &str,
+    with: &str,
+    at_file: (i64, i64),
+    with_file: (i64, i64),
+    at_sha: &str,
+    with_sha: &str,
+  ) -> Result<bool> {
+    let mut conn = self.conn();
+    let tx = conn.transaction()?;
+    let both: i64 = tx.query_row(
+      "SELECT COUNT(*) FROM photos \
+         WHERE (src_path = ?1 AND sha256 = ?3) \
+            OR (src_path = ?2 AND sha256 = ?4)",
+      params![at, with, at_sha, with_sha],
+      |r| r.get(0),
+    )?;
+    if both != 2 {
+      return Ok(false);
+    }
+    // A unique key cannot be traded in one statement: whichever row moves first
+    // lands on the other's, so a single `UPDATE` fails on its own second half.
+    // The scratch prefix is the third name neither path has, and the transaction
+    // is what keeps it invisible — an abort leaves both paths where they were.
+    // It starts with [`PENDING`] for the sake of the argument that nothing can
+    // leak here: a row caught mid-exchange would claim nothing, not somewhere.
+    tx.execute(
+      "UPDATE photos SET src_path = ?3 || src_path \
+        WHERE src_path IN (?1, ?2)",
+      params![at, with, SWAP],
+    )?;
+    let tmp = |p: &str| format!("{SWAP}{p}");
+    tx.execute(
+      "UPDATE photos SET \
+         src_path = CASE src_path WHEN ?1 THEN ?3 ELSE ?4 END, \
+         size = CASE src_path WHEN ?1 THEN ?5 ELSE ?6 END, \
+         mtime_ns = CASE src_path WHEN ?1 THEN ?7 ELSE ?8 END, \
+         ingested_at = ?9, \
+         status = CASE WHEN status = ?10 THEN ?11 ELSE status END \
+       WHERE src_path IN (?1, ?2)",
+      params![
+        tmp(at),
+        tmp(with),
+        with,
+        at,
+        with_file.0,
+        at_file.0,
+        with_file.1,
+        at_file.1,
+        naming::now_secs(),
+        Status::Gone.as_str(),
+        Status::Placed.as_str()
+      ],
+    )?;
+    tx.execute(
+      "UPDATE photos SET near_of = CASE near_of WHEN ?1 THEN ?2 ELSE ?1 END \
+        WHERE near_of IN (?1, ?2)",
+      params![at, with],
+    )?;
+    tx.commit()?;
+    Ok(true)
   }
 
   /// Every row the cluster pass can stand on, in one read.
@@ -1154,6 +1366,16 @@ impl Manifest {
             [],
             |r| r.get(0),
         )?;
+    // Retired rows that go on naming a JPEG, which is what makes the `gone` count
+    // on the line above it legible: see [`Stats::gone_with_output`] and the
+    // sentence `Cmd::Stats` prints from it. `out_path != ''` because a row from
+    // before the empty-string cleanup exists too, and naming nothing is not
+    // naming a file.
+    let gone_with_output: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM photos WHERE status = ?1 AND out_path IS NOT NULL AND out_path != ''",
+            params![Status::Gone.as_str()],
+            |r| r.get(0),
+        )?;
     // Categories are not a column of their own: they are read back out of the
     // answers, so a retired question never leaves a stale label behind and a new
     // one appears in the breakdown the moment the code asks for it. A row with
@@ -1195,6 +1417,7 @@ impl Manifest {
       placed_source_bytes,
       placed_out_bytes,
       near_flagged,
+      gone_with_output,
     })
   }
 
@@ -2075,6 +2298,28 @@ mod tests {
     }
   }
 
+  /// The whole `EXPLAIN QUERY PLAN` for one statement, every row of it joined.
+  ///
+  /// Every row and not just the first, because SQLite prints the outer query beside
+  /// the subquery: a guard written as `SELECT EXISTS (SELECT 1 …)` reports its index
+  /// use on the second line, so a test reading only the first sees `SCAN CONSTANT
+  /// ROW` — a scan of a row that is not the table at all.
+  fn plan(
+    m: &Manifest,
+    sql: &str,
+    args: impl rusqlite::Params,
+  ) -> String {
+    let conn = m.conn();
+    let mut stmt =
+      conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    stmt
+      .query_map(args, |r| r.get::<_, String>(3))
+      .unwrap()
+      .filter_map(|r| r.ok())
+      .collect::<Vec<_>>()
+      .join(" · ")
+  }
+
   #[test]
   fn upsert_get_replace() {
     let m = mem();
@@ -2276,6 +2521,33 @@ mod tests {
       m.get("/other/photo.jpg").unwrap().unwrap().status,
       Status::Placed
     );
+  }
+
+  /// A retired row goes on naming the JPEG it wrote, and `stats` has to say so.
+  /// The file is standing in a folder a person can open, while every count that
+  /// reads the row — `placed:`, `occasions`, `grep` — counts nothing for it, which
+  /// is the one way this library can disagree with `ls`.
+  ///
+  /// Neither of the two ways a row names nothing counts: the NULL a photo that
+  /// never had a file of its own carries, and the empty string some old rows
+  /// carry in its place.
+  #[test]
+  fn stats_count_retired_rows_that_still_name_a_jpeg() {
+    let m = mem();
+    let mut retired = rec("/src/a.jpg", Status::Gone);
+    retired.out_path =
+      Some("/out/final/20240714-143022_aaaaaaaa.jpg".into());
+    let mut blank = rec("/src/b.jpg", Status::Gone);
+    blank.out_path = Some(String::new());
+    let mut no_file = rec("/src/c.jpg", Status::Gone);
+    no_file.out_path = None;
+    let mut kept = rec("/src/d.jpg", Status::Placed);
+    kept.out_path =
+      Some("/out/final/20240714-143023_bbbbbbbb.jpg".into());
+    for row in [&retired, &blank, &no_file, &kept] {
+      m.upsert(row).unwrap();
+    }
+    assert_eq!(m.stats(0.5).unwrap().gone_with_output, 1);
   }
 
   #[test]
@@ -2815,6 +3087,357 @@ mod tests {
     }));
   }
 
+  /// The cascade asks "which rows claim these bytes?" once for every file whose
+  /// cache key moved, so a `touch` over a seventy-five thousand photo tree asks it
+  /// seventy-five thousand times. With no index on `sha256` every one of those is a
+  /// scan of every row — two and a half billion of them — and nothing about the
+  /// library's behaviour changes when the index is dropped, which is precisely why
+  /// the plan is asserted here rather than trusted.
+  #[test]
+  fn a_sha_lookup_is_not_a_full_scan() {
+    let m = mem();
+    let mut row = rec("/src/a.jpg", Status::Placed);
+    row.sha256 = Some("deadbeef".into());
+    m.upsert(&row).unwrap();
+    let plan = plan(&m, &ROWS_FOR_SHA_SQL, params!["deadbeef"]);
+    assert!(
+      plan.contains("photos_sha"),
+      "the cascade's one per-file query is not using the index: {plan}"
+    );
+  }
+
+  /// The other question a run asks per photo: "is this JPEG still somebody's?"
+  /// Nothing looked a photo up by its *output* name before the run grew a rule about
+  /// deleting one, so no existing listing would notice this index go missing — and a
+  /// library that has been re-rendered, re-filed or re-deduped asks it once per
+  /// changed photo, each time against the whole table.
+  #[test]
+  fn an_output_claim_is_not_a_full_scan() {
+    let m = mem();
+    let mut row = rec("/src/a.jpg", Status::Placed);
+    row.out_path =
+      Some("/out/final/20240714-143022_aaaaaaaa.jpg".into());
+    m.upsert(&row).unwrap();
+    let plan = plan(
+      &m,
+      &OUTPUT_CLAIMED_SQL,
+      params![
+        "/out/final/20240714-143022_aaaaaaaa.jpg",
+        "/src/b.jpg"
+      ],
+    );
+    assert!(
+      plan.contains("photos_out"),
+      "the delete guard is not using the index: {plan}"
+    );
+  }
+
+  /// Two sources that traded places, written as the pair move they are.
+  ///
+  /// Each row ends up keyed by the path its own bytes now stand at, carrying that
+  /// file's cache key with it — without the numbers the next run reads the pair as
+  /// changed again, and an exchange becomes a way to do nothing twice. Everything
+  /// that belongs to the *photo* stays with the photo: hashes, decision, answers,
+  /// and the JPEG it wrote. And a duplicate naming one of the two paths follows it,
+  /// or the cluster pass reads both keepers as sources with no file standing for
+  /// them.
+  #[test]
+  fn an_exchange_follows_the_bytes_and_takes_the_cluster_with_it() {
+    let m = mem();
+    let mut a = rec("/src/a.jpg", Status::Placed);
+    a.sha256 = Some("sha-A".into());
+    a.size = 111;
+    a.mtime_ns = 1;
+    a.decision = Some("keep".into());
+    a.out_path = Some("/out/final/a.jpg".into());
+    let mut b = rec("/src/b.jpg", Status::Placed);
+    b.sha256 = Some("sha-B".into());
+    b.size = 222;
+    b.mtime_ns = 2;
+    b.decision = Some("exclude".into());
+    b.out_path = Some("/out/final/b.jpg".into());
+    let mut dup = rec("/src/b-copy.jpg", Status::DupExact);
+    dup.sha256 = Some("sha-B".into());
+    dup.near_of = Some("/src/b.jpg".into());
+    let mut dup_a = rec("/src/a-copy.jpg", Status::DupExact);
+    dup_a.sha256 = Some("sha-A".into());
+    dup_a.near_of = Some("/src/a.jpg".into());
+    for r in [&a, &b, &dup, &dup_a] {
+      m.upsert(r).unwrap();
+    }
+
+    // The files swapped, so `/src/a.jpg` now holds the 222-byte file and
+    // `/src/b.jpg` the 111-byte one. The four numbers say which file stands at
+    // which name, and the two hashes say which row each name is keyed by — the
+    // same pair of facts the caller read off the disk and the rows to prove the
+    // exchange in the first place.
+    assert!(
+      m.exchange(
+        "/src/a.jpg",
+        "/src/b.jpg",
+        (222, 3),
+        (111, 4),
+        "sha-A",
+        "sha-B"
+      )
+      .unwrap(),
+      "both rows are there and hold the bytes they are proved on"
+    );
+
+    let at_a = m.get("/src/a.jpg").unwrap().expect("a row at a.jpg");
+    assert_eq!(at_a.sha256.as_deref(), Some("sha-B"));
+    assert_eq!(
+      (at_a.size, at_a.mtime_ns),
+      (222, 3),
+      "the cache key of the file it landed on, or the next run calls this a change"
+    );
+    assert_eq!(
+      at_a.out_path.as_deref(),
+      Some("/out/final/b.jpg"),
+      "and the JPEG those bytes were written for"
+    );
+    assert_eq!(
+      at_a.decision.as_deref(),
+      Some("exclude"),
+      "the answer belongs to the photo, not the name: this is `b.jpg`'s row, \
+       and it brought its own answer with it"
+    );
+    let at_b = m.get("/src/b.jpg").unwrap().expect("a row at b.jpg");
+    assert_eq!(at_b.sha256.as_deref(), Some("sha-A"));
+    assert_eq!((at_b.size, at_b.mtime_ns), (111, 4));
+    assert_eq!(at_b.out_path.as_deref(), Some("/out/final/a.jpg"));
+    assert_eq!(at_b.decision.as_deref(), Some("keep"));
+    // A duplicate's `near_of` names a path, and both paths changed hands: each
+    // link follows the keeper it was written against, in both directions, or the
+    // cluster pass reads two keepers with no file standing for them.
+    assert_eq!(
+      m.get("/src/b-copy.jpg")
+        .unwrap()
+        .expect("the duplicate")
+        .near_of
+        .as_deref(),
+      Some("/src/a.jpg"),
+      "the copy of photo B follows its keeper to `a.jpg`"
+    );
+    assert_eq!(
+      m.get("/src/a-copy.jpg")
+        .unwrap()
+        .expect("the other duplicate")
+        .near_of
+        .as_deref(),
+      Some("/src/b.jpg")
+    );
+
+    let conn = m.conn();
+    let mut stmt = conn
+      .prepare("SELECT src_path FROM photos WHERE src_path LIKE '#%'")
+      .unwrap();
+    let scratch: Vec<String> = stmt
+      .query_map([], |r| r.get(0))
+      .unwrap()
+      .filter_map(|r| r.ok())
+      .collect();
+    assert!(
+      scratch.is_empty(),
+      "the third name an exchange parks a row behind is unwritten: {scratch:?}"
+    );
+  }
+
+  /// Half an exchange is refused, and the rows that *were* there are untouched.
+  ///
+  /// The pair is the proof: with only one row holding up its end, "these two files
+  /// traded places" is a story about one file, and writing it down would leave the
+  /// other row pointing at a photo that is not its own.
+  #[test]
+  fn an_exchange_needs_both_rows() {
+    let m = mem();
+    let mut a = rec("/src/a.jpg", Status::Placed);
+    a.sha256 = Some("sha-A".into());
+    m.upsert(&a).unwrap();
+
+    assert!(
+      !m.exchange(
+        "/src/a.jpg",
+        "/src/gone.jpg",
+        (5, 6),
+        (7, 8),
+        "sha-A",
+        "sha-B"
+      )
+      .unwrap(),
+      "one row is not a pair"
+    );
+    let still =
+      m.get("/src/a.jpg").unwrap().expect("the row, left alone");
+    assert_eq!((still.size, still.mtime_ns), (100, 42));
+    assert_eq!(still.sha256.as_deref(), Some("sha-A"));
+  }
+
+  /// A retired row traded back into a library that has its source again comes with
+  /// the pair, for the reason [`Manifest::relocate`] gives: `gone` is a claim about
+  /// the source being away, and a file standing here with its bytes answers that.
+  #[test]
+  fn an_exchange_retires_the_retirement() {
+    let m = mem();
+    let mut retired = rec("/src/a.jpg", Status::Gone);
+    retired.sha256 = Some("sha-A".into());
+    retired.out_path = Some("/out/final/a.jpg".into());
+    m.upsert(&retired).unwrap();
+    let mut standing = rec("/src/b.jpg", Status::Placed);
+    standing.sha256 = Some("sha-B".into());
+    m.upsert(&standing).unwrap();
+
+    assert!(m
+      .exchange(
+        "/src/a.jpg",
+        "/src/b.jpg",
+        (1, 2),
+        (3, 4),
+        "sha-A",
+        "sha-B"
+      )
+      .unwrap());
+    assert_eq!(
+      m.get("/src/b.jpg").unwrap().unwrap().status,
+      Status::Placed,
+      "the retired row followed its bytes to `b.jpg` and cannot still be gone"
+    );
+  }
+
+  /// The exchange re-checks the bytes it was proved on, so a pair cannot be traded
+  /// twice.
+  ///
+  /// Two workers on one swapped pair each read the same two rows and each hashed the
+  /// file over the way, so each arrives at the same proof and both ask for the same
+  /// trade. Taken twice that is no trade at all — the rows land back where they
+  /// started, one step behind two JPEGs that have already been re-titled to name the
+  /// other source, which is the disagreement this whole rule exists to close. So the
+  /// guard is the hashes as well as the paths, and the second caller is turned away by
+  /// a row that now carries the *other* photo's hash under its name.
+  ///
+  /// This is the state a second worker is left in, and it is worth naming plainly:
+  /// `false` here does not mean "no pair". It means "not this pair, not now", and the
+  /// caller tells the two apart by reading its own row again rather than by being told
+  /// — which is the reading it started from anyway.
+  #[test]
+  fn an_already_traded_pair_is_not_traded_again() {
+    let m = mem();
+    for (path, sha, out) in [
+      ("/src/a.jpg", "sha-A", "/out/final/a.jpg"),
+      ("/src/b.jpg", "sha-B", "/out/final/b.jpg"),
+    ] {
+      let mut r = rec(path, Status::Placed);
+      r.sha256 = Some(sha.into());
+      r.out_path = Some(out.into());
+      m.upsert(&r).unwrap();
+    }
+
+    assert!(
+      m.exchange(
+        "/src/a.jpg",
+        "/src/b.jpg",
+        (222, 3),
+        (111, 4),
+        "sha-A",
+        "sha-B"
+      )
+      .unwrap(),
+      "the first trade is taken"
+    );
+    assert!(
+      !m
+        .exchange(
+          "/src/a.jpg",
+          "/src/b.jpg",
+          (111, 4),
+          (222, 3),
+          "sha-A",
+          "sha-B"
+        )
+        .unwrap(),
+      "the same trade asked of the rows that already made it is refused: each \
+       name is now keyed by the other photo's hash"
+    );
+
+    // Refused means *nothing moved*, not half a move: the first trade stands
+    // exactly as it was, and a row left behind a scratch name would be the
+    // version of this bug that takes a library a rebuild to notice. Each row took
+    // the cache key of the file it landed on, so the photo whose 222-byte file sits
+    // at `a.jpg` is keyed there with 222 — and the refused second trade left that
+    // alone rather than trading the numbers back too.
+    for (path, sha) in
+      [("/src/a.jpg", "sha-B"), ("/src/b.jpg", "sha-A")]
+    {
+      let r = m.get(path).unwrap().expect("the traded row");
+      assert_eq!(r.sha256.as_deref(), Some(sha), "{path}");
+    }
+    assert_eq!(m.get("/src/a.jpg").unwrap().unwrap().size, 222);
+    assert_eq!(m.get("/src/b.jpg").unwrap().unwrap().size, 111);
+  }
+
+  /// A row that records no hash is no part of a pair, and an exchange naming one is
+  /// refused rather than taken on the strength of the other half.
+  ///
+  /// The hash is the entire proof — "the bytes standing over there are the ones this
+  /// row's JPEG was written from" — so a row with nothing recorded cannot take part
+  /// in it, which is the same reason [`Manifest::rows_for_sha`] leaves those rows out
+  /// of the question. A caller that reaches this method already checked; the guard is
+  /// what stops a row that changed its mind in between.
+  #[test]
+  fn an_unhashed_row_is_no_half_of_a_pair() {
+    let m = mem();
+    let mut blank = rec("/src/a.jpg", Status::Placed);
+    blank.out_path = Some("/out/final/a.jpg".into());
+    let mut hashed = rec("/src/b.jpg", Status::Placed);
+    hashed.sha256 = Some("sha-B".into());
+    hashed.out_path = Some("/out/final/b.jpg".into());
+    for r in [&blank, &hashed] {
+      m.upsert(r).unwrap();
+    }
+
+    assert!(
+      !m.exchange(
+        "/src/a.jpg",
+        "/src/b.jpg",
+        (1, 2),
+        (3, 4),
+        "",
+        "sha-B"
+      )
+      .unwrap(),
+      "one provable half is still half a swap"
+    );
+    assert_eq!(
+      m.get("/src/a.jpg").unwrap().unwrap().src_path,
+      "/src/a.jpg",
+      "and nothing moved"
+    );
+  }
+
+  /// A JPEG another row still points at is not ours to delete, however stale our
+  /// own claim on it has become.
+  #[test]
+  fn a_claimed_output_is_still_claimed() {
+    let m = mem();
+    let mut a = rec("/src/a.jpg", Status::Placed);
+    a.out_path = Some("/out/final/a.jpg".into());
+    let mut b = rec("/src/b.jpg", Status::Error);
+    b.out_path = Some("/out/final/a.jpg".into());
+    for r in [&a, &b] {
+      m.upsert(r).unwrap();
+    }
+    assert!(m
+      .output_claimed("/out/final/a.jpg", "/src/a.jpg")
+      .unwrap());
+    assert!(m
+      .output_claimed("/out/final/a.jpg", "/src/b.jpg")
+      .unwrap());
+    assert!(
+      !m.output_claimed("/out/final/c.jpg", "/src/a.jpg").unwrap(),
+      "a path nothing names is not claimed by one of its own"
+    );
+  }
+
   /// Renaming a source renames its row and keeps everything else about the photo:
   /// the hashes, the decision, the output path, and the duplicates that name it.
   ///
@@ -2953,6 +3576,73 @@ mod tests {
     assert_eq!(
       index.sha.get("deadbeef").map(String::as_str),
       Some("/newer/a.jpg")
+    );
+  }
+
+  /// A pair move renames both entries in the index — and only those two.
+  ///
+  /// The index is what files the next copy of these bytes, and both rows just
+  /// changed hands in it, so an entry left on a path the rows have left files a
+  /// third copy against the wrong photo for the rest of this run. And because the
+  /// index answers a hash with the first path that claimed it, a hash some *other*
+  /// source reserved first keeps that claim: an exchange may move its own two
+  /// entries and no others, or it hands one photo's bytes to a row that has nothing
+  /// to do with them.
+  #[test]
+  fn swapping_the_index_follows_both_rows_and_no_further() {
+    let mut index = HashIndex::default();
+    index.sha.insert("sha-a".into(), "/src/a.jpg".to_string());
+    index.sha.insert("sha-b".into(), "/src/b.jpg".to_string());
+    index.near.push((0x1111, "/src/a.jpg".to_string()));
+    index.near.push((0x2222, "/src/b.jpg".to_string()));
+
+    index.swap_paths(
+      "/src/a.jpg",
+      "/src/b.jpg",
+      "sha-a",
+      Some(0x1111),
+      "sha-b",
+      Some(0x2222),
+    );
+    assert_eq!(
+      index.sha.get("sha-a").map(String::as_str),
+      Some("/src/b.jpg"),
+      "the row that left `a.jpg` took its content hash with it"
+    );
+    assert_eq!(
+      index.sha.get("sha-b").map(String::as_str),
+      Some("/src/a.jpg")
+    );
+    assert_eq!(
+      index.near,
+      vec![
+        (0x1111u64, "/src/b.jpg".to_string()),
+        (0x2222u64, "/src/a.jpg".to_string())
+      ],
+      "and both perceptual entries, which two `repoint` calls would have dropped"
+    );
+
+    // The half of the pair a third source claimed first is not handed over.
+    let mut index = HashIndex::default();
+    index.sha.insert("sha-a".into(), "/src/c.jpg".to_string());
+    index.sha.insert("sha-b".into(), "/src/b.jpg".to_string());
+    index.swap_paths(
+      "/src/a.jpg",
+      "/src/b.jpg",
+      "sha-a",
+      None,
+      "sha-b",
+      None,
+    );
+    assert_eq!(
+      index.sha.get("sha-a").map(String::as_str),
+      Some("/src/c.jpg"),
+      "a copy of those bytes is still filed against the row that claimed them"
+    );
+    assert_eq!(
+      index.sha.get("sha-b").map(String::as_str),
+      Some("/src/a.jpg"),
+      "while the half nobody else had claimed still moves"
     );
   }
 }

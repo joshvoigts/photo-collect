@@ -85,6 +85,8 @@ One keeper it does not leave cheaper than it found: a row holding *no* answers a
 
 The manifest lives at `$XDG_STATE_HOME/photo-collect/db.sqlite3`. It keys each source by `(path, size, mtime)`, so a re-run only processes what is new or changed, and a killed run resumes where it stopped — a `.part` file left behind by the kill is cleared by the next run. A run also proves both output folders can be written before it asks the model about anything, so a share mounted read-only costs you a sentence at the start rather than thirty thousand decisions. A source tree that has been renamed, remounted, or restored from backup follows its rows instead of being re-ingested ([the cascade](docs/design.md#why-re-running-is-cheap-the-cache-key-and-the-cascade)) — and a run says which of its three cases each queued photo falls under before it starts, [below](#what-a-run-says-while-it-works), so "cheap instead of re-ingested" is a printed number rather than a promise.
 
+One move it makes that no single rename could: two sources that trade places, where each file now sits on the path the other's row is keyed by. Neither row can follow its bytes alone — every path is occupied — but the pair is provable by content hash, so both rows move together, both JPEGs stay exactly where they are, and nothing is re-encoded or asked. What the hashes *cannot* explain is refused instead: a photo whose file has become a copy of something else keeps its JPEG, its answer and its row, and says `two files disagree about that name` in the run and in `stats` until it is sorted out. Either way your source tree is untouched, because this tool reads sources and writes only the two folders.
+
 ## What a run says while it works
 
 `ingest` names its folders before it reads a single thing, so the question "did this start, and is it pointed where I meant" is answered in the first second:
@@ -162,8 +164,9 @@ stopped: 8 photos in a row got no answer from the decision model, so the other 3
 `stats` reads the same library back out:
 
 ```
-status:   placed=33480  dup_exact=1204  dup_near=611  excluded=9021  error=3
-decision: keep=33480  exclude=9021
+status:   dup_exact=1204  dup_near=611  error=3  excluded=9021  gone=37  placed=33480
+          37 of the retired ones still name a JPEG, which `placed:`, `occasions` and `grep` do not count
+decision: exclude=9021  keep=33517
 categories: portrait=8123  occasion=951  nature=4402
 excluded: blur sensitive document screenshot
 near-duplicate flagged: 611
@@ -177,6 +180,8 @@ identity: plain (what the next run writes; files already stamped keep their own 
 ```
 
 Nothing lists photos waiting on you, because nothing is: the pile you would work through is `exclude/`, and every file in it carries the probabilities that put it there. A failure is the one thing with no file to look at, so `stats` prints it with the reason the row recorded — and the original is always one `open` away. (The exception is a run that could not reach the model over a photo an earlier run had already placed: the photo keeps its JPEG, so `rebuild --dry-run` reports it as `unfiled` — the file says keeper, the row says unfinished — and the next `ingest` squares the two, because a failed row is asked again on every run.)
+
+A retired row is the other place `ls` and the numbers part. `gone` says only that the *source* left, so the row goes on naming the JPEG an earlier run stamped — a file a file manager shows you in `final/`, while the byte totals, `occasions` and `grep`, all of which read the row, pass it by. That is what the indented line under `status:` in the sample above counts: retired rows still naming a JPEG, as a number rather than a listing, because a library with a drive unplugged has one of these per photo. It is also why `decision:` in that sample reads 33517 keepers against a `placed:` line 37 short of it: a retired photo keeps the answer it earned, so the two lines count the same keepers with different questions. The count reads the rows rather than the folder, which is what keeps `stats` a command that opens no photo — and so a retired row whose JPEG you deleted by hand afterwards is still counted.
 
 ## Auditing
 
