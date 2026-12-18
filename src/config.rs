@@ -680,7 +680,7 @@ mod tests {
             [describe]
             enabled = true
             url = "http://host:8081"
-            name = "lfm2-vl-1p6b"
+            name = "lfm-vl"
             workers = 2
             max_tokens = 8192
             "#,
@@ -704,7 +704,7 @@ mod tests {
     assert!(c.occasions.name);
     assert!(c.describe.enabled, "the switch is a config key");
     assert_eq!(c.describe.url.unwrap(), "http://host:8081");
-    assert_eq!(c.describe.name, "lfm2-vl-1p6b");
+    assert_eq!(c.describe.name, "lfm-vl");
     assert_eq!(c.describe.workers, 2);
     assert_eq!(c.describe.max_tokens, 8192);
   }

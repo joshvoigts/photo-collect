@@ -295,7 +295,7 @@ Two server-side details are worth confirming before a long run, because if eithe
 Captions need a generative model, which d1-2B is not. It is a second `llama-server` process, so it needs a port the first one is not holding:
 
 ```sh
-llama-server -hf LiquidAI/LFM2.5-VL-1.6B-GGUF:Q4_0 -c 4096 --port 8383 --jinja
+llama-server -hf LiquidAI/LFM3-VL-2B-GGUF:Q4_0 -c 16384 --port 8383 --jinja
 ```
 
 `[describe].url` is a separate key rather than a default from `[model].url`, because pointing it at the deciding model would fail every photo in a way that looks like a broken server. If you do get that pairing wrong, the caption pass notices — it stops after eight failures with nothing succeeded, rather than spending the afternoon failing thirty thousand times. Aimed straight at a server holding only d1-2B, that mistake answers 501 and the server says so in its own words. The quieter version is a router serving both models, which answers 200 with an empty completion; the per-photo line above the stop then reads the numbers out of the reply. `completion=0 finish_reason=length` is no room left in `-c`. An empty `content` beside a full `reasoning_content` is a model that ran out inside its own thinking. `completion=0 finish_reason=stop` from a model answering under a name you did not ask for is a checkpoint that cannot write. `curl http://127.0.0.1:8383/v1/models` prints what is behind the address, and `architecture.output_modalities` is the field to read: `["text"]` writes, `["decisions"]` does not.

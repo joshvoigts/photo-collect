@@ -998,9 +998,10 @@ mod tests {
     );
     assert!(
       DEFAULT_MAX_TOKENS <= 4_096,
-      "a fuse this side of the `-c` the README suggests: past it, one stuck \
-       generation costs minutes of a shared inference slot, and a read timeout \
-       costs a transport retry of the identical bytes on top"
+      "a fuse this side of patience: past it, one stuck generation costs \
+       minutes of a shared inference slot, and a read timeout costs a \
+       transport retry of the identical bytes on top. The ceiling's rival is \
+       the wall clock, not the server's `-c`, which is far above both"
     );
   }
 
