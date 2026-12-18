@@ -20,21 +20,64 @@ use std::time::{Duration, Instant};
 /// How long a pass may go without saying it is still going.
 const PACE: Duration = Duration::from_secs(5);
 
-/// Elapsed time: `0.4s`, `12s`, `3m41s`.
+/// Elapsed time: `0.4s`, `12s`, `3m41s`, `23h05m`.
 ///
 /// Shared rather than private to this module because the passes that do not own a
 /// `Beat` — the caption pool counts its own queue and prints its own counts — have
 /// the same thing to say about time, and two spellings of it in one run's output
 /// reads as two different quantities.
+///
+/// The hour shape is here for the passes that run overnight, and it changes one
+/// reading that used to be minutes-only: 3725 seconds says `1h02m` rather than
+/// `62m05m`, which is the difference between a number you can place and one you have
+/// to work out.
 pub(crate) fn elapsed(d: Duration) -> String {
   let secs = d.as_secs();
   if secs < 10 {
     format!("{:.1}s", d.as_secs_f64())
   } else if secs < 60 {
     format!("{secs}s")
-  } else {
+  } else if secs < 3600 {
     format!("{}m{:02}s", secs / 60, secs % 60)
+  } else {
+    format!("{}h{:02}m", secs / 3600, secs % 3600 / 60)
   }
+}
+
+/// The parenthesis a count-and-clock line ends with: how long it has been going, and
+/// — while there is anything left to do — what one thing has been costing and how long
+/// the rest will take at that cost. `(1m04s)` at the end of a queue,
+/// `(1m04s · 2.6s each · ~23h38m left)` in the middle of one.
+///
+/// Owned by this module rather than spelled at each call site for the same reason the
+/// durations are: the two generation passes count different things — keepers,
+/// sessions — and a forecast they disagreed about would be read as one of them being
+/// wrong.
+///
+/// Both numbers come out of one mean over the work already done, which is why the
+/// estimate carries a tilde. It is a forecast, not a countdown: a caption backfill
+/// starts on whichever end of the library the queue holds, those photos are not a
+/// sample of the whole, and `workers` threads finishing unevenly move the mean more
+/// than any single slow photo does. The first lines are the least true ones.
+pub(crate) fn clock(
+  spent: Duration,
+  done: usize,
+  total: usize,
+) -> String {
+  let left = total.saturating_sub(done);
+  if done == 0 || left == 0 {
+    return format!("({})", elapsed(spent));
+  }
+  let each = spent.as_secs_f64() / done as f64;
+  format!(
+    "({} · {} each · ~{} left)",
+    elapsed(spent),
+    elapsed(Duration::from_secs_f64(each)),
+    // In seconds, not `each * left`, which is a `Duration` multiplication and
+    // panics on overflow — and 40 billion keepers is not worth a panic in a log
+    // line over a float's range being larger than a `u32`'s.
+    elapsed(Duration::from_secs_f64(each * left as f64))
+  )
 }
 
 /// A pass's heartbeat, shared by every thread of it.
@@ -181,7 +224,29 @@ mod tests {
     assert_eq!(elapsed(Duration::from_secs(59)), "59s");
     assert_eq!(elapsed(Duration::from_secs(60)), "1m00s");
     assert_eq!(elapsed(Duration::from_secs(241)), "4m01s");
-    assert_eq!(elapsed(Duration::from_secs(3725)), "62m05s");
+    assert_eq!(elapsed(Duration::from_secs(3599)), "59m59s");
+    assert_eq!(elapsed(Duration::from_secs(3600)), "1h00m");
+    assert_eq!(elapsed(Duration::from_secs(3725)), "1h02m");
+  }
+
+  /// A count-and-clock line in the middle of a queue says what one thing costs and
+  /// when the queue runs out; at the end of one there is no rest to forecast, so it
+  /// says neither. The two shapes are the difference between a line an operator can
+  /// plan against and one that reads as a bug.
+  #[test]
+  fn a_clock_forecasts_while_there_is_a_queue_left() {
+    // 25 keepers in 64s, of 33274: 2.6s each, 33249 to go.
+    assert_eq!(
+      clock(Duration::from_secs(64), 25, 33274),
+      "(1m04s · 2.6s each · ~23h38m left)"
+    );
+    assert_eq!(
+      clock(Duration::from_secs(64), 33274, 33274),
+      "(1m04s)"
+    );
+    // A total nobody filled in — a pass with nothing to forecast — is the same
+    // shape as the last line, not a division by zero.
+    assert_eq!(clock(Duration::from_secs(4), 0, 0), "(4.0s)");
   }
 
   /// The sentence, in each of the shapes the README shows. These lines are the whole

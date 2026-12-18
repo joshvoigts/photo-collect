@@ -10,7 +10,7 @@
 use crate::config::Describe;
 use crate::manifest::{CaptionCounts, Manifest};
 use crate::model::{ask, Prompt, Writer};
-use crate::progress::elapsed;
+use crate::progress::clock;
 use crate::provenance;
 use anyhow::{bail, Context, Result};
 use std::collections::VecDeque;
@@ -439,10 +439,10 @@ struct Drained {
 /// shape is assertable the way [`crate::progress::Beat::line`] is: stdout is a poor
 /// place to discover that the counts and the clock came out in the wrong order.
 ///
-/// The clock is the pass's, not the last photo's. What it is read against is the
-/// count beside it, and 25 keepers in 1m04s is both the rate and the ETA; a
-/// per-photo number would be the more interesting thing to print and the less
-/// useful one, since a pool of `workers` threads is never working on one photo.
+/// The clock, the rate and the forecast are the pass's own and averaged across
+/// `workers` threads, which is the number that predicts when this finishes. A
+/// per-photo timing would be the more interesting thing to print and the less useful
+/// one, since a pool of threads is never working on one photo.
 fn progress_line(
   n: usize,
   total: usize,
@@ -451,8 +451,8 @@ fn progress_line(
   spent: Duration,
 ) -> String {
   format!(
-    "[{n}/{total}] described={described} failed={failed} ({})",
-    elapsed(spent)
+    "[{n}/{total}] described={described} failed={failed} {}",
+    clock(spent, n, total)
   )
 }
 
@@ -1129,18 +1129,24 @@ mod tests {
     assert!(line.contains("3402 files already said it"), "{line}");
   }
 
-  /// The pool's line, in both shapes the clock takes. The counts are the pool's own
-  /// and the parenthesis is everyone else's, so the two meeting in one string is
-  /// worth asserting somewhere other than a terminal.
+  /// The pool's counts, and the clock and forecast every other pass uses. The last
+  /// line of a queue has no rest to forecast, and that is the one shape change it
+  /// makes.
   #[test]
   fn a_progress_line_counts_and_clocks() {
     assert_eq!(
       progress_line(25, 33274, 25, 0, Duration::from_secs(64)),
-      "[25/33274] described=25 failed=0 (1m04s)"
+      "[25/33274] described=25 failed=0 (1m04s · 2.6s each · ~23h38m left)"
     );
     assert_eq!(
-      progress_line(3, 9, 2, 1, Duration::from_millis(420)),
-      "[3/9] described=2 failed=1 (0.4s)"
+      progress_line(
+        33274,
+        33274,
+        33000,
+        274,
+        Duration::from_secs(64)
+      ),
+      "[33274/33274] described=33000 failed=274 (1m04s)"
     );
   }
 

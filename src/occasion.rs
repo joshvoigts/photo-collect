@@ -18,7 +18,7 @@ use crate::describe;
 use crate::manifest::{Manifest, Session, SessionText};
 use crate::model::{ask, Prompt, Writer};
 use crate::naming;
-use crate::progress::elapsed;
+use crate::progress::clock;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -496,10 +496,10 @@ fn ask_each(
     }
     if total > 10 && (n.is_multiple_of(10) || n == total) {
       println!(
-        "[{n}/{total}] named={} failed={} ({})",
+        "[{n}/{total}] named={} failed={} {}",
         out.named,
         out.failed,
-        elapsed(started.elapsed())
+        clock(started.elapsed(), n, total)
       );
     }
   }
