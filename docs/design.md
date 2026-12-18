@@ -279,7 +279,11 @@ One request's worth of text per session, no images: the session's dominant categ
 
 ### Why a name is only saved when it is a name
 
-Having a label is what takes a session off the queue, so storing the wrong thing retires the afternoon from every later pass. Three replies are refused rather than written: a model that wrote `NAME:` and then nothing (`Sure!` is not an afternoon's name), a model that declined (`none`, `N/A`, `none visible.` — the same list `photos.landmark` uses for the same reason), and a reply with no label in it at all. Each is counted as a failure and asked again next run, which is the same shape a failed caption is.
+Having a label is what takes a session off the queue, so storing the wrong thing retires the afternoon from every later pass. Four replies are refused rather than written: a model that wrote `NAME:` and then nothing (`Sure!` is not an afternoon's name), a model that declined (`none`, `N/A`, `none visible.` — the same list `photos.landmark` uses for the same reason), a reply with no label in it at all, and a label too long to be a label.
+
+A refused answer is not dropped quietly: it goes back with the model's own reply attached and one line saying what was wrong with it, because both writer passes are greedy and a second request that repeats the first gets the first answer back. Two asks is the whole policy, and what is left is counted as a failure and asked again next run — the same shape a failed caption is, and the same recovery. Which is why nothing is trimmed to fit: a stored `birthday party in the…` is a label no later run would ever revisit, because having a name is the thing that leaves the queue.
+
+That last argument reaches past this pass, and is the reason a fifth refusal lives one layer down rather than here. A reply the *server* cut off at its ceiling arrives with words in it and reads as an answer — `parse_label` cannot tell a six-word label from six words that stopped where the context did — so the transport refuses anything that came back with `finish_reason: length` before any parser sees it. The same rule keeps a truncated `alt` out of a JPEG, where it would be read aloud to somebody who cannot see the photo.
 
 The known cost of sharing that decline rule: a label that *begins* with the word — `none of the above, just dinner` — reads as a decline, so it is counted rather than stored, and writing the word yourself (the `UPDATE` in the README's [Occasions](../README.md#occasions) section) files it in one go.
 

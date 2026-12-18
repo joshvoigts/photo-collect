@@ -259,6 +259,9 @@ name = false                              # label each session, from its own pho
 # url = "http://192.0.2.50:8080"        # deliberately not defaulted from [model].url
 # name = "lfm-vl"
 # workers = 4                             # match this to llama-server's --parallel
+# max_tokens = 2048                       # the ceiling on one generation, sent as `max_tokens`. A fuse
+                                          # on a runaway decoder, not a budget for an answer; keep it
+                                          # under the -c the server runs with
 ```
 
 Notes worth reading once:
@@ -289,13 +292,19 @@ Calibrate before trusting the defaults: the model ships calibrated in general, n
 
 Two server-side details are worth confirming before a long run, because if either is wrong it fails *every* photo rather than a few: `/v1/systemone` reads label probabilities, so llama-server may need `--logprobs-mode raw_logprobs`; and every request sends `"state": null` with the image as the whole state, which some checkpoints reject. The cheap test is an `ingest` over a handful of photos — a server that has this wrong fails all of them, and the summary line says so in seconds.
 
-Captions need a generative model, which d1-2B is not:
+Captions need a generative model, which d1-2B is not. It is a second `llama-server` process, so it needs a port the first one is not holding:
 
 ```sh
-llama-server -hf LiquidAI/LFM2.5-VL-1.6B-GGUF:Q4_0 -c 4096 --port 8080 --jinja
+llama-server -hf LiquidAI/LFM2.5-VL-1.6B-GGUF:Q4_0 -c 4096 --port 8383 --jinja
 ```
 
-`[describe].url` is a separate key rather than a default from `[model].url`, because pointing it at the deciding model would fail every photo in a way that looks like a broken server. If you do get that pairing wrong, the caption pass notices — it stops after eight failures with nothing succeeded, rather than spending the afternoon failing thirty thousand times.
+`[describe].url` is a separate key rather than a default from `[model].url`, because pointing it at the deciding model would fail every photo in a way that looks like a broken server. If you do get that pairing wrong, the caption pass notices — it stops after eight failures with nothing succeeded, rather than spending the afternoon failing thirty thousand times. Aimed straight at a server holding only d1-2B, that mistake answers 501 and the server says so in its own words. The quieter version is a router serving both models, which answers 200 with an empty completion; the per-photo line above the stop then reads the numbers out of the reply. `completion=0 finish_reason=length` is no room left in `-c`. An empty `content` beside a full `reasoning_content` is a model that ran out inside its own thinking. `completion=0 finish_reason=stop` from a model answering under a name you did not ask for is a checkpoint that cannot write. `curl http://127.0.0.1:8383/v1/models` prints what is behind the address, and `architecture.output_modalities` is the field to read: `["text"]` writes, `["decisions"]` does not.
+
+**`max_tokens` is a fuse, not a budget.** `[describe].max_tokens` — 2048 unless the file says otherwise — caps one generation. The ceiling used to be sized for the answer, 128 tokens for a 15-to-25-word caption, and a thinking model spends its budget *before* it answers, so the generation stopped mid-thought and every keeper came back with an empty caption at HTTP 200. A ceiling that small is a second prompt nobody wrote. What a ceiling is actually for is a decoder in a repetition loop, which otherwise runs until the server's context is gone while every other worker waits behind it; 2048 stops that in seconds and still leaves a thinking model room to think. Keep it under the `-c` the server was started with, because an answer that reaches either number stopped mid-sentence — and a stopped answer is refused rather than stored. Half a sentence is what a screen reader reads aloud, and a half a *label* is worse than that: having a name is what takes a session off the naming queue, so a truncated one is the single outcome no later run would ever revisit.
+
+The other length rules live where the length is understood, since a byte ceiling cannot tell a runaway from a thinker. A caption over 40 words, or a session label over 60 characters, is refused and sent back to the model as a transcript — your ask, its own answer, and one line naming the rule it broke — and a second refusal is a counted failure that leaves the row's `alt` NULL, or the session unnamed, for the next run. The retry has to change what the model is shown: both writer passes are greedy, so repeating the request earns the same answer back. A landmark claim over six words is the exception, and the mildest one — the claim is dropped and the caption beside it kept, because a description is worth more than a guess about a place.
+
+Cost is still the thing to measure before a long run, and it is not where it looks. A caption request is mostly *reading*: a couple of thousand prompt tokens for the photograph against a few dozen for the sentence, so a keeper that thinks for 400 tokens costs a fraction more in tokens and a great deal more in seconds. Seconds are what a pass over thirty thousand keepers is measured in, and one inference slot serves them one at a time. `photo-collect ingest --dry-run` counts what is owed before anything is asked; if the answer is too slow rather than too dear, turn reasoning off on the server.
 
 Why sixteen independent questions rather than one multiple choice, and why exclusion is a configured list rather than a keeper score: [docs/design.md](docs/design.md#the-decision-model).
 

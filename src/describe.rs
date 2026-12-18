@@ -9,9 +9,9 @@
 
 use crate::config::Describe;
 use crate::manifest::{CaptionCounts, Manifest};
-use crate::model::{Prompt, Writer};
+use crate::model::{ask, Prompt, Writer};
 use crate::provenance;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -47,6 +47,58 @@ pub const PROMPT: &str = concat!(
   "LANDMARK: <one recognisable landmark in the frame, or none>",
 );
 
+/// The shape restated, because both refusals end the same way: a model shown only
+/// a complaint fixes the complaint and leaves the format broken.
+const SHAPE: &str = concat!(
+  "Reply with exactly two lines and no other text:\n",
+  "ALT: <one or two sentences, 15 to 25 words>\n",
+  "LANDMARK: <one recognisable landmark in the frame, or none>",
+);
+
+/// Sent back to a model whose caption ran on.
+///
+/// Length is a rule of this file's, not the transport's: the request's own ceiling
+/// is a fuse sized for a runaway rather than for the answer
+/// ([`crate::config::Describe::max_tokens`]), because a thinking model spends its
+/// budget before it answers. So "too long" is a fact about the caption, decided
+/// here, and not something a byte count in a request can tell anybody.
+///
+/// The shape is a `const` shared by both refusals rather than a copy in each, so
+/// neither can drift from [`PROMPT`] above them.
+fn too_long() -> String {
+  refused("Your caption is too long.")
+}
+
+/// Sent back to a model that answered in prose, or not at all.
+fn not_a_caption() -> String {
+  refused("That is not a caption.")
+}
+
+/// The rule that broke, with the shape restated under it.
+///
+/// Both refusals end with the same three lines, and `SHAPE` is one const rather
+/// than a copy in each so the two cannot drift from the prompt above them.
+fn refused(why: &str) -> String {
+  format!("{why}\n{SHAPE}")
+}
+
+/// Ceiling on a caption, in words. The prompt asks for 15 to 25; this is the point
+/// where "the model went on" is a fact rather than a quibble about style.
+///
+/// Alt text is read aloud, so length is an accessibility problem and not only a
+/// tidy-data one. Over it the reply goes back to the model ([`crate::model::ask`])
+/// rather than being cut short: half a sentence is what a screen reader would get,
+/// and a refusal leaves `alt` NULL, so the next run asks again.
+const MAX_ALT_WORDS: usize = 40;
+
+/// Ceiling on a landmark claim. Three words is the ask and six is the leash.
+///
+/// Longer means the model is writing *about* the place — "this appears to be the
+/// Golden Gate Bridge, which is in San Francisco" — and a paragraph in a column
+/// called `landmark` reads as something the tool knows. The parser's standing rule
+/// applies: keep the description, drop the claim.
+const MAX_LANDMARK_WORDS: usize = 6;
+
 /// One generated caption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caption {
@@ -57,32 +109,32 @@ pub struct Caption {
   pub landmark: Option<String>,
 }
 
-/// Ask the writer about one JPEG. One request, two lines back.
+/// Read one reply as a caption, or say which rule it broke — and that sentence is
+/// what goes back to the model with its own answer attached.
+///
+/// Only the caption's length is a refusal here. A landmark claim that ran on is
+/// dropped inside `parse` and the reply stands: the description beside it is worth
+/// more than the claim, and asking the model again over a field nobody reads as a
+/// fact would cost a second generation to recover nothing.
+fn read(reply: &str) -> Result<Caption, String> {
+  let shot = parse(reply).ok_or_else(not_a_caption)?;
+  if shot.alt.split_whitespace().count() > MAX_ALT_WORDS {
+    return Err(too_long());
+  }
+  Ok(shot)
+}
+
+/// Ask the writer about one JPEG: two lines back, or one more ask over the first
+/// answer if what came back is not two usable lines.
 ///
 /// All of what is left here is the two halves of one sentence: the prompt that
 /// asks for them, and the parser that reads them out of whatever shape the reply
-/// arrived in. The request, the retries, and the stripping of provenance that makes
+/// arrived in. The request, the retry, and the stripping of provenance that makes
 /// the prompt safe to send at all are [`crate::model`]'s — which is the same
 /// division [`crate::occasion`] uses, and for the same reason: the interesting
 /// thing about a caption is what it claims, not how it was posted.
 pub fn caption(writer: &dyn Writer, jpeg: &[u8]) -> Result<Caption> {
-  let reply = writer.say(&Prompt::image(PROMPT, jpeg)?)?;
-  parse(&reply).ok_or_else(|| {
-    anyhow!(
-      "the model returned no description: {}",
-      brief_text(&reply)
-    )
-  })
-}
-
-/// A reply quoted into an error message shortened rather than in full, so one
-/// bad photo does not write a paragraph to stderr.
-pub(crate) fn brief_text(text: &str) -> String {
-  let mut shown: String = text.chars().take(200).collect();
-  if shown.chars().count() < text.chars().count() {
-    shown.push('…');
-  }
-  shown
+  ask(writer, "description", &Prompt::image(PROMPT, jpeg)?, read)
 }
 
 /// Which field a line opens, if any.
@@ -166,6 +218,12 @@ fn parse(reply: &str) -> Option<Caption> {
   let alt = clean(&alt.join(" "))?;
   let landmark = landmark
     .and_then(clean)
+    // A claim the length of a sentence is the model talking *about* a place
+    // rather than naming one, and a paragraph sitting in a column called
+    // `landmark` reads like something the tool knows.
+    .filter(|claim| {
+      claim.split_whitespace().count() <= MAX_LANDMARK_WORDS
+    })
     // `none` and its spellings are NULL, so "looked, no claim" and "never
     // looked" stay one value.
     .filter(|claim| !no_claim(claim));
@@ -827,6 +885,52 @@ mod tests {
     assert_eq!(shot.landmark, None);
   }
 
+  /// A paragraph is not alt text: a screen reader reads it aloud, and the prompt
+  /// asked for one or two sentences. The request's own ceiling cannot enforce
+  /// that — it is a fuse for a runaway, not a budget for an answer
+  /// ([`crate::config::Describe::max_tokens`]), and a 60-word reply sits well
+  /// inside it — so the parser is what enforces it, and it refuses rather than
+  /// truncates, which sends the answer back to the model instead of storing half
+  /// of one.
+  #[test]
+  fn a_caption_that_runs_on_is_refused_rather_than_stored() {
+    let rambling =
+      format!("ALT: {}\nLANDMARK: none", "a woman ".repeat(60));
+    let why = read(&rambling).unwrap_err();
+    assert!(why.contains("too long"), "{why}");
+    assert!(
+      why.contains("ALT:"),
+      "a refusal that only complains leaves the format broken: {why}"
+    );
+    // Twice the ask and still inside the leash: 40 words is where "the model
+    // went on" stops being a quibble, and a 26-word caption is nobody's problem.
+    let long_but_usable = format!(
+      "ALT: {}\nLANDMARK: none",
+      "word ".repeat(MAX_ALT_WORDS)
+    );
+    assert!(read(&long_but_usable).is_ok());
+    // And a reply with nothing in it is refused with a different sentence, so
+    // the model is told which of its two mistakes it made.
+    let why = read("").unwrap_err();
+    assert!(why.contains("not a caption"), "{why}");
+    assert!(!why.contains("too long"), "{why}");
+  }
+
+  /// A landmark that runs to a sentence is the model talking *about* a place
+  /// rather than naming one. The caption beside it is still worth having, so this
+  /// drops the claim rather than refusing the reply.
+  #[test]
+  fn a_landmark_claim_that_runs_on_is_dropped_and_the_caption_kept() {
+    let shot = parse(
+      "ALT: Two people lean on a railing at dusk.\n\
+       LANDMARK: this appears to be the Golden Gate Bridge, which is in \
+       San Francisco and is very famous",
+    )
+    .unwrap();
+    assert_eq!(shot.landmark, None);
+    assert_eq!(shot.alt, "Two people lean on a railing at dusk.");
+  }
+
   /// A colon in a sentence is not a label, or every caption would be truncated
   /// at its first colon.
   #[test]
@@ -915,15 +1019,6 @@ mod tests {
       parse("ALT: A stone tower leans over a square.").unwrap();
     assert_eq!(shot.alt, "A stone tower leans over a square.");
     assert_eq!(shot.landmark, None);
-  }
-
-  #[test]
-  fn a_reply_is_quoted_short_into_the_error() {
-    let long = "x".repeat(400);
-    let shown = brief_text(&long);
-    assert_eq!(shown.chars().count(), 201);
-    assert!(shown.ends_with('…'));
-    assert_eq!(brief_text("short"), "short");
   }
 
   /// The line the operator reads to decide whether to let the pass run

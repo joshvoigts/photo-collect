@@ -16,9 +16,9 @@
 use crate::config::Occasions;
 use crate::describe;
 use crate::manifest::{Manifest, Session, SessionText};
-use crate::model::{Prompt, Writer};
+use crate::model::{ask, Prompt, Writer};
 use crate::naming;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use std::collections::HashMap;
 
 /// One placed photo as the grouper sees it. Everything is read off the row —
@@ -340,6 +340,31 @@ pub const NAME_PROMPT: &str = concat!(
   "NAME: <the label>",
 );
 
+/// The line restated, because both refusals end the same way: a model shown only
+/// a complaint fixes the complaint and leaves the format broken.
+const SHAPE: &str = concat!(
+  "Reply with exactly one line and no other text:\n",
+  "NAME: <at most 6 words, no full stop>",
+);
+
+/// The rule that broke, with the line restated under it. A refusal that only
+/// complains gets the complaint fixed and the format left broken.
+fn refused(why: &str) -> String {
+  format!("{why}\n{SHAPE}")
+}
+
+/// Sent back to a model whose label ran on — checked in `read_label`, because a
+/// request ceiling is a fuse on a runaway generation and cannot tell one from a
+/// model that thought at length before answering six words.
+fn too_long() -> String {
+  refused("Your label is too long.")
+}
+
+/// Sent back to a model that wrote prose, or a decline, or nothing.
+fn not_a_label() -> String {
+  refused("That is not a label.")
+}
+
 /// How many of a session's captions go into one prompt.
 ///
 /// Twelve is a few hundred words, which is a comfortable share of a small model's
@@ -357,8 +382,8 @@ const LANDMARKS_PER_LABEL: usize = 4;
 /// count is the shape of the afternoon anyway.
 const CATEGORIES_PER_LABEL: usize = 8;
 
-/// A label is a handful of words. What happens to a reply longer than this is in
-/// `parse_label`.
+/// A label is a handful of words. The reply over this is refused and sent back to
+/// the model — see `read_label` and the note in `parse_label`.
 const MAX_LABEL_CHARS: usize = 60;
 
 /// What a naming pass did.
@@ -474,20 +499,25 @@ fn ask_each(
   Ok(out)
 }
 
-/// One ask, one label: the brief in, six usable words out.
+/// One ask, one label: the brief in, six usable words out — or a second ask that
+/// shows the model its own answer and says which rule it broke.
 ///
 /// A reply that says nothing is a failure rather than an empty label, and it is
 /// one here rather than in the transport because *this* is where six words are
 /// what was asked for. A stored nothing would retire the session from every later
 /// pass, since having a name is what the queue asks about.
 fn label_of(writer: &dyn Writer, brief: &str) -> Result<String> {
-  let reply = writer.say(&Prompt::text(brief))?;
-  parse_label(&reply).ok_or_else(|| {
-    anyhow!(
-      "the model returned no label: {}",
-      describe::brief_text(&reply)
-    )
-  })
+  ask(writer, "label", &Prompt::text(brief), read_label)
+}
+
+/// Read one reply as a label, or say which rule it broke — and that sentence is
+/// what goes back to the model with its own answer attached.
+fn read_label(reply: &str) -> Result<String, String> {
+  let label = parse_label(reply).ok_or_else(not_a_label)?;
+  if label.chars().count() > MAX_LABEL_CHARS {
+    return Err(too_long());
+  }
+  Ok(label)
 }
 
 /// Name the sessions the library has no label for, and leave the ones it has.
@@ -678,10 +708,16 @@ fn name_field(line: &str) -> Option<&str> {
 /// model declines in the same ones; storing one would spend the same retirement on
 /// nothing. Failing instead counts it and asks again next run.
 ///
-/// A reply longer than `MAX_LABEL_CHARS` is cut at the last word boundary that
-/// fits rather than kept whole or thrown away: the label is at the front of a
-/// runaway reply, an over-long one is edited by hand either way, and refusing it
-/// would leave the session holding nothing but a failure count.
+/// Length is checked one level up, in `read_label`, and a reply over it is refused
+/// rather than trimmed.
+///
+/// This used to cut at the last word boundary that fit and keep `a birthday party
+/// in the…`, on the theory that an over-long label is edited by hand either way.
+/// That underestimated what a stored label *is*: having one is what takes a
+/// session off the naming queue, so the truncation was the one outcome no later
+/// run would revisit, while a refusal is precisely what a later run fixes — and a
+/// refusal now costs the model one more ask with its own reply in front of it
+/// (`crate::model::ask`) before it costs the session anything.
 fn parse_label(reply: &str) -> Option<String> {
   let mut labelled = None;
   let mut first = None;
@@ -709,24 +745,7 @@ fn parse_label(reply: &str) -> Option<String> {
   .trim_end_matches(['.', '!', ':', '。'])
   .trim()
   .to_string();
-  let mut label = bare;
-  if label.chars().count() > MAX_LABEL_CHARS {
-    let head: String = label.chars().take(MAX_LABEL_CHARS).collect();
-    // A comma is the better cut when there is one — `birthday party, backyard,
-    // twenty` reads as a list rather than as a sentence broken in half — and
-    // `rfind` returns a byte offset, so the slice lands on a boundary.
-    let cut = head
-      .rfind(',')
-      .or_else(|| head.rfind(' '))
-      .unwrap_or(head.len());
-    label = format!(
-      "{}…",
-      head[..cut]
-        .trim_end()
-        .trim_end_matches([',', '.', ':'])
-        .trim_end()
-    );
-  }
+  let label = bare;
   (!label.is_empty() && !describe::no_claim(&label)).then_some(label)
 }
 
@@ -876,6 +895,7 @@ mod tests {
   use super::*;
   use crate::manifest::{Listing, Manifest, Record, Status};
   use crate::model::FakeWriter;
+  use anyhow::anyhow;
   use std::path::Path;
   use std::sync::Mutex;
 
@@ -2107,9 +2127,9 @@ mod tests {
     );
   }
 
-  /// What the model says is not a label yet: the wrapping comes off, the first
-  /// line wins, and an answer that ran on is cut at a word rather than kept or
-  /// thrown away.
+  /// What the model says is not a label yet: the wrapping comes off and the first
+  /// line wins. An answer that ran on is refused outright — see the note in
+  /// `parse_label` about why trimming one was the worse of the two mistakes.
   #[test]
   fn a_label_is_one_line_with_the_wrapping_taken_off() {
     assert_eq!(
@@ -2132,21 +2152,39 @@ mod tests {
         .as_deref(),
       Some("a beach day, ~10 people")
     );
-    // Over the ceiling: cut at the last comma that fits, so a list still reads
-    // as a list rather than as a sentence broken in half.
+    // Over the ceiling: refused, not trimmed. A stored label is kept — having one
+    // is what takes a session off the naming queue — so a cut like `a birthday
+    // party in the…` is a label no later run would ever revisit, while a refusal
+    // is exactly what a later run fixes. `read_label` sends it back to the model
+    // first, and `label_of` asks twice before it gets here.
     let long =
       "a birthday party in the backyard with about twenty people, \
                 including several children and a dog, at sunset";
-    let cut = parse_label(long).unwrap();
-    assert!(cut.chars().count() <= MAX_LABEL_CHARS + 1, "{cut}");
+    let why = read_label(long).unwrap_err();
+    assert!(why.contains("too long"), "{why}");
+    assert!(
+      why.contains("NAME:"),
+      "the refusal restates the line being asked for: {why}"
+    );
+    assert!(
+      read_label(
+        "NAME: a birthday party in the backyard with twenty people, \
+         several children, and a dog"
+      )
+      .is_err(),
+      "the labelled line is not a free pass on length either"
+    );
+    // One inside the leash, and it stands.
     assert_eq!(
-      cut,
-      "a birthday party in the backyard with about twenty people…",
-      "cut at the comma, not mid-word, and marked as cut: {cut}"
+      read_label("a birthday party, backyard, ~20 people").as_deref(),
+      Ok("a birthday party, backyard, ~20 people")
     );
     // Nothing usable, so the session keeps its NULL and the next run asks again.
     assert_eq!(parse_label(""), None);
     assert_eq!(parse_label("   \n\n  "), None);
+    let why = read_label("Sure!\nNAME:").unwrap_err();
+    assert!(why.contains("not a label"), "{why}");
+    assert!(!why.contains("too long"), "{why}");
   }
 
   /// A labelled line is the answer, or there is no answer. The fallback to "the

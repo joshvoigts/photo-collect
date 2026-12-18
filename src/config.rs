@@ -116,6 +116,14 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 # workers = 4                            # concurrent captions. Raise it only to match llama-server's
 #                                         # --parallel: requests past that queue on the server, and a
 #                                         # queued request still counts against the read timeout.
+# max_tokens = 2048                      # the ceiling on one generation — a caption, or a session's
+#                                         # six words — plus whatever a thinking model spends before
+#                                         # it answers. A fuse, not a budget: an answer that reaches it
+#                                         # stopped mid-sentence, and is refused rather than stored.
+#                                         # Raise it when the log says the model ran out while
+#                                         # thinking, and keep it under the -c the server was started
+#                                         # with, since a request that runs past the server's own
+#                                         # context stops there instead.
 "#;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -374,7 +382,36 @@ pub struct Describe {
   /// `[workers].count` — and it is deliberately small, because a request that
   /// is queued on the server still counts against the read timeout.
   pub workers: usize,
+  /// The ceiling sent as the request's `max_tokens`, for both passes that write.
+  ///
+  /// **A fuse, not a budget.** It used to be sized for the answer — 128 tokens
+  /// for a 15-to-25-word caption — and a thinking model spends its budget
+  /// *before* it answers, so the generation stopped mid-thought and every keeper
+  /// came back with an empty `content` at HTTP 200. A ceiling that small is a
+  /// second prompt nobody wrote.
+  ///
+  /// What a fuse is for is the one failure no other guard catches: a greedy
+  /// decoder in a repetition loop, which otherwise runs until the server's
+  /// context is gone, on a slot every other worker is waiting behind. So this
+  /// sits far above anything that could plausibly be a caption — 2048 against a
+  /// 25-word answer, room for a model that thinks first — and far below what one
+  /// loop would burn: at this ceiling a stuck generation costs the shared slot a
+  /// few seconds rather than the minutes it took when the number was 15,000, and
+  /// a read timeout no longer retries the identical runaway three times over.
+  ///
+  /// Length itself is enforced where it is understood — the caption parser's
+  /// word count and the label parser's character count — which refuse a reply
+  /// that ran on without needing this number tuned to the answer. An answer
+  /// that reaches *this* ceiling stopped mid-sentence, and
+  /// [`crate::model`] refuses that at the transport rather than storing it.
+  pub max_tokens: u32,
 }
+
+/// What [`Describe::max_tokens`] is when the config does not say. Owned by
+/// [`crate::config`] because it is a config default; [`crate::model`] reads it
+/// off the assembled client rather than keeping its own number, so the two
+/// cannot drift.
+pub(crate) const DEFAULT_MAX_TOKENS: u32 = 2048;
 
 impl Default for Describe {
   fn default() -> Self {
@@ -383,6 +420,7 @@ impl Default for Describe {
       url: None,
       name: "lfm-vl".into(),
       workers: 4,
+      max_tokens: DEFAULT_MAX_TOKENS,
     }
   }
 }
@@ -513,9 +551,9 @@ impl Config {
     }
     // `[describe].url` being unset is a legitimate state — nothing is described
     // unless `[describe].enabled` is on — so `run` is what refuses that pairing.
-    // What is checked here is the two things that would fail on every single
-    // photo instead: a URL with the wrong scheme, and a worker count that makes
-    // the pass impossible to start.
+    // What is checked here is the things that would fail on every single photo
+    // instead: a URL with the wrong scheme, a worker count that makes the pass
+    // impossible to start, and a generation ceiling that cannot generate.
     let d = &self.describe;
     if let Some(url) = &d.url {
       if !(url.starts_with("http://") || url.starts_with("https://"))
@@ -532,6 +570,17 @@ impl Config {
       bail!(
         "[describe] workers must be between 1 and 64, got {}",
         d.workers
+      );
+    }
+    // Both ends of this one are a whole run wasted rather than one photo: `0`
+    // asks the server for an empty completion, and a million switches the fuse
+    // off, which leaves a greedy repetition loop running until the context is
+    // gone on a slot every other worker is queued behind.
+    if d.max_tokens < 1 || d.max_tokens > 32_768 {
+      bail!(
+        "[describe] max_tokens must be between 1 and 32768, got {}: it is \
+         a fuse on one runaway generation, not a budget",
+        d.max_tokens
       );
     }
     Ok(())
@@ -633,6 +682,7 @@ mod tests {
             url = "http://host:8081"
             name = "lfm2-vl-1p6b"
             workers = 2
+            max_tokens = 8192
             "#,
     )
     .unwrap();
@@ -656,6 +706,7 @@ mod tests {
     assert_eq!(c.describe.url.unwrap(), "http://host:8081");
     assert_eq!(c.describe.name, "lfm2-vl-1p6b");
     assert_eq!(c.describe.workers, 2);
+    assert_eq!(c.describe.max_tokens, 8192);
   }
 
   /// `[describe]` is the one model section that may be absent: a library with no
@@ -671,6 +722,7 @@ mod tests {
     assert_eq!(c.describe.url, None);
     assert_eq!(c.describe.name, "lfm-vl");
     assert_eq!(c.describe.workers, 4);
+    assert_eq!(c.describe.max_tokens, DEFAULT_MAX_TOKENS);
     // An unset url is a library that has never been captioned, so `validate`
     // passes: `run` is what refuses enabled-without-a-writer.
     assert!(c.validate().is_ok());
@@ -679,7 +731,7 @@ mod tests {
     assert!(
       toml::from_str::<Config>("[describe]\nurs = \"x\"").is_err()
     );
-    // The two numbers that would fail on every photo instead of at startup.
+    // The numbers that would fail on every photo instead of at startup.
     assert!(Config {
       describe: Describe {
         url: Some("host:8080".into()),
@@ -698,6 +750,19 @@ mod tests {
     }
     .validate()
     .is_err());
+    // `0` asks for an empty completion and a million switches the fuse off, so
+    // a repetition loop runs a shared inference slot until the context is gone.
+    for absurd in [0u32, 1_000_000] {
+      assert!(Config {
+        describe: Describe {
+          max_tokens: absurd,
+          ..Default::default()
+        },
+        ..Default::default()
+      }
+      .validate()
+      .is_err());
+    }
   }
 
   /// An operator who wants one long occasion a day should be able to say so,
