@@ -18,8 +18,10 @@ use crate::describe;
 use crate::manifest::{Manifest, Session, SessionText};
 use crate::model::{ask, Prompt, Writer};
 use crate::naming;
+use crate::progress::elapsed;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
+use std::time::Instant;
 
 /// One placed photo as the grouper sees it. Everything is read off the row —
 /// including which clock the timestamp came from, so no column has to record it.
@@ -462,6 +464,9 @@ fn ask_each(
 ) -> Result<Names> {
   let mut out = Names::default();
   let total = queue.len();
+  // The line below counts two things, which is why it is not a `Beat` — but the
+  // clock it adds is spelled the way every other pass spells one.
+  let started = Instant::now();
   for (n, s) in queue.iter().enumerate() {
     let n = n + 1;
     let text = manifest.session_text(&s.id)?;
@@ -491,8 +496,10 @@ fn ask_each(
     }
     if total > 10 && (n.is_multiple_of(10) || n == total) {
       println!(
-        "[{n}/{total}] named={} failed={}",
-        out.named, out.failed
+        "[{n}/{total}] named={} failed={} ({})",
+        out.named,
+        out.failed,
+        elapsed(started.elapsed())
       );
     }
   }

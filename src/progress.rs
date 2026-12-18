@@ -21,7 +21,12 @@ use std::time::{Duration, Instant};
 const PACE: Duration = Duration::from_secs(5);
 
 /// Elapsed time: `0.4s`, `12s`, `3m41s`.
-fn elapsed(d: Duration) -> String {
+///
+/// Shared rather than private to this module because the passes that do not own a
+/// `Beat` — the caption pool counts its own queue and prints its own counts — have
+/// the same thing to say about time, and two spellings of it in one run's output
+/// reads as two different quantities.
+pub(crate) fn elapsed(d: Duration) -> String {
   let secs = d.as_secs();
   if secs < 10 {
     format!("{:.1}s", d.as_secs_f64())

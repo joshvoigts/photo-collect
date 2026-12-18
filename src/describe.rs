@@ -10,12 +10,14 @@
 use crate::config::Describe;
 use crate::manifest::{CaptionCounts, Manifest};
 use crate::model::{ask, Prompt, Writer};
+use crate::progress::elapsed;
 use crate::provenance;
 use anyhow::{bail, Context, Result};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// The caption prompt, fixed in the binary.
 ///
@@ -433,6 +435,27 @@ struct Drained {
   abandoned: usize,
 }
 
+/// One line of the pool's progress, spelled out apart from the worker loop so the
+/// shape is assertable the way [`crate::progress::Beat::line`] is: stdout is a poor
+/// place to discover that the counts and the clock came out in the wrong order.
+///
+/// The clock is the pass's, not the last photo's. What it is read against is the
+/// count beside it, and 25 keepers in 1m04s is both the rate and the ETA; a
+/// per-photo number would be the more interesting thing to print and the less
+/// useful one, since a pool of `workers` threads is never working on one photo.
+fn progress_line(
+  n: usize,
+  total: usize,
+  described: usize,
+  failed: usize,
+  spent: Duration,
+) -> String {
+  format!(
+    "[{n}/{total}] described={described} failed={failed} ({})",
+    elapsed(spent)
+  )
+}
+
 /// Hand `targets` to `workers` threads and report what came back.
 ///
 /// The work is a parameter so that the interesting part of this — a queue taken
@@ -463,6 +486,10 @@ where
   Work: Fn(&T) -> Outcome + Sync,
 {
   let total = targets.len();
+  // Read at every progress line, so the count on those lines has something to be
+  // divided by. Not a `Beat`: this pool has counts of its own to show, which is what
+  // makes its lines. But the clock is spelled the same way everywhere else.
+  let started = Instant::now();
   let described = AtomicUsize::new(0);
   let failed = AtomicUsize::new(0);
   let abandoned = AtomicUsize::new(0);
@@ -510,9 +537,14 @@ where
         // the reason for stopping lands under a count that already shows it.
         if stopping || n.is_multiple_of(25) || n == total {
           println!(
-            "[{n}/{total}] described={} failed={}",
-            described.load(Ordering::Relaxed),
-            failed.load(Ordering::Relaxed),
+            "{}",
+            progress_line(
+              n,
+              total,
+              described.load(Ordering::Relaxed),
+              failed.load(Ordering::Relaxed),
+              started.elapsed(),
+            )
           );
         }
         if stopping {
@@ -1095,6 +1127,21 @@ mod tests {
     }
     .line();
     assert!(line.contains("3402 files already said it"), "{line}");
+  }
+
+  /// The pool's line, in both shapes the clock takes. The counts are the pool's own
+  /// and the parenthesis is everyone else's, so the two meeting in one string is
+  /// worth asserting somewhere other than a terminal.
+  #[test]
+  fn a_progress_line_counts_and_clocks() {
+    assert_eq!(
+      progress_line(25, 33274, 25, 0, Duration::from_secs(64)),
+      "[25/33274] described=25 failed=0 (1m04s)"
+    );
+    assert_eq!(
+      progress_line(3, 9, 2, 1, Duration::from_millis(420)),
+      "[3/9] described=2 failed=1 (0.4s)"
+    );
   }
 
   /// The stop is keyed on *nothing having succeeded* on purpose: eight bad
