@@ -61,10 +61,20 @@ pub const MAX_NAMES: usize = 16;
 /// so half the ceiling spent on names would leave nothing for the doubling of the
 /// rest, and a quarter survives that twice over. The rest of the packet is bounded
 /// independently — `src=` by `PATH_MAX`, `alt` by the captioner's 128-token limit,
-/// and `ans` by the question set: seventeen answers at their full four decimals is
+/// and `ans` by the question set: sixteen answers at their full four decimals is
 /// under 300 bytes, so a question joins the packet for about twenty of them and a
 /// question written as a paragraph buys the packet a good deal more than that —
 /// around 3 KiB of text in total against the 8 KiB left here.
+///
+/// That `ans` figure is a floor rather than a ceiling, and worth saying plainly
+/// because a rename is how it grows: retired ids are never deleted from a stored
+/// answer object ([`crate::decide`] reads them for nothing, which is the point), and a
+/// `backfill` writes the whole merged object back into the packet. A library that has
+/// been through several renames therefore carries several keys more than the set asks.
+/// Nothing routes a photo on them and they cost ~20 bytes each, so it is a slow drift
+/// rather than a cliff — but it is a `Dropped::TooLong` away from being a real one, and
+/// `ans` is the first field that goes when a packet will not fit.
+///
 /// One way to break that arithmetic, worth knowing before it happens: make that
 /// token limit configurable. It would fail as a keeper rewritten on every run, not
 /// as a test failure.

@@ -1,4 +1,4 @@
-//! The seventeen questions, and the arithmetic that turns seventeen probabilities
+//! The sixteen questions, and the arithmetic that turns sixteen probabilities
 //! into one folder.
 //!
 //! Nothing here talks to a server. The questions are data, the answers are a map,
@@ -66,7 +66,7 @@ pub struct Question {
   pub no: &'static str,
 }
 
-/// The seventeen questions asked of every unique photo, in the order they are
+/// The sixteen questions asked of every unique photo, in the order they are
 /// shown and listed.
 ///
 /// This replaces the original three (`keep`, `sensitive`, `blur`). One `keep`
@@ -94,10 +94,19 @@ pub struct Question {
 /// worth more than one multiple-choice question: a `choice`'s options are
 /// softmaxed against each other, so it would have had to pick one and silently
 /// discard the rest.
+///
+/// `buildings` is two questions that were always one. It used to be `urban` — a
+/// street, a skyline, "with no single building the point" — beside `architecture`,
+/// one building or a room, and the boundary between them was a *count*. Answering
+/// them correctly meant enumerating, which is the kind of question a 2B model gets
+/// wrong photo after photo and on the same photo twice. Merging costs nothing the
+/// overlap was not already paying for: a lighthouse on a coast fires `nature` too, so
+/// "one building, out in the world" was never this pair's to lose.
+///
 /// A `static` rather than a `const` for one reason: [`find`] can hand out a
 /// question that outlives the expression it was found in, which is what lets a
 /// request carry a subset of the set.
-pub static QUESTIONS: [Question; 17] = [
+pub static QUESTIONS: [Question; 16] = [
   // Categories: what the photo is of, or what it is.
   Question {
     id: "portrait",
@@ -149,18 +158,11 @@ pub static QUESTIONS: [Question; 17] = [
     no: "the sun is high and the light white or neutral, or it is night or flat overcast, or the warmth is a lamp, a screen or a filter with nothing of the sort in the scene",
   },
   Question {
-    id: "urban",
+    id: "buildings",
     role: Role::Category,
-    ask: "Is a city or town itself the subject of this photo?",
-    yes: "a street, storefronts, signage, traffic, a skyline, a city at night, with no single building or person the point",
-    no: "nothing built is visible, or one building or one person is the subject",
-  },
-  Question {
-    id: "architecture",
-    role: Role::Category,
-    ask: "Is a building or an interior the subject of this photo?",
-    yes: "a building, room, bridge or interior, photographed for how it looks",
-    no: "a building is incidental background",
+    ask: "Are buildings or streets what this photo is about?",
+    yes: "a building, or a room in one, taken for how it looks; a street, storefronts, signage or traffic; a skyline or a city at night; a bridge, pier or ruin. One structure or a whole street of them — how many is not the question",
+    no: "nothing built is visible, or a building is only where the photo happened to be taken: a backdrop behind people, a meal, a garden or a vehicle",
   },
   Question {
     id: "vehicle",
@@ -245,7 +247,7 @@ impl Answers {
   /// Test-only, and the only shape a fake that stands where the decision endpoint
   /// stands may return. A real response cannot be partial — [`parse_answers`]
   /// refuses one missing any question — so a fake that answered two and had *those*
-  /// stored would leave a library whose every row predates fifteen of the
+  /// stored would leave a library whose every row predates fourteen of the
   /// questions, and [`Answers::covers_current`] would send each one back to the
   /// model on every later run. That presents as a fixture bug rather than as what it
   /// is, which is how the scenario fakes came to be written through here.
@@ -371,7 +373,7 @@ impl Answers {
 /// `asked` is the list that was *sent* rather than the global one, and that is the
 /// whole reason it is a parameter: a backfill asks a single question of a photo it
 /// has already decided, and a reply carrying only that answer is a complete reply.
-/// Read against all seventeen it would be a server error, and a good number would
+/// Read against all sixteen it would be a server error, and a good number would
 /// land on the floor.
 pub(crate) fn parse_answers(
   resp: &Value,
@@ -534,7 +536,7 @@ impl Criteria {
 ///
 /// The strongest answer to an excluded question decides it: at or above
 /// `review_lo` the photo is out, under it nothing was objected to. Only the
-/// listed questions are read at all — a bar drawn around all seventeen would throw
+/// listed questions are read at all — a bar drawn around all sixteen would throw
 /// out most of the library, because the categories overlap so much that several
 /// of them sit near 0.5 on an ordinary photo.
 ///
@@ -648,9 +650,9 @@ mod tests {
   /// words, and this text runs at roughly four characters to a token.
   ///
   /// So the ceiling worth asserting is on bytes, and it is the *criteria* that can
-  /// walk past it rather than the count: seventeen terse questions are a quarter of
-  /// the budget, while one question written as a paragraph is cheap, and one
-  /// written as an essay fails every photo in someone's run. Better it fails here.
+  /// walk past it rather than the count: a question written as a paragraph is
+  /// affordable and one written as an essay fails every photo in someone's run,
+  /// whatever the set's size. Better it fails here.
   #[test]
   fn the_question_set_fits_the_batch_the_readme_launches() {
     // ~2000 tokens at four characters to a token, out of the ~4096 left once a
@@ -672,10 +674,10 @@ mod tests {
   #[test]
   fn the_questions_are_distinct_and_every_one_is_pinned() {
     let ids: Vec<&str> = QUESTIONS.iter().map(|q| q.id).collect();
-    assert_eq!(ids.len(), 17);
+    assert_eq!(ids.len(), 16);
     assert_eq!(
       ids.iter().collect::<std::collections::HashSet<_>>().len(),
-      17,
+      16,
       "question ids are the manifest's JSON keys, so they must be unique"
     );
     assert_eq!(
@@ -683,7 +685,7 @@ mod tests {
         .iter()
         .filter(|q| q.role == Role::Category)
         .count(),
-      15
+      14
     );
     // Every question is a yes about something concrete, including the
     // conditions: `blur`'s yes is what the exclusion list is matched against.
@@ -744,6 +746,59 @@ mod tests {
     // coast at dusk is both, and neither answer is spent answering the other.
     let both = a(&[("golden_hour", 0.9), ("nature", 0.85)]);
     assert_eq!(both.categories(THR), ["golden_hour", "nature"]);
+  }
+
+  /// What merging `urban` and `architecture` into `buildings` buys, and what it
+  /// must not lose. The two used to be told apart by counting — one building is
+  /// `architecture`, a street of them is `urban` — and a boundary you have to
+  /// enumerate to apply is one a 2B model gets wrong on the same photo twice.
+  ///
+  /// The criteria are the only place the union lives, since the id is one word, so
+  /// this pins both halves being *stated*: the street that `urban` owned, the room
+  /// that `architecture` owned, and the traffic the `vehicle` question's `no` hands
+  /// off to us. Drop any of the three and a whole shape falls out of the category
+  /// with no test to notice.
+  #[test]
+  fn one_building_or_a_street_of_them_is_one_category() {
+    let asked = find("buildings").expect("buildings is a question");
+    assert_eq!(asked.role, Role::Category);
+    assert!(asked.yes.contains("street"), "{}", asked.yes);
+    assert!(asked.yes.contains("room"), "{}", asked.yes);
+    assert!(asked.yes.contains("traffic"), "{}", asked.yes);
+    assert!(
+      asked.yes.contains("how many is not the question"),
+      "the criteria have to say out loud that the count is not the test"
+    );
+
+    // The handoff is stated on both sides, and only jointly do the two questions
+    // cover traffic: `buildings` claims it, `vehicle` gives it up. Edit either half
+    // and a street full of cars falls between two questions that both disclaim it,
+    // which is the kind of gap nothing downstream can see.
+    assert!(
+      find("vehicle")
+        .expect("vehicle is a question")
+        .no
+        .contains("traffic"),
+      "vehicle's no has to hand traffic to buildings"
+    );
+
+    // A high street and a staircase now answer the same way, and neither is an
+    // objection: a category is a name you browse by.
+    for p in [0.9, 0.8] {
+      let shot = a(&[("buildings", p)]);
+      assert_eq!(shot.categories(THR), ["buildings"]);
+      assert_eq!(classify(&shot, &d()), Decision::Keep);
+    }
+    assert!(
+      !DEFAULT_EXCLUDE.contains(&"buildings"),
+      "excluding buildings would empty the library of every city photo"
+    );
+
+    // The retired ids are gone from the set, which is what makes a stale
+    // `exclude_categories = ["urban"]` fail at startup rather than silently
+    // excluding nothing.
+    assert!(!exists("urban"));
+    assert!(!exists("architecture"));
   }
 
   /// Only the listed answers exclude — and the same photo is a keeper the
@@ -939,14 +994,23 @@ mod tests {
   }
 
   /// Questions come and go — `person` and `group` became `portrait`, `wildlife`
-  /// joined `nature`, `travel` became `urban`, `event` became `occasion` — and a
-  /// row asked under an older set must age into the new one quietly: read for
-  /// what it still has, silent about the rest, never re-decided on numbers the
-  /// current questions would not have produced.
+  /// joined `nature`, `travel` became `urban` and `urban` with `architecture`
+  /// became `buildings`, `event` became `occasion` — and a row asked under an older
+  /// set must age into the new one quietly: read for what it still has, silent about
+  /// the rest, never re-decided on numbers the current questions would not have
+  /// produced.
+  ///
+  /// **The one thing it does not do is call a retired number an answer to its
+  /// successor**, which is the migration's whole hinge. `urban` at 0.9 is not a
+  /// `buildings` score — it is a score on a question that asked the opposite of one —
+  /// so the row still owes `buildings` and [`Answers::covers_current`] says so. That
+  /// is what stops a rename from passing silently: widening a category's meaning while
+  /// keeping its key is invisible to every check in the tool, because the key is
+  /// present.
   #[test]
   fn retired_questions_are_read_for_nothing() {
     let older = Answers::from_json(
-      r#"{"person":0.95,"group":0.8,"wildlife":0.7,"travel":0.9,"event":0.6,"child":0.9,"blur":0.02}"#,
+      r#"{"person":0.95,"group":0.8,"wildlife":0.7,"travel":0.9,"event":0.6,"urban":0.9,"architecture":0.85,"child":0.9,"blur":0.02}"#,
     )
     .expect("still readable");
     assert_eq!(
@@ -957,6 +1021,11 @@ mod tests {
     // `travel` scored 0.9 and is not a question any more, so it neither names a
     // category nor reaches the decision: the retired numbers are not in the race.
     assert_eq!(classify(&older, &d()), Decision::Keep);
+    assert!(
+      !older.covers_current(),
+      "and the row owes `buildings`: `photo-collect backfill buildings` is the \
+       cheap way to settle it"
+    );
   }
 
   #[test]

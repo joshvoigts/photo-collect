@@ -84,7 +84,7 @@ pub struct Summary {
   /// The one number on the line that measures money rather than files, and the only
   /// one that answers the question a re-run always raises: the queue holds 25,000
   /// photos, and how many of them cost a request? `wrote` cannot answer it, because
-  /// a JPEG re-rendered out of its own row and a JPEG bought with seventeen new
+  /// a JPEG re-rendered out of its own row and a JPEG bought with sixteen new
   /// answers are the same `wrote`. This counts photos handed over, not replies that
   /// came back, so a run against a dead endpoint still reports what it spent — which
   /// is also why the word is `asked` and not `decided`: an unanswered request was
@@ -5182,7 +5182,7 @@ mod tests {
     }
   }
 
-  /// The claim this tool is built on, executed at last: seventeen probabilities go
+  /// The claim this tool is built on, executed at last: sixteen probabilities go
   /// in and a folder comes out. A keeper and three exclusions — two of them clear
   /// objections, one a wobble — in one run, judged by one model. There is no
   /// third pile for the wobble: an unsure answer is an answer, and the folder it

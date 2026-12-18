@@ -1086,12 +1086,15 @@ mod tests {
       name: None,
     };
     let short = session(&["portrait"]);
+    // `golden_hour` is in here on purpose: it is the longest id in the set now that
+    // `architecture` is gone, and the width this test is about is the width the
+    // longest category forces.
     let long = session(&[
       "portrait",
       "occasion",
       "food",
-      "architecture",
-      "urban",
+      "golden_hour",
+      "buildings",
     ]);
     let (a, b) = (
       dominant(&short.categories, 4),

@@ -6,11 +6,11 @@ This is not a spec. Where the two disagree, the code is right and this document 
 
 ## The decision model
 
-### Seventeen yes/no questions, not one multiple choice
+### Sixteen yes/no questions, not one multiple choice
 
-A `choice`'s options are softmaxed against each other, so a child's birthday party would have to be *either* `child` or `occasion`, and the other nine tenths of the answer would be thrown away. Seventeen independent `noul` questions let it be both, and each keeps its own number to threshold.
+A `choice`'s options are softmaxed against each other, so a child's birthday party would have to be *either* `child` or `occasion`, and the other nine tenths of the answer would be thrown away. Sixteen independent `noul` questions let it be both, and each keeps its own number to threshold.
 
-A `noul` answer is read off one token, so a decision costs zero generated tokens per photo. That is the whole reason a 30,000-photo library is affordable on one machine, and it is also why captions need a different model: this one cannot say anything that is not one of those seventeen answers.
+A `noul` answer is read off one token, so a decision costs zero generated tokens per photo. That is the whole reason a 30,000-photo library is affordable on one machine, and it is also why captions need a different model: this one cannot say anything that is not one of those sixteen answers.
 
 Adding a question is therefore cheap in the way that matters and expensive in one that is easy to miss. d1-2B answers any number of questions in a single pass, so the count is not a limit; the batch is, because a picture and every question's words are read together. Which means the cost of a question is its *prose*, and the discipline the question set inherits is short criteria — a question that needs a paragraph to be answered correctly is either asking two questions or is not answerable. A test holds the rendered set under the batch [README](../README.md#the-model-servers) tells people to start the server with, so the set runs out of room here rather than on someone's first run.
 
@@ -20,7 +20,21 @@ By someone who has never met the photographer. That is why there is no `travel` 
 
 ### Conditions are not categories
 
-`blur` and `sensitive` judge the photo itself; the other fifteen describe what it is of. Nobody browses a library for `blur`, so the two conditions are stored as probabilities and never listed as names.
+`blur` and `sensitive` judge the photo itself; the other fourteen describe what it is of. Nobody browses a library for `blur`, so the two conditions are stored as probabilities and never listed as names.
+
+### Two categories separated only by a count are one category
+
+Answerable from the frame is one thing; *reliably* answered is another, and a boundary you have to enumerate to apply is the kind a 2B model gets wrong on the same photo twice. `urban` and `architecture` were exactly that: a street was one, a single building was the other, and the criteria said so out loud ("with no single building the point"). They are now `buildings`, and its criteria say the count is not the question.
+
+Merging cost nothing the overlap was not already paying for, which is the general test for whether a merge is safe. A lighthouse on a coast fires `nature` too, so "one building, out in the world" was never the pair's to keep — it was already recorded, by the question that owns the coast.
+
+### Renaming a category is a migration, not an edit
+
+The id is not a label. It is the JSON key in every stored `answers` object, the same key inside every JPEG's `ans=`, and a word somebody may have written in `[model] exclude_categories`. So a category whose *meaning* changes has to take a new id, and this is the one way a question-set change can pass silently: widen `urban` in place, edit its criteria to cover interiors, and all 30,000 stored `urban` numbers stay — they answer a narrower question, and every check in the tool is satisfied, because `Answers::covers_current` only asks whether the key is present. Nothing re-asks them, `stats` prints confident categories derived from answers to a question nobody is asking, and there is no failure to notice.
+
+A new id makes the same change honest by making it visible as debt: the rows now owe `buildings`, and the cheap way to settle that is `photo-collect backfill buildings` — one question per keeper, out of the JPEG the library already wrote — rather than the next `ingest` re-decoding the library and re-asking all sixteen. The retired keys stay in the rows and packets as history and are never read again, which is what the map-shaped `answers` column is for: a row asked under an older set "is simply not read for the retired questions, rather than needing somewhere to rot". No data migration, and no packet version bump — `ans=` keeps its shape.
+
+The one thing an operator has to do by hand: a config naming a retired question now fails at startup, deliberately. A line that silently excluded nothing is the worse failure.
 
 ### Exclusion is a list you configure, not a keeper score
 
@@ -42,7 +56,7 @@ What is *not* an answer about a photo is a run that could not ask one. A refused
 
 ### Why the categories are descriptive only
 
-Nothing routes a photo on the strength of being `food` or `urban`, so a wrong category costs you a bad query and never a photo. The cost is that `stats` is only as good as the labels, and the labels are a small model's first guess at your life.
+Nothing routes a photo on the strength of being `food` or `buildings`, so a wrong category costs you a bad query and never a photo. The cost is that `stats` is only as good as the labels, and the labels are a small model's first guess at your life.
 
 ## Why the folders are the interface
 

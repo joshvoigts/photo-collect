@@ -19,7 +19,7 @@ use std::sync::Mutex;
 
 /// The caption prompt, fixed in the binary.
 ///
-/// A `const` for the same reason the seventeen questions are code rather than
+/// A `const` for the same reason the sixteen questions are code rather than
 /// config: two runs of the same photo have to be comparable, a prompt that drifts
 /// through somebody's config file makes a re-run unreviewable, and the diff is the
 /// place a change belongs.

@@ -1,9 +1,9 @@
 //! The two models, and the one kind of thing either of them is shown.
 //!
 //! `[model]` and `[describe]` are two config sections because they are two models.
-//! The first is asked seventeen yes/no questions and reads a calibrated probability
+//! The first is asked sixteen yes/no questions and reads a calibrated probability
 //! off one token — zero generated tokens per photo, and no way to say anything that
-//! is not one of those seventeen. The second is a vision-language model with a
+//! is not one of those sixteen. The second is a vision-language model with a
 //! generative head, served on the ordinary OpenAI-compatible
 //! `/v1/chat/completions`. So this module holds *two* traits rather than one: a
 //! judge generates nothing and a writer decides nothing, and no call site needs
@@ -89,7 +89,7 @@ pub struct Prompt {
 }
 
 impl Prompt {
-  /// A photo and nothing else: what the decision model is shown. The seventeen
+  /// A photo and nothing else: what the decision model is shown. The sixteen
   /// questions *are* the ask, and they are `decide`'s to render, not the
   /// transport's, so there is no instruction carried here.
   pub fn photo(jpeg: &[u8]) -> Result<Self> {
@@ -106,9 +106,9 @@ impl Prompt {
   ///
   /// For the case where a photo has already been decided and one question has
   /// joined the set since: the picture is re-shown, one number comes back, and the
-  /// reply is complete rather than missing sixteen answers. Cheaper than the full
+  /// reply is complete rather than missing every other answer. Cheaper than the full
   /// ask only in the words it sends — the picture is prefilled either way, so a
-  /// single question costs about what all seventeen cost — which is why this exists
+  /// single question costs about what the whole set does — which is why this exists
   /// for *one* photo at a time rather than as a way to spread a decision out.
   pub fn asking_one(
     question: &'static Question,
@@ -294,7 +294,7 @@ impl Judge for Http {
   ///
   /// The reply is read against the questions *this prompt sent*, so a request that
   /// carried one question is answered in full by one answer rather than reported as
-  /// sixteen missing ones.
+  /// missing every answer it never asked for.
   fn ask(&self, prompt: &Prompt) -> Result<Answers> {
     let body = systemone_body(&self.name, prompt)?;
     let resp = post_json(
@@ -651,7 +651,8 @@ mod tests {
       .expect("a data url")
       .to_string();
     assert_eq!(STANDARD.decode(data).unwrap(), jpeg);
-    // All seventeen, and each with the criteria that pin down what yes means.
+    // Every question in the set, and each with the criteria that pin down what yes
+    // means.
     let questions = body["questions"].as_object().unwrap();
     assert_eq!(questions.len(), QUESTIONS.len());
     for q in QUESTIONS.iter() {
@@ -666,7 +667,7 @@ mod tests {
   /// The shape of a revisit: one question sent, one answer awaited.
   ///
   /// This is what lets a migration ask about a photo it already decided. Read
-  /// against all seventeen, a reply holding one answer is a server failure — so the
+  /// against the whole set, a reply holding one answer is a server failure — so the
   /// request and the read have to be keyed to the same slice, and that slice is what
   /// a `Prompt` carries rather than what the transport assumes.
   #[test]
@@ -677,7 +678,7 @@ mod tests {
     let prompt = Prompt::asking_one(question, &jpeg).unwrap();
     let body = systemone_body("d1-2B", &prompt).unwrap();
     let questions = body["questions"].as_object().unwrap();
-    assert_eq!(questions.len(), 1, "and not the other sixteen");
+    assert_eq!(questions.len(), 1, "and not the rest of the set");
     assert_eq!(
       questions["golden_hour"]["instructions"],
       question.ask

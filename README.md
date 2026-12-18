@@ -2,7 +2,7 @@
 
 Turns a sprawling photo library into one flat folder of curated JPEGs.
 
-It reads your originals — never copying or modifying them — converts each new photo to a 2048px oriented JPEG, drops exact and near duplicates, and asks a small local model seventeen yes/no questions about what's in the picture. Keepers land in `final/`, and everything else — what the model would throw out, what the size floor threw out, what a person vetoed — lands in `exclude/`. A photo a run couldn't decide gets no file at all and is asked again next time.
+It reads your originals — never copying or modifying them — converts each new photo to a 2048px oriented JPEG, drops exact and near duplicates, and asks a small local model sixteen yes/no questions about what's in the picture. Keepers land in `final/`, and everything else — what the model would throw out, what the size floor threw out, what a person vetoed — lands in `exclude/`. A photo a run couldn't decide gets no file at all and is asked again next time.
 
 ```
 final/    keepers — one flat folder, named for when the photo was taken
@@ -57,7 +57,7 @@ A failure gets no folder, and that is deliberate: "the model did not answer" is 
 | `rebuild` | write a fresh manifest out of the JPEGs in the two output folders, naming the sessions they spell once `[occasions].name` is on; `--dry-run` reports what the folders say and writes nothing, `--at DIR` reads a copy instead of the configured library |
 | `occasions` | list the sessions the capture times spell, with the labels `[occasions].name` has derived for them |
 | `grep WORDS…` | find keepers by the words in their captions |
-| `backfill QUESTION` | ask one question of every keeper in `final/`, out of its own JPEG — for a category added after the library was built; `--all` re-asks, `--workers N`, `--dry-run` prices it |
+| `backfill QUESTION` | ask one question of every keeper in `final/`, out of its own JPEG — for a category added or merged after the library was built; `--all` re-asks, `--workers N`, `--dry-run` prices it |
 
 `ingest` flags:
 
@@ -77,9 +77,18 @@ That is all of them, and it is deliberate. Every other reason a photo goes back 
 
 Of those four, only a criteria change reaches `exclude/`, and only the exclusions nobody argued with: a photo standing where the criteria *of the day* would not have put it is a photo a person filed, and the guard leaves it exactly where they left it. A new question never reaches `exclude/` at all — a photo that is out may be out because you put it there, and no question is evidence against that. Moving an exclusion back into the library is what a *folder* says, by dragging its JPEG into `final/`.
 
-**…or ask the new question on its own, from the photos you already have.** `photo-collect backfill golden_hour` asks *one* question of every keeper in `final/`, reading the JPEGs the library wrote rather than the originals: no decode, no encode, no dedupe, no folder moves. It settles the same debt as the bullet above and costs a fraction of it, because an `ingest` re-decodes each source and re-asks all seventeen questions per photo — which is what you want when the JPEGs have gone missing, and not when the library merely grew a question. The new number goes into the row *and* into the photo's own packet, so a `rebuild` still recovers it; every other probability on the row is left exactly where it was; and a keeper that has the answer is never queued again, so you can stop it halfway and run it again tomorrow. It refuses a question that is on `exclude_categories` — answering that one is deciding where a photo lives, and folders are not this command's to move — and it cannot fix a keeper that owes some *other* question too, so its last line counts what the next `ingest` will still take back to the model.
+**…or ask the new question on its own, from the photos you already have.** `photo-collect backfill golden_hour` asks *one* question of every keeper in `final/`, reading the JPEGs the library wrote rather than the originals: no decode, no encode, no dedupe, no folder moves. It settles the same debt as the bullet above and costs a fraction of it, because an `ingest` re-decodes each source and re-asks every question per photo — which is what you want when the JPEGs have gone missing, and not when the library merely grew a question. The new number goes into the row *and* into the photo's own packet, so a `rebuild` still recovers it; every other probability on the row is left exactly where it was; and a keeper that has the answer is never queued again, so you can stop it halfway and run it again tomorrow. It refuses a question that is on `exclude_categories` — answering that one is deciding where a photo lives, and folders are not this command's to move — and it cannot fix a keeper that owes some *other* question too, so its last line counts what the next `ingest` will still take back to the model.
 
-One keeper it does not leave cheaper than it found: a row holding *no* answers at all, which [the bullet above](#commands) says an `ingest` never queues. Handing that row the new number makes it a row that owes the set, so the next `ingest` takes it back and asks it all seventeen — and that is the point, because a full re-ask is the only thing that can fill a row whose answers were lost, and until it happens the keeper is a hole nothing will ever close.
+One keeper it does not leave cheaper than it found: a row holding *no* answers at all, which [the bullet above](#commands) says an `ingest` never queues. Handing that row the new number makes it a row that owes the set, so the next `ingest` takes it back and asks it all sixteen — and that is the point, because a full re-ask is the only thing that can fill a row whose answers were lost, and until it happens the keeper is a hole nothing will ever close.
+
+**Upgrading across a rename is that same command.** `urban` and `architecture` are now one category, `buildings`, so an existing library owes the new key:
+
+```sh
+photo-collect backfill buildings --dry-run   # how many keepers, and what it costs
+photo-collect backfill buildings
+```
+
+Your old `urban` and `architecture` numbers stay in the rows and packets as history and are never read again — nothing needs rewriting, and no packet version changes. Two things do need a hand: a config naming `urban` or `architecture` in `exclude_categories` now fails at startup with the list of real question names, and a `rebuild` before you've backfilled recovers rows without the new answer, which `backfill` then settles either way. Why the merge and the new-key rule rather than widening `urban` in place: [docs/design.md](docs/design.md#renaming-a-category-is-a-migration-not-an-edit).
 
 `ingest` needs a model to decide with: `[model].url`, or `--server`. There is no flag that converts a library without one, because there is no folder left to put the undecided results in honestly. `--dry-run` is the run that asks for nothing and so needs nothing.
 
@@ -260,21 +269,21 @@ Notes worth reading once:
 
 ## The model servers
 
-The decision model answers seventeen `noul` questions per photo and generates no tokens, which is what makes a 30,000-photo library cheap. Point `llama-server` at it and set `[model].url`:
+The decision model answers sixteen `noul` questions per photo and generates no tokens, which is what makes a 30,000-photo library cheap. Point `llama-server` at it and set `[model].url`:
 
 ```sh
 llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0 -b 8192 -ub 8192 --port 8080
 ```
 
-The questions, which are also the library's categories. Fifteen describe what a photo is **of**:
+The questions, which are also the library's categories. Fourteen describe what a photo is **of**:
 
-`portrait` `child` `selfie` `pet` `food` `nature` `golden_hour` `urban` `architecture` `vehicle` `occasion` `sports` `art` `screenshot` `document`
+`portrait` `child` `selfie` `pet` `food` `nature` `golden_hour` `buildings` `vehicle` `occasion` `sports` `art` `screenshot` `document`
 
 Two judge the photo itself, and are stored as probabilities and never listed as categories: `blur` `sensitive`.
 
-Every one is answerable from the frame alone, by someone who has never met the photographer — which is why there is no `travel` question, why `occasion` asks whether a celebration is *visible* rather than whether the photo was taken at one, and why the sky question is named `golden_hour` rather than `sunset`: no frame says whether the sun is rising or setting, and plenty of the photos you'd browse for it have no sun in them at all.
+Every one is answerable from the frame alone, by someone who has never met the photographer — which is why there is no `travel` question, why `occasion` asks whether a celebration is *visible* rather than whether the photo was taken at one, and why the sky question is named `golden_hour` rather than `sunset`: no frame says whether the sun is rising or setting, and plenty of the photos you'd browse for it have no sun in them at all. Answerable is not the same as *reliably* answered, though: `buildings` used to be two categories, `urban` for a street and `architecture` for a single building, and the boundary between them was a count — the kind of question a small model gets wrong on the same photo twice.
 
-There is no cap on how many questions d1-2B answers in one pass, so the limit that matters is the batch: `llama-server` reads a request in one batch, which has to hold the picture *and* the words, and a picture takes at most half of `-ub`. At the `-b 8192 -ub 8192` above that is 4096 tokens of photo and about 4096 of questions, and these seventeen render to roughly 1200 — so room for several more, and the thing to watch is a question whose yes/no criteria run to a paragraph, not the count. A build that pushes the set past the batch fails every photo, and a test says so before you find out that way.
+There is no cap on how many questions d1-2B answers in one pass, so the limit that matters is the batch: `llama-server` reads a request in one batch, which has to hold the picture *and* the words, and a picture takes at most half of `-ub`. At the `-b 8192 -ub 8192` above that is 4096 tokens of photo and about 4096 of questions, and these sixteen render to roughly 1200 — so room for several more, and the thing to watch is a question whose yes/no criteria run to a paragraph, not the count. A build that pushes the set past the batch fails every photo, and a test says so before you find out that way.
 
 Calibrate before trusting the defaults: the model ships calibrated in general, not for your library, and `review_lo` is where a bad number bites — set it too low and keepers start landing in `exclude/`. Run a few hundred labeled photos through and read what came back: `exiftool -UserComment` prints one photo's probabilities out of its own file, `review_lo` is the line they are read against, and whichever excluded question cleared it is why that photo is out. Nothing spells the sentence for you — `stats` prints the configured exclusion list and the counts, and the numbers are where the detail lives.
 
@@ -288,7 +297,7 @@ llama-server -hf LiquidAI/LFM2.5-VL-1.6B-GGUF:Q4_0 -c 4096 --port 8080 --jinja
 
 `[describe].url` is a separate key rather than a default from `[model].url`, because pointing it at the deciding model would fail every photo in a way that looks like a broken server. If you do get that pairing wrong, the caption pass notices — it stops after eight failures with nothing succeeded, rather than spending the afternoon failing thirty thousand times.
 
-Why seventeen independent questions rather than one multiple choice, and why exclusion is a configured list rather than a keeper score: [docs/design.md](docs/design.md#the-decision-model).
+Why sixteen independent questions rather than one multiple choice, and why exclusion is a configured list rather than a keeper score: [docs/design.md](docs/design.md#the-decision-model).
 
 ## What gets written
 
@@ -367,7 +376,7 @@ Why sessions are derived rather than asked, why the naming pass never overwrites
 
 ## Captions and search
 
-Seventeen yes/no questions cannot say anything that isn't one of those seventeen, so alt text is a second model on the same server. Turning it on is one config key:
+Sixteen yes/no questions cannot say anything that isn't one of those sixteen, so alt text is a second model on the same server. Turning it on is one config key:
 
 ```toml
 [describe]

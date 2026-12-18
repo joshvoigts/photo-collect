@@ -337,7 +337,7 @@ impl Default for Occasions {
 
 /// The model that writes, as distinct from the one that decides.
 ///
-/// `[model]` asks seventeen yes/no questions and reads a probability off one
+/// `[model]` asks sixteen yes/no questions and reads a probability off one
 /// token: zero generated tokens per photo, and no way to say anything else.
 /// Captions need a vision-language model with a generative head, which is a
 /// different checkpoint on the same `llama-server` binary and a different

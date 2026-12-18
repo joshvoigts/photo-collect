@@ -159,9 +159,9 @@ pub struct Preview {
 /// offered has to come out of the debt on both sides of it. Reporting today's debt
 /// instead reads as a warning in the one case the command exists for — a library that
 /// owes nothing but this question is, right now, entirely in debt — and a `--dry-run`
-/// that ends "every keeper still owes a question" before a run that ends "every keeper
-/// now answers all seventeen" has taught nobody anything about what they were about to
-/// buy.
+/// that ends "every keeper still owes a question" before a run that ends "every
+/// keeper now answers every question" has taught nobody anything about what they were
+/// about to buy.
 pub fn preview(
   manifest: &Manifest,
   question: &Question,
@@ -366,7 +366,7 @@ fn current_debt(manifest: &Manifest) -> Result<usize> {
 ///
 /// A keeper with no answers at all stays in the count either way, because
 /// [`Manifest::keepers_predating`] reads a null as "predates everything": this pass
-/// gives it one number, so it still owes the other sixteen, and the next `ingest`
+/// gives it one number, so it still owes the rest of them, and the next `ingest`
 /// really does take it back in full.
 fn debt_besides(
   manifest: &Manifest,
@@ -509,8 +509,8 @@ fn parse(text: &str) -> Option<Map<String, Value>> {
 
 /// `fresh` written over the top of `stored`, key by key.
 ///
-/// An overlay rather than a replacement, because a keeper holds sixteen other
-/// probabilities somebody paid for and the one number this pass asked about is the
+/// An overlay rather than a replacement, because a keeper holds every other
+/// probability somebody paid for and the one number this pass asked about is the
 /// only part of the object it is entitled to change. A reply that will not parse is an
 /// error rather than a dropped key: a missing answer has to stay a fact about the
 /// request, not a silent gap a later run reads as "never asked".
@@ -665,9 +665,9 @@ mod tests {
         bail!("the endpoint is not answering (request {n})");
       }
       // The reply a one-question request actually gets back: the answer asked for,
-      // and nothing else. Deliberately not `Answers::complete`, which fills all
-      // seventeen — a fake that did that here would be answering sixteen questions
-      // nobody sent, and the merge would happily store them.
+      // and nothing else. Deliberately not `Answers::complete`, which fills the whole
+      // set — a fake that did that here would be answering a list of questions nobody
+      // sent it, and the merge would happily store them.
       Ok(
         Answers::from_json(&format!(
           "{{\"golden_hour\":{}}}",
@@ -698,14 +698,21 @@ mod tests {
     Value::Object(out).to_string()
   }
 
-  /// The whole point, end to end: one number added, sixteen left alone, and the
+  /// The whole point, end to end: one number added, every other probability left
+  /// alone — including two belonging to questions nobody asks any more — and the
   /// packet's other claims still in the file afterwards.
   #[test]
-  fn a_migration_adds_one_number_and_leaves_the_other_sixteen() {
+  fn a_migration_adds_one_number_and_moves_nothing_else() {
     let lib = Library::new("merge");
+    // `urban` and `architecture` are a retired pair, so this row is exactly the
+    // library the command exists for: asked under the old set, holding the old
+    // numbers, owing the new one. What happens to those two keys is the promise
+    // README makes to anyone upgrading — they stay, as history.
     let out = lib.keeper(
       "one.jpg",
-      Some(r#"{"portrait":0.9,"nature":0.4,"blur":0.02}"#),
+      Some(
+        r#"{"portrait":0.9,"nature":0.4,"blur":0.02,"urban":0.9,"architecture":0.8}"#,
+      ),
     );
     let judge = One::new(0.8);
 
@@ -730,6 +737,11 @@ mod tests {
     assert_eq!(stored["portrait"], 0.9, "and nothing else moved");
     assert_eq!(stored["nature"], 0.4);
     assert_eq!(stored["blur"], 0.02);
+    // The retired numbers survive the pass that made them retired. `answers` is a
+    // map for exactly this, and the one key this run bought is the only key it was
+    // entitled to write.
+    assert_eq!(stored["urban"], 0.9, "history stays in the row");
+    assert_eq!(stored["architecture"], 0.8);
     // The keeper is still a keeper: the pass writes probabilities and re-decides
     // nothing, so the folder a row claims is the folder it keeps claiming.
     assert_eq!(row.status, Status::Placed);
@@ -746,6 +758,15 @@ mod tests {
         .unwrap();
     assert_eq!(in_file["golden_hour"], 0.8);
     assert_eq!(in_file["portrait"], 0.9);
+    // The packet is stamped with the same merged object the row got, retired keys
+    // and all. That is what `cluster::MAX_BYTES` means when it calls the `ans`
+    // figure a floor: a library that has been through renames carries the history
+    // into every file it rewrites.
+    assert_eq!(
+      in_file["urban"], 0.9,
+      "history stays in the file too"
+    );
+    assert_eq!(in_file["architecture"], 0.8);
     assert_eq!(
       packet.sha256.as_deref(),
       Some("a".repeat(64).as_str())
@@ -761,8 +782,8 @@ mod tests {
     );
 
     // The honest limit, printed rather than implied: this keeper still has no
-    // answer for the fifteen questions this fixture never gave it, so the next
-    // `ingest` will take it back to the model.
+    // answer for most of the questions — the fixture gave it a handful and this
+    // pass bought one — so the next `ingest` will take it back to the model.
     assert_eq!(report.still_owed, 1);
     assert!(
       report.owed_line().starts_with("1 keeper "),
@@ -942,8 +963,8 @@ mod tests {
   /// The dry run's job is to quote the run it is standing in for, and the naive
   /// version of it does not: measured before anything happens, the debt is *every*
   /// keeper's, so a library that owes nothing but this question opens with "30000
-  /// still owe a question" in front of a run that ends "every keeper now answers all
-  /// seventeen". The only number worth printing is the one the run leaves behind.
+  /// still owe a question" in front of a run that ends "every keeper now answers every
+  /// question". The only number worth printing is the one the run leaves behind.
   #[test]
   fn the_dry_run_prices_the_run_it_is_offering() {
     let lib = Library::new("preview");

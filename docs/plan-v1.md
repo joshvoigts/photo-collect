@@ -4,7 +4,11 @@
 > sixteen category questions standing in for the original three. It shipped. The next phase —
 > faces, occasions, descriptions — lives in `plan-v2.md`. Where this record and the code
 > disagree, the code wins; it was kept current as the question set changed, including the
-> `answers` column migration and `--re-ask`.
+> `answers` column migration and `--re-ask`. That keeping-current stopped at v1, so the
+> category table below is a frozen snapshot — and it adds up to the same fourteen
+> categories today does while sharing only twelve of their names. `urban` and
+> `architecture` are since one question, `buildings`, and `golden_hour` joined after the
+> snapshot ([design](design.md#the-decision-model)).
 
 One binary that walks a photo library, turns every new photo into a 2048px JPEG (oriented, EXIF stripped), dedupes by content and perceptual hash, asks d1-2B sixteen yes/no questions over `llama-server`'s `/v1/systemone` — which double as the library's categories — files keepers into a flat folder, exclusions into an exclude folder, and everything still undecided into a review folder. Incremental and resumable via a SQLite manifest. Originals are only ever read, never copied or modified, so the destination drive only ever holds the converted JPEGs.
 
