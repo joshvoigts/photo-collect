@@ -19,11 +19,13 @@
 //! - **An orphan is left alone** — a keeper that leaves `final/` keeps its thumbnail,
 //!   which is what makes the rescue free. `a_keeper_that_leaves_the_library_keeps_its_thumbnail`.
 //!
-//! And **nothing here is allowed to cost a photo**: a thumbnail that will not encode,
-//! or a folder that will not receive one, is printed and skipped — the same bargain
-//! [`crate::pipeline::stamped`] strikes with the provenance packet, and the reason
-//! [`Sink`] switches itself off after one refusal instead of filing forty thousand
-//! failures. [Why the folder is not a `Folder`, and the rest](../docs/internals.md#thumbs).
+//! And **nothing here is allowed to cost a photo**, with the two ways that could go
+//! wrong answered apart: a keeper that will not decode is printed with its own name
+//! and the pass moves to the next one, while a folder that will not receive a
+//! thumbnail is printed *once* and the [`Sink`] switches itself off for the rest of
+//! the run. The same bargain [`crate::pipeline::stamped`] strikes with the provenance
+//! packet, and the reason one truncated file in `final/` cannot cost forty thousand
+//! tiles. [Why the folder is not a `Folder`, and the rest](../docs/internals.md#thumbs).
 
 use crate::config::{Config, Thumbs};
 use crate::decode;
@@ -132,10 +134,27 @@ impl<'a> Sink<'a> {
   }
 
   /// The thumbnail of one keeper, decoded off the keeper's file: [`fill`]'s unit of
-  /// work, with the same swallow as [`Sink::write`].
+  /// work, and — like [`Sink::write`] — one that returns nothing a caller could use to
+  /// fail a run.
+  ///
+  /// **The two halves fail differently, and answering them the same way is the bug
+  /// this shape exists to prevent.** Reading `keeper` is about one photo — a
+  /// truncated JPEG is the ordinary shape of a library half-copied onto a new drive,
+  /// and a hand can drop anything into `final/` — so it is printed with its own name
+  /// and the pool moves to the next keeper. Writing the folder is about the folder,
+  /// which answers the same way for every keeper left in the queue, so it reaches
+  /// [`Sink::give_up`]. Run through one arm, the first unreadable file in `final/`
+  /// would have ended the pass and printed a message pointing at a folder that was
+  /// guilty of nothing.
   fn make(&self, keeper: &Path) -> bool {
-    match render(keeper, self.cfg).and_then(|j| self.put(keeper, &j))
-    {
+    let jpeg = match render(keeper, self.cfg) {
+      Ok(jpeg) => jpeg,
+      Err(error) => {
+        eprintln!("no thumbnail for {}: {error:#}", keeper.display());
+        return false;
+      }
+    };
+    match self.put(keeper, &jpeg) {
       Ok(()) => true,
       Err(error) => {
         self.give_up(&error, keeper);
@@ -167,11 +186,16 @@ impl<'a> Sink<'a> {
 
   /// One printed reason, and the sink switches itself off.
   ///
-  /// Off rather than on-and-on, because the failure that gets here is about the
-  /// folder and not about a photo: a share that went read-only, a quota that filled, a
-  /// tree mounted by somebody who did not intend to be written to. Every one of those
-  /// answers the same way for the next forty thousand keepers, and a thumbnail is a
-  /// cache — the next run fills whatever is missing and prints nothing about it.
+  /// **Only a folder's own failure arrives here**, from [`Sink::put`]: a share that
+  /// went read-only, a quota that filled, a tree mounted by somebody who did not
+  /// intend to be written to, a file standing where the folder belongs. Every one of
+  /// those answers the same way for the next forty thousand keepers, which is what
+  /// earns one line instead of forty thousand. A keeper this pass could not read is a
+  /// different complaint and is printed one per photo, in [`Sink::make`] — a cache is
+  /// allowed to have holes in it, and one hole is not evidence about the folder.
+  ///
+  /// Off rather than on-and-on, and quiet afterwards, because a thumbnail is a cache:
+  /// the next run fills whatever is missing and prints nothing about it.
   fn give_up(&self, error: &anyhow::Error, keeper: &Path) {
     if !self.live.swap(false, Ordering::Relaxed) {
       return;
@@ -200,11 +224,18 @@ impl<'a> Sink<'a> {
 ///
 /// **`final/` only.** Nothing here wants a JPEG of an exclusion: `exclude/` is where
 /// photos a person may never see again go, and the rule that an orphan's thumbnail
-/// survives is about a keeper that left, not about a photo that was never in.
+/// survives is about a keeper that left, not about a photo that was never in. Note
+/// what *keeper* means to this pass, since it is the folder and not the manifest it
+/// asks: every JPEG standing in `final/` gets a thumbnail, including one no row
+/// claims, which is what a `rebuild` calls a finding and what a wall pointed at the
+/// folder intends to draw anyway.
 ///
 /// Returns what it made, or on a `--dry-run` what a real run would make — the number
 /// the line says, handed back as well so the claim is assertable without reading
-/// stdout. [`ingest`] prints it and ignores the return.
+/// stdout. [`crate::pipeline::ingest`] prints it and ignores the return. A run that
+/// made fewer than it promised says the difference on its own line rather than
+/// leaving it to be subtracted, because "the folder is full" and "the folder stopped
+/// taking writes" are different things to act on.
 ///
 /// The line is the whole cost of `[thumbs].on = true` being the default, and the
 /// reason the beats are worth having: a first run over a settled library decodes every
@@ -218,9 +249,12 @@ pub(crate) fn fill(
   let Some(dir) = dirs.thumbs_dir(cfg) else {
     return Ok(0);
   };
-  // One listing of both folders — the same list the run read at the front and a
-  // `rebuild` reads whole — narrowed to the keepers here rather than by a second
-  // walker that could disagree about what counts as a JPEG.
+  // The run's own list of what the folders hold — the same call `reconcile` makes at
+  // the front and a `rebuild` makes whole — with the keepers picked out of it, rather
+  // than a second walker that could disagree about what counts as a JPEG. It walks
+  // `exclude/` too, which is the price of owning one rule about JPEGs instead of two:
+  // what this pass then costs per keeper is a name comparison and a `stat`, and no
+  // file opened at all on a library that already has its wall.
   let holes: Vec<PathBuf> = dirs
     .jpegs()
     .into_iter()
@@ -279,10 +313,21 @@ pub(crate) fn fill(
   });
   let made = made.load(Ordering::Relaxed);
   let failed = failed.load(Ordering::Relaxed);
-  let tail = if failed > 0 {
-    format!(" · {failed} failed")
-  } else {
-    String::new()
+  // Three numbers, because a pass that promised `41220 to make` and printed
+  // `3 made` described 41216 photos that appeared in no report at all. `failed` is
+  // what this pass tried and could not do — every one of them printed with its own
+  // name above — and `left` is what it never opened, because the sink had already
+  // given up on the folder. The two read differently: the first says *these keepers
+  // have no tile*, the second says *this run is not the one that finishes the wall*,
+  // and the second is the one that should send somebody to the mount.
+  let left = total - made - failed;
+  let tail = match (failed, left) {
+    (0, 0) => String::new(),
+    (0, left) => format!(" · {left} left for the next run"),
+    (failed, 0) => format!(" · {failed} failed"),
+    (failed, left) => {
+      format!(" · {failed} failed · {left} left for the next run")
+    }
   };
   println!("thumbs: {made} made{tail}");
   Ok(made)

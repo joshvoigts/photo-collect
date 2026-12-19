@@ -8494,6 +8494,140 @@ mod tests {
     }
   }
 
+  /// A keeper that will not decode costs its own tile, not the wall.
+  ///
+  /// The failure a [`crate::thumbs::Sink`] gives up on belongs to the *folder*: a
+  /// share that went read-only answers the same way for the next forty thousand
+  /// keepers, which is what earns one printed line and a stopped pass. A keeper that
+  /// will not decode says nothing of the kind about the folder beside it — a JPEG
+  /// nobody finished copying off a dying drive, a hand that dragged a raw file in and
+  /// renamed it — and routed through the same arm it would have ended the pass and
+  /// printed a line blaming a folder guilty of nothing. `stats` already treats an
+  /// unreadable photo as one row's problem, and so does this.
+  ///
+  /// The fixtures run one worker, so the queue is worked in name order and this is
+  /// deterministic: the unreadable keeper is the first one out of the queue, and the
+  /// keeper still behind it is the proof that the pool kept going.
+  #[test]
+  fn a_keeper_that_will_not_decode_costs_only_itself() {
+    let fx = Fixture::new("thumb-badkeeper");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    let mut cfg = fx.config();
+    cfg.thumbs.long_side = 16;
+    kept(&cfg, &fx.db).unwrap();
+    let dir = thumbs_dir(&cfg);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // The keeper this pass will reach first, taken off the same list the pass uses
+    // rather than off a guess at the naming.
+    let dirs = Dirs::resolve(&cfg).unwrap();
+    let first = dirs
+      .jpegs()
+      .into_iter()
+      .filter(|(folder, _)| *folder == Folder::Final)
+      .map(|(_, keeper)| keeper)
+      .next()
+      .expect("two keepers in final/");
+    let name =
+      first.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::write(
+      &first,
+      b"half a JPEG, off a drive nobody finished",
+    )
+    .unwrap();
+
+    assert_eq!(
+      thumbs::fill(&dirs, &cfg, false).unwrap(),
+      1,
+      "one unreadable keeper is a hole, not a reason to stop the pass"
+    );
+    assert!(
+      !dir.join(&name).exists(),
+      "the keeper that would not decode is left a hole rather than a half file"
+    );
+    assert_eq!(
+      thumbs_listing(&cfg).len(),
+      1,
+      "its neighbour's thumbnail, and nothing else in the folder — no `.part` \
+       either, since a keeper that fails the decode never reaches the write"
+    );
+
+    // And the hole is not permanent, and soured nothing that followed it: put a
+    // readable photo back under the same name and the next pass fills it, because a
+    // hole is the only state a thumbnail keeps.
+    std::fs::write(&first, fixture_jpeg(2, 96)).unwrap();
+    assert_eq!(
+      thumbs::fill(&dirs, &cfg, false).unwrap(),
+      1,
+      "a keeper fixed on disk is a hole the next run fills"
+    );
+    assert!(dir.join(&name).exists());
+  }
+
+  /// A folder that refuses a thumbnail is said once, stops, and takes nothing down
+  /// with it.
+  ///
+  /// This is the branch the whole [`crate::thumbs::Sink`] exists for, so it is worth
+  /// having a test, and the portable way to ask for a folder that will not take a
+  /// write is a plain file standing where the folder belongs — a read-only folder is
+  /// not portable, because root reads the mode bits as a suggestion. Everything the
+  /// refusal touches is a cache, which is the claim below: the pass returns `Ok`
+  /// rather than failing a run that could otherwise go on deciding photos, no row and
+  /// no keeper moves, and the run after it asks again as if nothing had happened.
+  #[test]
+  fn a_folder_that_refuses_thumbnails_is_said_once_and_stops() {
+    let fx = Fixture::new("thumb-refusal");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    let cfg = fx.config();
+    kept(&cfg, &fx.db).unwrap();
+    let dir = thumbs_dir(&cfg);
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(
+      &dir,
+      b"somebody put a file where the wall belongs",
+    )
+    .unwrap();
+
+    let dirs = Dirs::resolve(&cfg).unwrap();
+    assert_eq!(
+      thumbs::fill(&dirs, &cfg, false).unwrap(),
+      0,
+      "nothing was made — and the pass said so rather than failing the run"
+    );
+    assert!(
+      dir.is_file(),
+      "the file is where it was; the pass makes a folder, it does not clear \
+       somebody's way to make one"
+    );
+
+    // A library that cannot be given thumbnails is still a library: nothing is
+    // re-queued on the strength of a folder that was never in the manifest, and no
+    // keeper is rewritten to pay for a cache it does not owe.
+    let hid = kept(&cfg, &fx.db).unwrap();
+    assert_eq!(
+      (hid.wrote, hid.keepers, hid.queued),
+      (0, 0, 0),
+      "a cache that cannot be written costs two photographs nothing"
+    );
+
+    // Out of the way, and the ordinary run fills both holes with no further ceremony:
+    // the refusal left no state behind, because a cache has none to leave.
+    std::fs::remove_file(&dir).unwrap();
+    let settled = kept(&cfg, &fx.db).unwrap();
+    assert_eq!(
+      (settled.wrote, settled.keepers, settled.queued),
+      (0, 0, 0),
+      "and it filled them without processing a single photo"
+    );
+    assert_eq!(
+      thumbs_listing(&cfg).len(),
+      2,
+      "the run after a folder that refused is just a run with two holes in it"
+    );
+  }
+
   /// `--dry-run` prices the thumbnails like it prices the captions, and touches
   /// nothing: no folder, no file, no `.part`.
   ///

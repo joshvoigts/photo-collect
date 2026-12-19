@@ -263,12 +263,14 @@ pub fn exif_datetime(taken: &str) -> Option<String> {
 /// listing rather than this tool's database or a pass over forty thousand files reading
 /// their `DateTimeOriginal`.
 ///
-/// That reader now exists — `photo-frame` sorts its wall by name — which is why the
-/// guarantee is written down and tested ([`keeper_names_sort_by_the_clock_that_named_them`])
-/// instead of left as a comment about sorting: a format with two readers is a format
-/// somebody eventually tidies, and the tidying that breaks this one is invisible — the
-/// library still works, the names still parse, and only a wall somewhere is quietly no
-/// longer in date order.
+/// That reader now exists: `photo-frame` hands its displays a listing and lets the
+/// display sort it, and the order a person reaches for is *by name*, which is only a
+/// timeline because of the rule above. That is why the guarantee is written down and
+/// tested ([`keeper_names_sort_by_the_clock_that_named_them`]) rather than left as a
+/// clause in a comment, which is the kind of sentence a tidy-up deletes — a format
+/// with two readers is a format somebody eventually tidies, and the tidying that
+/// breaks this one is invisible: the library still works, the names still parse, and
+/// only a wall somewhere is quietly no longer in date order.
 pub fn output_stem(stamp: &(String, String), phash: u64) -> String {
   format!("{}-{}_{:08x}", stamp.0, stamp.1, (phash >> 32) as u32)
 }
@@ -370,11 +372,11 @@ mod tests {
   ///
   /// This is a format with two readers. Nothing in this repository needs the ordering —
   /// the manifest has `taken_at`, and a directory listing nobody sorts is not a
-  /// timeline — but `photo-frame` orders its wall by *listing `final/`*, because the
-  /// alternative is opening forty thousand JPEGs to read their `DateTimeOriginal` in
-  /// order to hang six of them on a wall. That reader is why the rule has to be written
-  /// down as a test rather than as a clause in [`output_stem`]'s comment, which is the
-  /// kind of sentence a tidy-up deletes.
+  /// timeline — but `photo-frame`'s by-name wall orders itself off *a listing of
+  /// `final/`*, because the alternative is opening forty thousand JPEGs to read their
+  /// `DateTimeOriginal` in order to hang six of them on a wall. That reader is why the
+  /// rule has to be written down as a test rather than as a clause in
+  /// [`output_stem`]'s comment, which is the kind of sentence a tidy-up deletes.
   ///
   /// [`variant`] is the half that could silently break it. `-2` goes *behind* the stamp
   /// rather than in front of it, so two photos taken in the same second stay adjacent

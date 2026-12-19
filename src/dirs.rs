@@ -123,9 +123,14 @@ pub struct Dirs {
 /// The folder of small JPEGs that sits beside the keepers.
 ///
 /// Spelled once, because two programs read the name: this one writes it, and
-/// `photo-frame` skips a folder of this name at the root of whatever it is pointed
-/// at, in case somebody sets its `PHOTO_ROOT` one level too high and finds a library
-/// of letterboxes where the photographs are.
+/// `photo-frame` leaves the folder its own `PHOTO_THUMBS` names out of its scan, where
+/// that key also defaults to `thumbs`. **The frame skips a path it was told about, not
+/// a name**, so the two agree for as long as `thumbs/` is a child of whatever
+/// `PHOTO_ROOT` the frame is pointed at — the ordinary layout, and the one worth
+/// aiming at — and stop agreeing the moment `[paths].final` sits deeper than that, at
+/// which point the frame walks the cache and pages several hundred small copies of
+/// every keeper past as photographs. Nothing here can reach over and fix that; the
+/// constant is at least the spelling both sides have to mean.
 pub const THUMBS: &str = "thumbs";
 
 impl Dirs {
