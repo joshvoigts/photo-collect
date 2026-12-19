@@ -251,16 +251,36 @@ pub fn exif_datetime(taken: &str) -> Option<String> {
   ))
 }
 
-/// "20240714-143022_a1b2c3d4" — sorts chronologically, and the phash suffix is
-/// a visible dedup handle. The suffix is the high 32 bits, matching the leading
-/// characters of the manifest's full 64-bit phash. The manifest holds the full
-/// provenance, so the name stays short.
+/// "20240714-143022_a1b2c3d4" — the capture second, then a visible dedup handle: the
+/// high 32 bits of the perceptual hash, matching the leading characters of the
+/// manifest's full 64-bit one. The manifest holds the whole provenance, so the name
+/// stays short.
+///
+/// **The ordering is part of the format, not a property of it.** The first fifteen
+/// characters are the stamp, they come first, and everything else — the hash, then any
+/// `-2` a collision adds — is behind them. So a flat folder of these names, listed, *is*
+/// a timeline, and a reader that wants keepers in capture order needs a directory
+/// listing rather than this tool's database or a pass over forty thousand files reading
+/// their `DateTimeOriginal`.
+///
+/// That reader now exists — `photo-frame` sorts its wall by name — which is why the
+/// guarantee is written down and tested ([`keeper_names_sort_by_the_clock_that_named_them`])
+/// instead of left as a comment about sorting: a format with two readers is a format
+/// somebody eventually tidies, and the tidying that breaks this one is invisible — the
+/// library still works, the names still parse, and only a wall somewhere is quietly no
+/// longer in date order.
 pub fn output_stem(stamp: &(String, String), phash: u64) -> String {
   format!("{}-{}_{:08x}", stamp.0, stamp.1, (phash >> 32) as u32)
 }
 
-/// Name for the `n`th attempt at `stem`: the bare stem first, then "-2", "-3",
-/// used when the name is already taken by another photo.
+/// Name for the `n`th attempt at `stem`: the bare stem first, then `-2`, `-3`, used
+/// when the name is already taken by another photo.
+///
+/// The suffix goes *behind* the stamp rather than in front of it, and that is the half
+/// of [`output_stem`]'s ordering that a collision could have wrecked: two photos taken in
+/// the same second stay adjacent to each other instead of being scattered by a leading
+/// digit, and a collision on the later photo still sorts after every collision on the
+/// earlier one.
 pub fn variant(stem: &str, n: u32) -> String {
   if n <= 1 {
     format!("{stem}.jpg")
@@ -341,6 +361,74 @@ mod tests {
     assert_eq!(
       taken_at(&stamp(None, 1_720_967_422_000_000_000)),
       "20240714-143022"
+    );
+  }
+
+  /// The guarantee another program now depends on: **the first fifteen characters of
+  /// a keeper's name sort chronologically, and every suffix a collision adds comes
+  /// after them.**
+  ///
+  /// This is a format with two readers. Nothing in this repository needs the ordering —
+  /// the manifest has `taken_at`, and a directory listing nobody sorts is not a
+  /// timeline — but `photo-frame` orders its wall by *listing `final/`*, because the
+  /// alternative is opening forty thousand JPEGs to read their `DateTimeOriginal` in
+  /// order to hang six of them on a wall. That reader is why the rule has to be written
+  /// down as a test rather than as a clause in [`output_stem`]'s comment, which is the
+  /// kind of sentence a tidy-up deletes.
+  ///
+  /// [`variant`] is the half that could silently break it. `-2` goes *behind* the stamp
+  /// rather than in front of it, so two photos taken in the same second stay adjacent
+  /// instead of scattering — and, the case a year apart makes visible, a collision on
+  /// the later photo still sorts after every collision on the earlier one, because the
+  /// two names disagree inside the date and never reach the suffix.
+  #[test]
+  fn keeper_names_sort_by_the_clock_that_named_them() {
+    use std::cmp::Ordering;
+    let earlier = output_stem(
+      &("20230714".to_string(), "143022".to_string()),
+      0xffff_ffff_00000000,
+    );
+    let later = output_stem(
+      &("20240714".to_string(), "000001".to_string()),
+      0x0000_0000_00000000,
+    );
+    // The suffix is deliberately worst-against: the earlier photo carries the highest
+    // possible hash and the later one the lowest, so the only thing that can order
+    // them is the stamp.
+    assert_eq!(
+      earlier.cmp(&later),
+      Ordering::Less,
+      "{earlier} vs {later}"
+    );
+    // The fifteen characters a reader slices off are exactly the capture second, and
+    // slicing them off changes nothing about the answer.
+    assert_eq!(&earlier[..15], "20230714-143022");
+    assert_eq!(&later[..15], "20240714-000001");
+    assert_eq!(earlier[..15].cmp(&later[..15]), Ordering::Less);
+    // Any variant of the later stem outranks any variant of the earlier one, which is
+    // what a wall sorted by name is actually doing when two photos collided in both
+    // seconds.
+    for n in 1..=9u32 {
+      assert_eq!(
+        variant(&earlier, n).cmp(&variant(&later, 1)),
+        Ordering::Less,
+        "the whole of {earlier}-{n} must sort before {later}"
+      );
+    }
+    // And within one second, where the phash is the only difference, a collision's
+    // suffix never touches the part that sorts. It is worth saying out loud that the
+    // collision numbers do *not* run in numeric order — `-` is below `.` byte for byte,
+    // so `-2` sorts before the bare name — and that it costs nothing: every name for
+    // one capture second shares its first fifteen characters, which is the whole of the
+    // guarantee. Two photos taken in the same second will not be *ordered* by a wall
+    // that sorts by name, and no wall has ever cared.
+    let same_second: Vec<String> =
+      (1..=4u32).map(|n| variant(&later, n)).collect();
+    assert!(
+      same_second
+        .iter()
+        .all(|name| name.get(..15).as_deref() == Some("20240714-000001")),
+      "a collision moved a photo out of its own second: {same_second:?}"
     );
   }
 

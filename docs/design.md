@@ -62,6 +62,8 @@ Nothing routes a photo on the strength of being `food` or `buildings`, so a wron
 
 You never need SQL, or this tool, to correct a decision: move a JPEG and the folder it ends up in *is* the answer. That is what makes the library auditable with `ls`, and it is why there are exactly two folders and no third.
 
+**`thumbs/` is beside them and is not one of them.** It holds a small JPEG per keeper, and every argument for the two folders argues against counting it as a third: a folder is the record of what a person and the model decided, so a missing file in it is a hole in the record and a file in it that no row claims is a finding. A thumbnail is neither. It is derived from a keeper, nothing reads it back into a decision, and deleting the whole folder costs one run's decoding — which is why it hangs off the layout by its own accessor rather than joining the `Folder` enum, and why the sweeps that ask what a folder says about a photo never walk it. The same test that keeps a `rebuild` honest about an unclaimed JPEG in `final/` is the one that proves a wall full of thumbnails is invisible to it.
+
 The split between `status` and `decision` is what makes the gesture expressive enough. The folder says who acted on the photo and the row keeps both:
 
 - A model exclusion goes to `exclude/` with `decision=exclude`.

@@ -12,6 +12,10 @@
 //! the source is untouched, the reason is in the row, and the next run's read finds
 //! no file for it and re-attempts, which is the retry for free.
 //!
+//! `thumbs/` is a third path this module resolves and is not a third folder in that
+//! sense: it holds no answer about anything, so it is not in `Folder`, not in
+//! `answers()`, and not in anything that reads the library — see [`Dirs::thumbs_dir`].
+//!
 //! **The tangle this module unties.** `pipeline::ingest` reconciles the folders
 //! before it queues anything, and `rebuild` reads them back whole — which lived with
 //! the ingest. The compiler is unbothered by two modules reaching into each other;
@@ -116,6 +120,14 @@ pub struct Dirs {
   pub exclude_dir: PathBuf,
 }
 
+/// The folder of small JPEGs that sits beside the keepers.
+///
+/// Spelled once, because two programs read the name: this one writes it, and
+/// `photo-frame` skips a folder of this name at the root of whatever it is pointed
+/// at, in case somebody sets its `PHOTO_ROOT` one level too high and finds a library
+/// of letterboxes where the photographs are.
+pub const THUMBS: &str = "thumbs";
+
 impl Dirs {
   /// Resolve without creating, so a rebuild can run against a library whose
   /// folders are missing. A path that cannot be canonicalized is used as
@@ -152,6 +164,35 @@ impl Dirs {
     }
   }
 
+  /// Where this library's thumbnails belong: beside the keepers, under the name
+  /// [`THUMBS`] — or `None` when `[thumbs].on` says there is no such folder.
+  ///
+  /// **An accessor, and deliberately not a third `Folder`.** `Folder` is the verdict
+  /// table — `status`, `decision`, and the pair that reconcile reads as *the answer* —
+  /// and a thumbnail folder inside that enum would be read as a third answer about
+  /// every photo standing in it. A thumbnail carries no truth: delete all of it and
+  /// the next run rebuilds it, and `stats` reports the same library either way. So it
+  /// stays out of `answers()`, out of `jpegs()` and out of every sweep that asks a
+  /// folder what it says about a photo, and hangs off the layout here instead.
+  ///
+  /// Beside `final/` rather than inside it, because a JPEG the keepers' folder holds
+  /// that no row claims is an orphan finding, and a thumbnail in there would be one
+  /// per keeper. Being a sibling is what lets [`Dirs::jpegs`] and
+  /// [`crate::rebuild`] stay exactly as they are.
+  ///
+  /// An `Option` carrying *whether* and *where* together, so no consumer reads
+  /// `[thumbs].on` for itself and no arm can check the flag and then write to a path
+  /// the flag said not to.
+  pub fn thumbs_dir(&self, cfg: &Config) -> Option<PathBuf> {
+    cfg.thumbs.on.then(|| {
+      self
+        .final_dir
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(THUMBS)
+    })
+  }
+
   /// Create the folders, then settle on their canonical spelling: a folder
   /// has no canonical form until it exists, and writing `/var/...` where a
   /// later run writes `/private/var/...` would stop matching on macOS.
@@ -167,6 +208,12 @@ impl Dirs {
   /// run nothing it was not already paying — every folder in a library that has been
   /// ingested once already exists — and it leaves the probe asking only the question
   /// it can actually answer, which is whether the folder will receive bytes.
+  ///
+  /// **The two answer folders only, and [`Dirs::thumbs_dir`] makes that deliberate.**
+  /// A folder that cannot receive a keeper is a run that has lost decisions, so it is
+  /// made here and then probed. A folder that cannot receive a thumbnail has lost
+  /// nothing a later run cannot remake, so [`crate::thumbs`] makes it itself, off the
+  /// critical path, and gives up quietly rather than refusing the run.
   pub(crate) fn prepare(&self) -> Result<Self> {
     for dir in self.present() {
       std::fs::create_dir_all(dir)

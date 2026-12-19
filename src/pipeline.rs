@@ -27,6 +27,7 @@ use crate::occasion;
 use crate::phash;
 use crate::provenance;
 use crate::rebuild::{Move, Recon};
+use crate::thumbs::{self, Sink};
 use crate::walk::{self, Found};
 use anyhow::{anyhow, bail, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
@@ -575,6 +576,14 @@ struct Ctx<'a> {
   counters: &'a Counters,
   final_dir: &'a Path,
   exclude_dir: &'a Path,
+  /// Where this keeper's thumbnail goes, if it gets one: `None` for a run with
+  /// `[thumbs].on` off, a folder that refused to be made, or a dry run.
+  ///
+  /// One option carrying *whether* and *where*, so the encode cannot check the
+  /// setting and write anyway. It is `None`-typed rather than a path plus a flag for
+  /// the same reason [`Dirs::thumbs_dir`] is: the two halves must not be able to
+  /// disagree.
+  thumbs: Option<&'a Sink<'a>>,
   /// Output names handed out this run, so two workers cannot both settle on
   /// the same name and overwrite each other.
   claimed: &'a Mutex<HashSet<String>>,
@@ -818,6 +827,25 @@ pub(crate) fn ingest(
     dirs.probe_writable()?;
   }
 
+  // The run's thumbnails, or nothing at all. Three ways of having nowhere to write
+  // come to one option every thumb-shaped decision reads: `[thumbs].on` is off, this
+  // is a dry run, or — once it has tried and printed the reason — the folder has
+  // refused one. Built *after* [`Dirs::prepare`] so it hangs off the canonical
+  // spelling of `final/` rather than the configured one: two spellings of one library's
+  // layout is the exact thing [`crate::dirs`] was written to stop.
+  //
+  // It is not probed beside the other two. A folder that cannot receive a keeper is a
+  // run that lost decisions, and the probe exists to catch that in the first second; a
+  // folder that cannot receive a thumbnail has lost nothing a later run cannot remake,
+  // and [`crate::thumbs::Sink`] gives up on it after one printed line rather than
+  // refusing a run that could otherwise go on deciding photos.
+  let thumbs = match opts.dry_run {
+    true => None,
+    false => {
+      dirs.thumbs_dir(cfg).map(|dir| Sink::new(dir, &cfg.thumbs))
+    }
+  };
+
   let manifest = Manifest::open(state_path)?;
   // Settle what the folders say before working out what needs doing. Otherwise a
   // photo moved into `final/` still looks like a placed row whose file is missing,
@@ -1026,6 +1054,10 @@ pub(crate) fn ingest(
   if opts.dry_run {
     println!("{}", summary.preview());
     preview_captions(&manifest, cfg)?;
+    // Priced like every other pass, which is the only way an operator learns that
+    // turning `[thumbs].on` on over a settled library is an afternoon of decoding
+    // before it is nothing at all.
+    thumbs::fill(&dirs, cfg, true)?;
     return Ok(summary);
   }
 
@@ -1068,6 +1100,10 @@ pub(crate) fn ingest(
     // so a run with nothing to process still has work for this pass — and the run
     // that first reaches an already-ingested library is exactly such a run.
     stamp_clusters(&manifest, cfg)?;
+    // Thumbnails too, on the run that processed no photos: this is the ordinary way a
+    // library gets them, because it is the run after the one that set `[thumbs].on`,
+    // and it is the run that finds the hole when a hand deletes one.
+    thumbs::fill(&dirs, cfg, false)?;
     // A run with nothing to *process* is the common way a caption pass gets
     // started — the library is already ingested, and tonight's job is the
     // captions — so this path runs it too, the same way it refreshes occasions.
@@ -1112,6 +1148,11 @@ pub(crate) fn ingest(
   // first thread and leave nothing for the second. Same reason `describe::drain`
   // is scoped: the pool outlives none of what it points at.
   let criteria = &criteria;
+  // A shared borrow rather than the `Option<Sink>` itself, for the same reason: the
+  // workers each take a `Copy` reference to one sink, and one shared `live` flag is
+  // what makes "the folder stopped taking thumbnails" a fact the whole run learns at
+  // once instead of one per thread.
+  let thumbs = thumbs.as_ref();
   std::thread::scope(|scope| -> Result<()> {
     let mut handles = Vec::new();
     for _ in 0..workers {
@@ -1136,6 +1177,7 @@ pub(crate) fn ingest(
           counters: &counters,
           final_dir: &final_dir,
           exclude_dir: &exclude_dir,
+          thumbs,
           claimed: &claimed,
           criteria,
           scanned: &scanned,
@@ -1219,6 +1261,13 @@ pub(crate) fn ingest(
   // below, which is that a run should not spend the night describing photos the
   // decision, or a hand tomorrow, is about to throw out.
   stamp_clusters(&manifest, cfg)?;
+  // Then the thumbnails the workers did not make: a keeper rescued out of `exclude/`
+  // was never encoded this run, and a hole left by a hand or by a folder that refused
+  // one is filled here rather than never. After the placements so the keepers written
+  // this run are already counted as done, and outside `stopped` below because this is
+  // a local pass that asks nothing of a server — a run whose model went away is still
+  // a run that can finish the wall.
+  thumbs::fill(&dirs, cfg, false)?;
   // Captions last of the two slow passes: they are the slow one by a wide margin,
   // they read the JPEGs the workers just placed, and a run that has not finished
   // deciding should not spend the night describing photos that the decision (or a
@@ -2829,7 +2878,35 @@ fn process_one(
     near
   };
 
-  let jpeg = encode_jpeg(img, ctx.cfg.output.quality)?;
+  let jpeg = encode_jpeg(&img, ctx.cfg.output.quality)?;
+  // The thumbnail is made here, where the pixels are produced, and not on the way to
+  // disk — which is the whole difference between a feature and a tax.
+  // [`crate::provenance::write_stamped`] also runs for a caption, for a folded-in
+  // duplicate list and for a backfilled category, and a thumbnail hung off it would
+  // re-encode forty thousand small JPEGs because a sentence got longer.
+  //
+  // Held as encoded bytes rather than as the picture, and resized before anybody
+  // knows where the photo is going: keeping `img` alive to the decision below would
+  // hold nine megabytes per worker across a model request, which is a worse trade than
+  // one cheap resize spent on the minority of photos that end up excluded. A photo the
+  // size floor has already thrown out is skipped — it has no thumbnail in any branch,
+  // and its keeper is small anyway.
+  //
+  // And a failure here is printed, not returned: nothing about a derived cache is
+  // allowed to cost a photograph, which is the same bargain [`stamped`] strikes with
+  // the packet. The hole is what [`crate::thumbs::fill`] looks for next run.
+  let thumb = match (ctx.thumbs, too_small) {
+    (Some(sink), false) if sink.live() => {
+      match thumbs::encode(img, &ctx.cfg.thumbs) {
+        Ok(small) => Some(small),
+        Err(error) => {
+          eprintln!("no thumbnail for {key}: {error:#}");
+          None
+        }
+      }
+    }
+    _ => None,
+  };
 
   let stamp = naming::stamp(
     decoded
@@ -2964,6 +3041,23 @@ fn process_one(
   )?;
   let out_bytes = on_disk.len() as i64;
 
+  // A thumbnail belongs to a keeper. An exclusion does not get one — `exclude/` is
+  // where photos a person may never look at again go, and a JPEG of one is a thing to
+  // delete later and nothing else — and the write comes *after* the keeper's own, so a
+  // thumbnail is never the only proof that a photograph exists.
+  //
+  // Its name is the keeper's, taken from the path that actually landed rather than
+  // from `stem`, because `write_output` may have pushed this photo to a `-2`: two
+  // near-duplicates in one second own two names and their thumbnails have to be
+  // findable by the same rule. A thumbnail that cannot be written is printed once by
+  // the sink and left a hole; it does not touch the row, the counts or the exit.
+  if folder == Folder::Final {
+    if let (Some(sink), Some(small)) = (ctx.thumbs, thumb.as_deref())
+    {
+      sink.write(&out_path, small);
+    }
+  }
+
   let rec = Record {
     src_path: key.into(),
     size: f.size,
@@ -3028,10 +3122,19 @@ fn place_for(decision: Decision) -> Folder {
   }
 }
 
-fn encode_jpeg(img: RgbImage, quality: u8) -> Result<Vec<u8>> {
+/// Encode `img` as a JPEG at `quality`.
+///
+/// By reference, because the same pixels are encoded twice over in one photo's life:
+/// once at `[output].quality` for the keeper and once, fitted down, at
+/// `[thumbs].quality` for its thumbnail. Taking the image by value would make the
+/// second of those cost a copy of it.
+pub(crate) fn encode_jpeg(
+  img: &RgbImage,
+  quality: u8,
+) -> Result<Vec<u8>> {
   let mut buf = Vec::new();
   let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
-  enc.encode_image(&img).context("JPEG encoding")?;
+  enc.encode_image(img).context("JPEG encoding")?;
   Ok(buf)
 }
 
@@ -3133,14 +3236,15 @@ mod tests {
   mod scenario;
 
   use super::*;
+  use crate::backfill;
   use crate::config::{Paths, Workers};
-  use crate::dirs::{Dirs, Folder};
+  use crate::dirs::{Dirs, Folder, THUMBS};
   use crate::manifest::{Listing, Session, UnreadableRow};
   use crate::model::{FakeJudge, FakeWriter};
   use crate::provenance::{Identity, IdentityForm};
   use crate::rebuild::{self, Finding};
   use std::fs::{FileTimes, OpenOptions};
-  use std::time::{Duration, UNIX_EPOCH};
+  use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
   /// Makes one temp dir per call, so no two tests can share a tree.
   static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
@@ -8201,6 +8305,391 @@ mod tests {
         .count(),
       1,
       "the keeper lands in the folder it just grew"
+    );
+  }
+
+  // Thumbnails. One group rather than one test per rule scattered through the file,
+  // because the rules are about a folder the rest of the suite never looks at: see
+  // [`crate::thumbs`] for why each of them exists.
+
+  /// Where this library's thumbnails belong.
+  ///
+  /// `expect`, because every fixture here leaves `[thumbs].on` at its default — and a
+  /// test cannot claim a folder is empty without being able to say where it is.
+  fn thumbs_dir(cfg: &Config) -> PathBuf {
+    Dirs::resolve(cfg)
+      .unwrap()
+      .thumbs_dir(cfg)
+      .expect("[thumbs].on is the default")
+  }
+
+  /// What `thumbs/` holds: every name beside the moment it was last written.
+  ///
+  /// The *pair* is the point. A name on its own cannot tell a thumbnail left alone from
+  /// one re-encoded with a fresh mtime, and "nothing re-encoded the wall" is what three
+  /// of these tests claim — so each winds the clocks back with [`touch`] first and then
+  /// asserts the same list comes out.
+  fn thumbs_listing(cfg: &Config) -> Vec<(String, SystemTime)> {
+    let mut out: Vec<(String, SystemTime)> =
+      std::fs::read_dir(thumbs_dir(cfg))
+        .unwrap_or_else(|e| panic!("reading thumbnails: {e}"))
+        .flatten()
+        .map(|entry| {
+          let when = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+          (entry.file_name().to_string_lossy().into_owned(), when)
+        })
+        .collect();
+    out.sort();
+    out
+  }
+
+  /// A date in 2017, for winding a thumbnail's clock back.
+  fn wound() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(1_500_000_000)
+  }
+
+  /// The same listing with every clock set to [`wound`], so "unchanged" below means
+  /// *never opened* rather than *rewritten to something that looks the same*.
+  fn wound_thumbs(cfg: &Config) -> Vec<(String, SystemTime)> {
+    let dir = thumbs_dir(cfg);
+    for name in thumbs_listing(cfg).into_iter().map(|(n, _)| n) {
+      touch(&dir.join(name), 1_500_000_000);
+    }
+    let listed = thumbs_listing(cfg);
+    assert!(
+      listed.iter().all(|(_, when)| *when == wound()),
+      "the clocks did not move back, so nothing below proves anything"
+    );
+    listed
+  }
+
+  /// A keeper arrives with a small JPEG beside the library, under its own name.
+  ///
+  /// Two claims, both of them the contract with the frame: the thumbnail exists, and it
+  /// is named after the *keeper* and not after the source — so a rename here carries
+  /// there, and a program holding a folder listing needs nothing else to find one.
+  #[test]
+  fn a_keeper_arrives_with_a_thumbnail_named_after_it() {
+    let fx = Fixture::new("thumb-new");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    let cfg = fx.config();
+    assert_eq!(kept(&cfg, &fx.db).unwrap().keepers, 2);
+
+    let mut expected = Vec::new();
+    for src in ["a.jpg", "b.jpg"] {
+      let keeper = PathBuf::from(out_path_of(&fx, src));
+      let name =
+        keeper.file_name().unwrap().to_string_lossy().into_owned();
+      assert_ne!(
+        name, src,
+        "{src} keeps its own name, so this proves nothing"
+      );
+      let thumb = thumbs_dir(&cfg).join(&name);
+      assert!(
+        thumb.exists(),
+        "{} owes {src} a thumbnail",
+        thumb.display()
+      );
+      expected.push(name);
+    }
+    expected.sort();
+    let listed: Vec<String> =
+      thumbs_listing(&cfg).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+      listed, expected,
+      "one thumbnail per keeper, and nothing else in the folder"
+    );
+  }
+
+  /// Nothing here wants a JPEG of an exclusion.
+  ///
+  /// `exclude/` is where photos a person may never look at again go, so a thumbnail of
+  /// one is a file to delete later and nothing else. The size floor's victims never
+  /// have their pixels in hand at all, and a model's no arrives after them.
+  #[test]
+  fn an_exclusion_gets_no_thumbnail() {
+    let fx = Fixture::new("thumb-out");
+    make_jpeg(&fx.s.join("keep.jpg"), 0);
+    make_jpeg(&fx.s.join("blur.jpg"), 1);
+    let cfg = fx.config();
+    let judge = FakeJudge(|jpeg: &[u8]| {
+      Ok(Answers::complete(&[(
+        "blur",
+        if mode_of(jpeg) == 1 { 0.95 } else { 0.02 },
+      )]))
+    });
+    let ran = ingest(&cfg, OFF, &fx.db, Some(&judge), None).unwrap();
+    assert_eq!(
+      (ran.keepers, ran.exclusions),
+      (1, 1),
+      "one photo in and one photo out"
+    );
+    assert_eq!(
+      thumbs_listing(&cfg).len(),
+      1,
+      "the keeper's, and only the keeper's"
+    );
+  }
+
+  /// A hole is filled, and then nothing is made ever again.
+  ///
+  /// Three runs, and the third is the point. Delete a thumbnail and the next run
+  /// notices and makes one at `[thumbs].long_side`; the two after that leave the folder
+  /// exactly as they found it, which is the line that proves the pass is not
+  /// re-encoding the library on its way past it.
+  #[test]
+  fn a_deleted_thumbnail_is_made_and_the_next_run_makes_none() {
+    let fx = Fixture::new("thumb-hole");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    let mut cfg = fx.config();
+    // 16 rather than the default 320: the fixtures are 96px and `[output].long_side`
+    // is 32, so a default-sized thumbnail could only be an upscale — and the rule here
+    // is a shrink. The shape of one is pinned at its real size in `thumbs::tests`.
+    cfg.thumbs.long_side = 16;
+    let dir = thumbs_dir(&cfg);
+    kept(&cfg, &fx.db).unwrap();
+    let both = thumbs_listing(&cfg);
+    assert_eq!(both.len(), 2);
+
+    // One goes away — a hand, a `rm`, a folder half-copied to a new drive.
+    let gone = both[0].0.clone();
+    let kept_name = both[1].0.clone();
+    std::fs::remove_file(dir.join(&gone)).unwrap();
+    // The other one's clock is now a fact the next three runs have to keep.
+    touch(&dir.join(&kept_name), 1_500_000_000);
+
+    let again = kept(&cfg, &fx.db).unwrap();
+    assert_eq!(again.queued, 0, "the keeper was never owed anything");
+    assert!(dir.join(&gone).exists(), "the thumbnail was");
+    let made = image::open(dir.join(&gone)).unwrap();
+    assert_eq!(
+      made.width().max(made.height()),
+      16,
+      "fitted to [thumbs].long_side"
+    );
+    let survivor = thumbs_listing(&cfg)
+      .into_iter()
+      .find(|(n, _)| *n == kept_name)
+      .expect("the untouched thumbnail");
+    assert_eq!(
+      survivor.1,
+      wound(),
+      "filling one hole did not re-encode its neighbour"
+    );
+
+    let settled = thumbs_listing(&cfg);
+    assert_eq!(settled.len(), 2);
+    for _ in 0..2 {
+      assert_eq!(kept(&cfg, &fx.db).unwrap().queued, 0);
+      assert_eq!(
+        thumbs_listing(&cfg),
+        settled,
+        "a settled wall is not re-encoded by the pass that looks after it"
+      );
+    }
+  }
+
+  /// `--dry-run` prices the thumbnails like it prices the captions, and touches
+  /// nothing: no folder, no file, no `.part`.
+  ///
+  /// This is the line an operator needs before turning `[thumbs].on` on over a library
+  /// they have already ingested — `thumbs: 41220 to make` is the difference between an
+  /// afternoon planned and an afternoon wondering why the run is quiet.
+  #[test]
+  fn a_dry_run_prices_the_thumbnails_it_would_make() {
+    let fx = Fixture::new("thumb-dry");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    let cfg = fx.config();
+    kept(&cfg, &fx.db).unwrap();
+    // Empty the folder the way a first run over an existing library meets it: keepers
+    // there, thumbnails nowhere.
+    std::fs::remove_dir_all(thumbs_dir(&cfg)).unwrap();
+
+    let dirs = Dirs::resolve(&cfg).unwrap();
+    assert_eq!(
+      thumbs::fill(&dirs, &cfg, true).unwrap(),
+      2,
+      "two keepers, two holes"
+    );
+    assert!(
+      !thumbs_dir(&cfg).exists(),
+      "a run that writes nothing creates nothing, folder included"
+    );
+    assert_eq!(
+      thumbs::fill(&dirs, &cfg, true).unwrap(),
+      2,
+      "pricing twice costs twice the same, because nothing moved"
+    );
+    assert_eq!(
+      thumbs::fill(&dirs, &cfg, false).unwrap(),
+      2,
+      "the real run is the one that writes"
+    );
+    assert_eq!(
+      thumbs::fill(&dirs, &cfg, false).unwrap(),
+      0,
+      "…and the run after it makes nothing, which is the promise"
+    );
+  }
+
+  /// A packet rewrite is not a pixel change, and the wall has to be able to say so.
+  ///
+  /// `backfill` opens every keeper in `final/` and writes it back with one more
+  /// probability in its packet — the case the plan calls load-bearing for *where the
+  /// thumbnail hangs*. Hung off [`crate::provenance::write_stamped`] this pass would
+  /// re-encode the whole wall to add one number, and `describe` and `cluster` would do
+  /// it for a sentence and for a duplicate list. Hung off the encode, none of the three
+  /// can reach a thumbnail at all, and the clocks below are the proof.
+  #[test]
+  fn rewriting_a_packet_leaves_the_thumbnails_alone() {
+    let fx = Fixture::new("thumb-packet");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    let cfg = fx.config();
+    kept(&cfg, &fx.db).unwrap();
+    // Both keepers now predate the question set, which is what the pass queues.
+    asked_under_an_older_set(&fx, "a.jpg");
+    asked_under_an_older_set(&fx, "b.jpg");
+    let before = wound_thumbs(&cfg);
+    assert_eq!(before.len(), 2);
+
+    let judge = FakeJudge(|_jpeg: &[u8]| {
+      Ok(Answers::complete(&[("blur", 0.02)]))
+    });
+    let report = backfill::run(
+      &Manifest::open(&fx.db).unwrap(),
+      &judge,
+      decide::find("golden_hour").expect("golden_hour is a question"),
+      &Vec::new(),
+      1,
+      false,
+    )
+    .unwrap();
+    assert_eq!(
+      report.answered, 2,
+      "both keepers' JPEGs were rewritten"
+    );
+    assert_eq!(
+      thumbs_listing(&cfg),
+      before,
+      "…and not one thumbnail was re-encoded with them"
+    );
+  }
+
+  /// A keeper that leaves the library keeps its thumbnail.
+  ///
+  /// It is now a picture of a photo nobody draws, and deleting it would be work for a
+  /// file nobody reads — while leaving it is the whole reason a rescue is free: drag
+  /// the keeper back and its thumbnail is already right, because the bytes never
+  /// changed. `stats` may count the orphans one day; nothing here should act on them.
+  #[test]
+  fn a_keeper_that_leaves_the_library_keeps_its_thumbnail() {
+    let fx = Fixture::new("thumb-orphan");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let cfg = fx.config();
+    kept(&cfg, &fx.db).unwrap();
+    let keeper = PathBuf::from(out_path_of(&fx, "a.jpg"));
+    let name =
+      keeper.file_name().unwrap().to_string_lossy().into_owned();
+    let thumb = thumbs_dir(&cfg).join(&name);
+    touch(&thumb, 1_500_000_000);
+
+    // What the frame's × does: the JPEG leaves `final/`, and its thumbnail does not.
+    move_to(&keeper.to_string_lossy(), &fx.x);
+    let hid = kept(&cfg, &fx.db).unwrap();
+    assert_eq!(
+      hid.wrote, 0,
+      "the folder read already knew where the photo is"
+    );
+    assert_eq!(
+      thumbs_listing(&cfg),
+      vec![(name.clone(), wound())],
+      "the orphan was neither deleted nor rewritten"
+    );
+
+    // And the rescue: the keeper comes back, and so does a tile that is already right.
+    move_to(&fx.x.join(&name).to_string_lossy(), &fx.f);
+    let back = kept(&cfg, &fx.db).unwrap();
+    assert_eq!(
+      back.wrote, 0,
+      "nothing had to be made to put it back"
+    );
+    assert_eq!(
+      thumbs_listing(&cfg),
+      vec![(name, wound())],
+      "the thumbnail that never left is the one the wall draws again"
+    );
+  }
+
+  /// `[thumbs].on = false` writes nothing and reads nothing — and the folder is not
+  /// there to read.
+  ///
+  /// The second half is the reason there is no `--make-thumbs` flag and no second
+  /// branch to keep honest: a library that had thumbnails off for a year is a library
+  /// with a folder full of holes, and filling holes is the pass that already runs at
+  /// the end of every ingest, including the one with nothing queued.
+  #[test]
+  fn thumbnails_off_never_make_the_folder() {
+    let fx = Fixture::new("thumb-off");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let mut cfg = fx.config();
+    cfg.thumbs.on = false;
+    assert_eq!(kept(&cfg, &fx.db).unwrap().keepers, 1);
+    let beside = fx.f.parent().unwrap().join(THUMBS);
+    assert!(
+      !beside.exists(),
+      "a library that never turns thumbnails on is a library that never sees the \
+       folder, and {} is in somebody's `ls`",
+      beside.display()
+    );
+
+    // The way it happens in practice: the operator edits the key, and tonight's job is
+    // the wall. Nothing is re-opened, re-decoded from source, or re-asked.
+    cfg.thumbs.on = true;
+    let later = kept(&cfg, &fx.db).unwrap();
+    assert_eq!(
+      later.queued, 0,
+      "no photo was re-opened to make them"
+    );
+    assert_eq!(thumbs_listing(&cfg).len(), 1);
+  }
+
+  /// The shape decision, tested: a thumbnail is not an answer about a photo, so the
+  /// one command that reads every JPEG the folders hold does not see the folder.
+  ///
+  /// Were `thumbs` a third `Folder`, every thumbnail would be a JPEG in a verdict
+  /// folder that no row claims — an orphan finding per keeper, a `rebuild --dry-run`
+  /// that exits non-zero about a cache, and a recovered library with twice as many
+  /// photos in it as the library has.
+  #[test]
+  fn a_rebuild_never_sees_the_thumbnails() {
+    let fx = Fixture::new("thumb-rebuild");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    make_jpeg(&fx.s.join("b.jpg"), 1);
+    let cfg = fx.config();
+    kept(&cfg, &fx.db).unwrap();
+    assert_eq!(
+      std::fs::read_dir(thumbs_dir(&cfg)).unwrap().count(),
+      2,
+      "the folder is standing, and full"
+    );
+
+    let report = reported(&cfg, &fx.db);
+    assert!(
+      report.findings.is_empty(),
+      "a cache is not a finding: {:?}",
+      report.findings
+    );
+    assert_eq!(
+      thumbs_listing(&cfg).len(),
+      2,
+      "and a rebuild writes no thumbnails either"
     );
   }
 }

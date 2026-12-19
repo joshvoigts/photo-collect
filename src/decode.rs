@@ -185,7 +185,14 @@ pub fn decode(
   })
 }
 
-fn fit(img: RgbImage, long_side: u32) -> RgbImage {
+/// Resize so the long side is at most `long_side` pixels, keeping the source's
+/// aspect ratio and never upscaling.
+///
+/// `pub(crate)` because the thumbnail is fitted by this function and not by a second
+/// one: "resized to fit, source shape kept, nothing padded out to a square" is the
+/// rule a tile and the photo it grows into have to agree about, and two
+/// implementations of it are two chances to disagree. See [`crate::thumbs`].
+pub(crate) fn fit(img: RgbImage, long_side: u32) -> RgbImage {
   let (w, h) = (img.width(), img.height());
   let long = w.max(h);
   if long == 0 || long <= long_side {

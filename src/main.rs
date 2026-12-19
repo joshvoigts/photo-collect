@@ -18,6 +18,7 @@ mod pipeline;
 mod progress;
 mod provenance;
 mod rebuild;
+mod thumbs;
 mod walk;
 
 use manifest::Manifest;

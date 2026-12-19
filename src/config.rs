@@ -74,6 +74,26 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 #                                         # permanent as the photos, because a hashed folder cannot be turned
 #                                         # back into one without the value it was hashed with.
 
+# [thumbs]
+# on = true                                # write a small JPEG for every keeper, in `thumbs/`
+#                                         # beside `final/`. On by default because the thing they
+#                                         # are for is another program pointed at `final/`, and a
+#                                         # feature that has to be switched on to be seen is a
+#                                         # feature that ships off. The honest cost of that default
+#                                         # is one run over an existing library: every keeper it has
+#                                         # already decided about gets decoded once to fill the hole,
+#                                         # which is minutes on a big library and prints as it goes.
+# long_side = 320                          # the long edge of a thumbnail, resized to *fit*. The
+#                                         # source's shape is kept and nothing is padded out to a
+#                                         # square, so a tile and the photo it grows into agree about
+#                                         # where the picture's edges are. Changing this does not
+#                                         # re-make the thumbnails already there: they are keyed on
+#                                         # nothing but their name, and emptying `thumbs/` is what
+#                                         # asks for them again.
+# quality = 72                             # JPEG quality. Low on purpose: these are drawn at a
+#                                         # fraction of their pixels and are never the thing a person
+#                                         # stops on.
+
 # [workers]
 # count = 8                              # omitted or 0 = one per CPU
 
@@ -133,6 +153,7 @@ pub struct Config {
   pub model: Model,
   pub dedup: Dedup,
   pub output: Output,
+  pub thumbs: Thumbs,
   pub workers: Workers,
   pub occasions: Occasions,
   pub describe: Describe,
@@ -296,6 +317,47 @@ impl Output {
     let floor = self.min_long_side;
     (floor > 0 && w.max(h) < floor)
       .then(|| format!("too small: {w}x{h}"))
+  }
+}
+
+/// Small JPEGs of the keepers, one per keeper, in `thumbs/` beside them.
+///
+/// A thumbnail is a *cache* and not a record, which is the whole shape of the
+/// feature: it is made where the keeper's pixels are produced, nothing reads it
+/// back, and a library that deletes the folder loses only the decode the next run
+/// pays to fill it in again — `stats` says the same thing either way. What it is for
+/// is another program drawing a wall of photos without dragging the library across a
+/// network, and [`crate::thumbs`] holds the folder's rules.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Thumbs {
+  /// Whether small JPEGs are written at all.
+  ///
+  /// `false` writes nothing and reads nothing, and turning it back on later is the
+  /// same pass that fills in a deleted folder — there is no second code path, and so
+  /// no way for a library that had thumbs off for a year to grow thumbs that mean
+  /// something different.
+  pub on: bool,
+  /// The long edge of one, resized to *fit*.
+  ///
+  /// Fit rather than centre-cropped to a square, and that is the one key here another
+  /// program's animation depends on: a viewer that draws a tile and then the whole
+  /// photo with the same "fit this box" maths needs the tile's picture edges to be the
+  /// photo's. A square thumbnail looks better on its own and jumps at the handover.
+  /// Held down by [`crate::thumbs::tests`], on a landscape and a portrait.
+  pub long_side: u32,
+  /// JPEG quality, low on purpose: these are drawn at a fraction of their own
+  /// pixels.
+  pub quality: u8,
+}
+
+impl Default for Thumbs {
+  fn default() -> Self {
+    Self {
+      on: true,
+      long_side: 320,
+      quality: 72,
+    }
   }
 }
 
@@ -491,6 +553,23 @@ impl Config {
                 self.dedup.near_threshold
             );
     }
+    // Checked whether or not `[thumbs].on`, for the reason every other key here is:
+    // a run that refuses a nonsense number says so once at startup, and a run that
+    // accepts it says so on every photo. A `long_side` of 0 would resize every
+    // keeper to nothing and `quality = 0` fails the encoder, and neither is a thing
+    // the pass can do anything but print.
+    if !(1..=8192).contains(&self.thumbs.long_side) {
+      bail!(
+        "[thumbs] long_side must be between 1 and 8192, got {}",
+        self.thumbs.long_side
+      );
+    }
+    if !(1..=100).contains(&self.thumbs.quality) {
+      bail!(
+        "[thumbs] quality must be between 1 and 100, got {}",
+        self.thumbs.quality
+      );
+    }
     let m = &self.model;
     // The one number the decision reads, so the one worth refusing an
     // impossible value for: at 1.4 nothing is ever excluded by content, and a
@@ -642,6 +721,11 @@ mod tests {
     assert_eq!(c.output.long_side, 2048);
     assert_eq!(c.output.quality, 92);
     assert_eq!(c.output.min_long_side, 640);
+    // Thumbnails are on, and small: the one consumer is a frame pointed at
+    // `final/`, and a feature that must be enabled to be seen ships off.
+    assert!(c.thumbs.on);
+    assert_eq!(c.thumbs.long_side, 320);
+    assert_eq!(c.thumbs.quality, 72);
     // The width that keeps one event whole, and the point at which a run of
     // photos stops being worth a line in a listing.
     assert_eq!(c.occasions.gap_hours, 4.0);

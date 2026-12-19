@@ -1153,6 +1153,17 @@ pub fn restamp(
 /// only the bytes change. Both passes that revisit a keeper write through here:
 /// "one function owns every stamped byte" is a claim about files as well as about
 /// the packet inside them, and a half-written JPEG is the way that claim breaks.
+///
+/// **Which is also why a keeper's mtime means nothing about the photograph.** This
+/// runs for a caption, for a folded-in duplicate list and for a backfilled category,
+/// none of which had anything to do with when the picture was taken, so `mtime` after
+/// one of those is "the last time this tool rewrote a packet" — and a run asked only
+/// to refresh packets leaves every modification time in the library reading *today*.
+/// Nothing here sorts on it and nothing should: the capture time is the first fifteen
+/// characters of the file's name, and that is exact. If it is ever wanted, the place
+/// is here rather than at a call site — after the bytes land, from the packet's own
+/// `taken` — because there are three call sites today, the fourth forgets, and a stamp
+/// applied before the write is not applied at all.
 pub fn write_stamped(path: &Path, jpeg: &[u8]) -> Result<()> {
   let tmp = path.with_extension("jpg.part");
   std::fs::write(&tmp, jpeg)
