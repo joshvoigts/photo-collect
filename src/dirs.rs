@@ -122,15 +122,18 @@ pub struct Dirs {
 
 /// The folder of small JPEGs that sits beside the keepers.
 ///
-/// Spelled once, because two programs read the name: this one writes it, and
-/// `photo-frame` leaves the folder its own `PHOTO_THUMBS` names out of its scan, where
-/// that key also defaults to `thumbs`. **The frame skips a path it was told about, not
-/// a name**, so the two agree for as long as `thumbs/` is a child of whatever
-/// `PHOTO_ROOT` the frame is pointed at — the ordinary layout, and the one worth
-/// aiming at — and stop agreeing the moment `[paths].final` sits deeper than that, at
-/// which point the frame walks the cache and pages several hundred small copies of
-/// every keeper past as photographs. Nothing here can reach over and fix that; the
-/// constant is at least the spelling both sides have to mean.
+/// Spelled once, because two programs read it: this one writes the name, and
+/// `photo-frame` keeps a folder of that name out of its scan wherever it turns up — a
+/// small copy ends in `.jpg`, which is the only test the frame's walk makes, so it is
+/// recognised by name rather than by a configured path that could miss it.
+///
+/// What the *name* cannot settle is where a tile is found. The frame serves a
+/// thumbnail at the photo's own path relative to its `PHOTO_ROOT`, so the mapping
+/// works when that root is the folder holding the keepers — the layout the frame's own
+/// README asks for — and a root one level up finds the cache but looks inside it for a
+/// `final/` that was never written there. Tiles then fall back to the full photos,
+/// which is slow rather than wrong, and the name rule is what stops that same
+/// too-high root from drawing the cache as photographs.
 pub const THUMBS: &str = "thumbs";
 
 impl Dirs {
