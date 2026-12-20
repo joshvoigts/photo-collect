@@ -499,5 +499,5 @@ A format this build can't decode is recorded as `unsupported` and skipped, count
 ## Documentation
 
 - [docs/design.md](docs/design.md) — why it works this way. The reasoning behind every choice above, including the ones that look like quirks.
-- [PLAN.md](PLAN.md) — the plan in progress: the two things the last phase left open, a corrupt file retried forever and the folders read only at the front of a run.
-- `docs/plan-v1.md` … `docs/plan-v5.md` — the retired records of the five phases the tool has gone through. `plan-v5.md` is the one that ended at two folders and a manifest that is only a cache. When a document and the code disagree, the code is right.
+- [docs/plan.md](docs/plan.md) — the plan in progress, always at that path: version the library, stop re-decoding a file that refuses to be read, stamp the packet at encode, and where a disagreement repairs itself rather than reporting.
+- [docs/archive/](docs/archive/) — the retired record of each finished phase, with the table that resolves the `vN step M` citations in code comments. When a document and the code disagree, the code is right.

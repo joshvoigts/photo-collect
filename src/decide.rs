@@ -83,7 +83,7 @@ pub struct Question {
 /// photo having been taken at one. The rest of an occasion — the four hundred
 /// shots of a stranger's elbow by the buffet — is not in any frame; it comes out
 /// of capture times clustering, which is derived rather than asked (see the
-/// occasions step in docs/plan-v2.md). The same rule shapes `golden_hour`, which
+/// occasions step in docs/archive/plan-v2.md). The same rule shapes `golden_hour`, which
 /// is named for the *light* rather than for sunset: no frame says whether the sun
 /// is coming up or going down, and the sun itself is often out of the picture, so
 /// what a stranger can actually answer from the photo is whether the light is low

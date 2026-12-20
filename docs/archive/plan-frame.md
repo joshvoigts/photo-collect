@@ -1,6 +1,6 @@
 # photo-collect — plan: capture time and thumbnails for the frame
 
-> **A request from a sibling, not a sixth round of the internal roadmap.** photo-frame wants three things from this tool's output: a way to order its new thumbnail wall by capture time, small images to draw in that wall, and file modification times that mean something. Read against this tree, the answer is that the first is **already written twice over**, the third is **unusable here and not worth fixing**, and the second is the only real work in the document. `PLAN.md` stays the current plan; this one is scoped to what another program reads.
+> **Shipped, and retired here** — the one real step below, `thumbs/`, is in the tool and in README, and [the archive](README.md) says what the rest of it settled. **A request from a sibling, not a sixth round of the internal roadmap.** photo-frame wants three things from this tool's output: a way to order its new thumbnail wall by capture time, small images to draw in that wall, and file modification times that mean something. Read against this tree, the answer is that the first is **already written twice over**, the third is **unusable here and not worth fixing**, and the second is the only real work in the document. [../plan.md](../plan.md) is the current plan; this one was scoped to what another program reads.
 >
 > **Nothing has to be migrated.** Thumbnails are additive, no existing file changes its bytes, and a library that never turns them on is a library that never sees the folder.
 >

@@ -1,6 +1,6 @@
 # photo-collect — plan: see the library
 
-Four steps on top of shipped v1 (`docs/plan-v1.md`): faces, occasions, descriptions, naming occasions. Each ships alone and each is separable — pick them in whatever order you want. One ordering is genuinely load-bearing and it is named under step 4: naming needs occasions and descriptions to exist. Faces is not load-bearing for anything (see step 2).
+Four steps on top of shipped v1 (`plan-v1.md`): faces, occasions, descriptions, naming occasions. Each ships alone and each is separable — pick them in whatever order you want. One ordering is genuinely load-bearing and it is named under step 4: naming needs occasions and descriptions to exist. Faces is not load-bearing for anything (see step 2).
 
 Shipped: occasions (step 2), descriptions (step 3), naming (step 4). What is left is faces, which nothing waits for.
 
