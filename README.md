@@ -5,11 +5,15 @@ Turns a sprawling photo library into one flat folder of curated JPEGs.
 It reads your originals — never copying or modifying them — converts each new photo to a 2048px oriented JPEG, drops exact and near duplicates, and asks a small local model sixteen yes/no questions about what's in the picture. Keepers land in `final/`, and everything else — what the model would throw out, what the size floor threw out, what a person vetoed — lands in `exclude/`. A photo a run couldn't decide gets no file at all and is asked again next time.
 
 ```
-final/    keepers — one flat folder, named for when the photo was taken
-exclude/  out of the library, every one of them with a JPEG
+library/
+  final/    keepers — one flat folder, named for when the photo was taken
+  exclude/  out of the library, every one of them with a JPEG
+  thumbs/   one small copy per keeper, for a wall display
 ```
 
-Correcting the tool is a drag and a drop: the folder a JPEG ends up in is the answer. No SQL to fix a wrong call, and nothing to re-enter.
+One setting names where all of that lives: `[paths] library = "/mnt/photos"`. Write `final` and `exclude` themselves only to rename a folder (`final = "keepers"`, still under the library) or to put one on another mount, which means dropping `library` — an absolute path beside a library is refused rather than silently prefixed, because the two would disagree about where the library is. A whole path on `--final` or `--exclude` still re-roots one run: the flag is the later word, and it takes the prefix with it while the folder the flag never mentions stays in the library. A wall display from [photo-frame](../photo-frame) is aimed at the same folder by its `PHOTO_LIBRARY` and derives the same three names, so the two agree by construction: a hide pressed on the glass renames a file into the `exclude/` that the next `ingest` reconciles, and neither program has to be told where the other's work is.
+
+Correcting the tool is a drag and a drop: the folder a JPEG ends up in is the answer. No SQL to fix a wrong call, and nothing to re-enter. One level deep and `.jpg` only is the reach of that answer — a JPEG dropped into a subfolder of `exclude/`, or spelled `.jpeg`, is in the library and read by nothing.
 
 There is no queue. A photo whose answers clear no bar is excluded rather than parked, because a folder someone has to work through is a decision that never gets made — and an exclusion is cheap to undo: its JPEG is in `exclude/`, and dragging it into `final/` is the whole appeal.
 
@@ -20,7 +24,7 @@ Runs on macOS and Linux, one binary, no runtime system dependencies (SQLite is c
 ```sh
 cargo build --release
 photo-collect init                                        # writes $XDG_CONFIG_HOME/photo-collect/config.toml
-$EDITOR ~/.config/photo-collect/config.toml               # set [paths] and [model].url
+$EDITOR ~/.config/photo-collect/config.toml               # set [paths].library, [paths].sources, [model].url
 photo-collect ingest --dry-run                            # what would be processed
 photo-collect ingest                                      # convert, dedupe, decide, place
 ```
@@ -229,9 +233,11 @@ Everything but `disagrees`, `unstamped` and `unreadable` is settled by `ingest` 
 
 ```toml
 [paths]
+library = "/mnt/photos"                   # the one line a library needs: keepers go to <library>/final,
+                                          # exclusions to <library>/exclude, small copies to <library>/thumbs
 sources = ["/mnt/share/path/to/photos"]   # originals, scanned recursively
-final   = "/mnt/usb/photos/final"         # keepers, one flat folder
-exclude = "/mnt/usb/photos/exclude"       # out of the library; every exclusion keeps a JPEG here
+final   = "final"                         # a folder name beside a library; a whole path only with none
+exclude = "exclude"                       # out of the library; every exclusion keeps a JPEG here
 
 [model]
 url  = "http://192.0.2.50:8080"         # llama-server base URL; a trailing /v1 is tolerated.

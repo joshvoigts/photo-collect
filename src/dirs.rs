@@ -123,52 +123,115 @@ pub struct Dirs {
 /// The folder of small JPEGs that sits beside the keepers.
 ///
 /// Spelled once, because two programs read it: this one writes the name, and
-/// `photo-frame` keeps a folder of that name out of its scan wherever it turns up — a
-/// small copy ends in `.jpg`, which is the only test the frame's walk makes, so it is
-/// recognised by name rather than by a configured path that could miss it.
+/// `photo-frame` serves a thumbnail at the photo's own path relative to the keepers,
+/// so `<library>/thumbs/<keeper>.jpg` is the entire mapping between them — a rename
+/// carries, a move carries, and no database is needed to find a small copy.
 ///
-/// What the *name* cannot settle is where a tile is found. The frame serves a
-/// thumbnail at the photo's own path relative to its `PHOTO_ROOT`, so the mapping
-/// works when that root is the folder holding the keepers — the layout the frame's own
-/// README asks for — and a root one level up finds the cache but looks inside it for a
-/// `final/` that was never written there. Tiles then fall back to the full photos,
-/// which is slow rather than wrong, and the name rule is what stops that same
-/// too-high root from drawing the cache as photographs.
+/// The frame no longer has to *recognise* this folder, which is worth writing down
+/// because it once did, and badly: it walked whatever folder it was pointed at and
+/// refused any directory called `thumbs` it met, because a small copy ends in `.jpg`
+/// and that is the only test its walk applies. It is pointed at a library now and
+/// walks `<library>/final` alone, so a cache beside the keepers is out of the way by
+/// position — and both programs are aimed at that one library folder, here by
+/// `[paths].library` and there by `PHOTO_LIBRARY`, which is the whole of how they
+/// find each other's work. What they share is a layout, not a rule about a name: a
+/// frame aimed at a folder with no `final/` under it fails at startup instead of
+/// quietly paging small copies past as photographs.
 pub const THUMBS: &str = "thumbs";
+
+/// The two answer folders by name, for a library that does not name them.
+///
+/// These are the same three words as [`THUMBS`], and together they are the
+/// layout `photo-frame` derives from its `PHOTO_LIBRARY`: `<library>/final`,
+/// `<library>/exclude`, `<library>/thumbs`. Two programs, one folder written
+/// down, and no setting on either side that can point somewhere the other will
+/// not look — which is the whole reason `[paths].library` exists. The frame
+/// derives all three from the folder it is given; here a folder may still be
+/// named (`final = "keepers"`), and only the prefix is shared.
+const FINAL: &str = "final";
+const EXCLUDE: &str = "exclude";
+
+/// One folder under a prefix: the name config gives it where config gives one —
+/// a whole path contributes only its last component, which is what lets a
+/// library or an `--at` keep a folder someone renamed — and the default
+/// otherwise. No filesystem, no canonicalizing; see [`Dirs::spelled`].
+fn under(
+  prefix: &Path,
+  configured: Option<&Path>,
+  default: &str,
+) -> PathBuf {
+  let name = configured
+    .and_then(|p| p.file_name())
+    .map(|n| n.to_string_lossy().into_owned())
+    .unwrap_or_else(|| default.to_string());
+  prefix.join(name)
+}
 
 impl Dirs {
   /// Resolve without creating, so a rebuild can run against a library whose
   /// folders are missing. A path that cannot be canonicalized is used as
   /// given; that only happens when it does not exist yet.
   pub fn resolve(cfg: &Config) -> Result<Self> {
-    let final_dir = cfg.paths.final_dir.as_ref().context(
-      "no final directory: set [paths].final or pass --final",
+    // Both spellings of a library come through one join. `[paths].library`
+    // says the prefix and the two keys then contribute a name; without it each
+    // key is a whole path, exactly as it always was. This adds what a run
+    // needs on top of the join: the refusal to go anywhere without either, and
+    // the canonical spelling the rows use.
+    let (final_dir, exclude_dir) = Self::spelled(cfg);
+    let final_dir = final_dir.context(
+      "no final directory: set [paths].library, or [paths].final, or pass --final",
     )?;
-    let exclude_dir = cfg.paths.exclude.as_ref().context(
-      "no exclude directory: set [paths].exclude or pass --exclude",
+    let exclude_dir = exclude_dir.context(
+      "no exclude directory: set [paths].library, or [paths].exclude, or pass --exclude",
     )?;
     Ok(Self {
-      final_dir: canonical(final_dir),
-      exclude_dir: canonical(exclude_dir),
+      final_dir: canonical(&final_dir),
+      exclude_dir: canonical(&exclude_dir),
     })
+  }
+
+  /// The two folders as the config *spells* them: library prefix applied where
+  /// there is one, nothing canonicalized, nothing required to exist, and `None`
+  /// for a folder the config says nothing about.
+  ///
+  /// A run echoes this before it reads a thing, and the spelling worth
+  /// checking a terminal against is the one the operator typed. Resolve into
+  /// real paths with [`Dirs::resolve`] instead, which is also what `jpegs()`
+  /// and a `rebuild` go by.
+  pub fn spelled(cfg: &Config) -> (Option<PathBuf>, Option<PathBuf>) {
+    let one = |configured: Option<&Path>, default: &str| {
+      cfg
+        .paths
+        .library
+        .as_deref()
+        .map(|library| under(library, configured, default))
+        .or_else(|| configured.map(Path::to_path_buf))
+    };
+    (
+      one(cfg.paths.final_dir.as_deref(), FINAL),
+      one(cfg.paths.exclude.as_deref(), EXCLUDE),
+    )
   }
 
   /// The library rooted at a folder instead of at `[paths]`.
   ///
   /// The folder *names* still come from config where config has them, so a
   /// library whose keeper folder is called `keepers` rebuilds from a backup the
-  /// way it ingests normally. What `--at` changes is the prefix, not the layout.
+  /// way it ingests normally. What `--at` changes is the prefix, not the layout
+  /// — which is also all `[paths].library` does, and why both go through
+  /// [`under`].
   pub fn from_root(root: &Path, cfg: &Config) -> Self {
-    let pick = |configured: Option<&Path>, default: &str| {
-      let name = configured
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| default.to_string());
-      canonical(&root.join(name))
-    };
     Self {
-      final_dir: pick(cfg.paths.final_dir.as_deref(), "final"),
-      exclude_dir: pick(cfg.paths.exclude.as_deref(), "exclude"),
+      final_dir: canonical(&under(
+        root,
+        cfg.paths.final_dir.as_deref(),
+        FINAL,
+      )),
+      exclude_dir: canonical(&under(
+        root,
+        cfg.paths.exclude.as_deref(),
+        EXCLUDE,
+      )),
     }
   }
 
@@ -421,6 +484,7 @@ mod tests {
     }
     let cfg = Config {
       paths: Paths {
+        library: None,
         sources: vec![],
         final_dir: Some(final_dir.clone()),
         exclude: Some(exclude.clone()),
@@ -470,6 +534,7 @@ mod tests {
     std::fs::create_dir_all(&keepers).unwrap();
     let cfg = Config {
       paths: Paths {
+        library: None,
         sources: vec![],
         final_dir: Some(PathBuf::from("/live/keepers")),
         exclude: Some(PathBuf::from("/live/exclude")),
@@ -481,6 +546,86 @@ mod tests {
     assert_eq!(dirs.final_dir, keepers);
     assert_eq!(dirs.exclude_dir, root.join("exclude"));
     assert_eq!(dirs.present().count(), 2);
+  }
+
+  /// `[paths].library` on its own is the whole layout. This is the assertion
+  /// that matters between the two programs: the three folders it names are the
+  /// three `photo-frame` derives from the same path in its `PHOTO_LIBRARY`, so
+  /// the only thing an operator writes twice is one folder, and there is no
+  /// second path left to get wrong.
+  ///
+  /// Nothing exists on disk here, and that is deliberate: a path that cannot be
+  /// canonicalized is used as given, which is what lets `rebuild` run against a
+  /// library it has not made yet.
+  #[test]
+  fn a_library_is_the_whole_layout() {
+    let cfg = Config {
+      paths: Paths {
+        library: Some(PathBuf::from("/mnt/photos")),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let dirs = Dirs::resolve(&cfg).unwrap();
+    assert_eq!(dirs.final_dir, PathBuf::from("/mnt/photos/final"));
+    assert_eq!(
+      dirs.exclude_dir,
+      PathBuf::from("/mnt/photos/exclude")
+    );
+    assert_eq!(
+      dirs.thumbs_dir(&cfg),
+      Some(PathBuf::from("/mnt/photos/thumbs")),
+      "the cache a wall draws its tiles from, next door to the keepers"
+    );
+  }
+
+  /// A library and a folder *name* compose: the name is the operator's, the
+  /// prefix is the library's. The same respect for a configured name that
+  /// `--at` pays, which is why both go through one join rather than two.
+  #[test]
+  fn a_library_keeps_a_named_folder_it_is_given() {
+    let cfg = Config {
+      paths: Paths {
+        library: Some(PathBuf::from("/mnt/photos")),
+        final_dir: Some(PathBuf::from("keepers")),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let dirs = Dirs::resolve(&cfg).unwrap();
+    assert_eq!(dirs.final_dir, PathBuf::from("/mnt/photos/keepers"));
+    assert_eq!(
+      dirs.exclude_dir,
+      PathBuf::from("/mnt/photos/exclude"),
+      "the unnamed folder still takes the library's own default"
+    );
+  }
+
+  /// What a run echoes before it reads anything: the prefix applied to both,
+  /// nothing canonicalized, and a folder the config says nothing about still
+  /// reported as unset rather than guessed at. Without this a library would
+  /// announce `(not set)` while writing thirty thousand keepers.
+  #[test]
+  fn spelled_folders_name_the_library() {
+    let cfg = Config {
+      paths: Paths {
+        library: Some(PathBuf::from("/mnt/photos")),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    assert_eq!(
+      Dirs::spelled(&cfg),
+      (
+        Some(PathBuf::from("/mnt/photos/final")),
+        Some(PathBuf::from("/mnt/photos/exclude"))
+      )
+    );
+    assert_eq!(
+      Dirs::spelled(&Config::default()),
+      (None, None),
+      "and a config that says nothing is echoed as saying nothing"
+    );
   }
 
   /// What each folder holds, tagged with the folder that holds it — the one listing

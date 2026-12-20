@@ -1494,6 +1494,7 @@ mod tests {
       let lib = self.s.parent().unwrap().join("lib");
       let mut cfg = Config {
         paths: Paths {
+          library: None,
           sources: vec![self.s.clone()],
           final_dir: Some(lib.join("final")),
           exclude: Some(self.exclude.clone()),
@@ -1861,6 +1862,7 @@ mod tests {
       lose(&fx.db);
       let blind = Config {
         paths: Paths {
+          library: None,
           sources: vec![],
           ..cfg.paths.clone()
         },
@@ -1967,6 +1969,7 @@ mod tests {
 
     let blind = Config {
       paths: Paths {
+        library: None,
         sources: vec![],
         ..cfg.paths.clone()
       },

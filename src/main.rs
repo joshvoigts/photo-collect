@@ -206,12 +206,14 @@ fn main() -> Result<()> {
       if !source.is_empty() {
         cfg.paths.sources = source;
       }
-      if final_dir.is_some() {
-        cfg.paths.final_dir = final_dir;
-      }
-      if exclude.is_some() {
-        cfg.paths.exclude = exclude;
-      }
+      // A whole path on the command line re-roots this run, which is the same
+      // claim `[paths].library` makes, so the flag takes the prefix with it.
+      // `with_folder_flags` spells out what the prefix was carrying first, so
+      // the folder the flag did *not* name stays in its library instead of
+      // becoming a bare name against the current directory — and a bare *name*
+      // on a flag keeps the prefix outright, because a prefix is all a name can
+      // disagree about.
+      cfg = cfg.with_folder_flags(final_dir, exclude);
       if server.is_some() {
         cfg.model.url = server;
       }

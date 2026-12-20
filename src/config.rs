@@ -1,4 +1,5 @@
 use crate::decide::{self, Criteria};
+use crate::dirs::Dirs;
 use crate::provenance::{self, IdentityForm};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer};
@@ -15,10 +16,23 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 # Every path can also be given as a CLI flag, which overrides this file.
 
 [paths]
+# library = "/mnt/photos"                # the folder this library lives in, and the one line a
+#                                         # library needs: keepers go to <library>/final, exclusions
+#                                         # to <library>/exclude, and the small copies a wall draws
+#                                         # to <library>/thumbs. A frame is pointed at the same
+#                                         # folder by photo-frame's PHOTO_LIBRARY and derives the
+#                                         # same three names, so neither program looks for the
+#                                         # other's work. Where this is set, final and exclude
+#                                         # below contribute a folder NAME only (final = "keepers");
+#                                         # an absolute path beside a library is refused, because
+#                                         # the two would disagree about where the library is.
 # sources = ["/mnt/share/path/to/photos"]  # originals; scanned recursively, never modified.
 #                                          # Several roots are one library: a photo
 #                                          # found under two of them dedupes like any copy.
-# final  = "/mnt/usb/photos/final"       # keepers, one flat folder
+# final  = "/mnt/usb/photos/final"       # keepers, one flat folder. A whole path names the folder
+#                                         # itself only when no library is set; beside a library the
+#                                         # key carries a NAME (final = "keepers") and a whole path
+#                                         # there is refused, the same as exclude's.
 # exclude = "/mnt/usb/photos/exclude"    # out of the library: the model's no, or yours.
 #                                         # Every exclusion keeps a JPEG here: the folder
 #                                         # is the record of what is out. Space is
@@ -171,6 +185,30 @@ pub struct Paths {
   /// how much you have to type rather than about what the key used to be called.
   #[serde(deserialize_with = "one_or_many")]
   pub sources: Vec<PathBuf>,
+  /// The folder a library lives in: the prefix for every folder this tool
+  /// writes, and the one line a library needs.
+  ///
+  /// With it set, `final` and `exclude` below contribute a folder **name**
+  /// only — `final = "keepers"` under a library of `/mnt/photos` is
+  /// `/mnt/photos/keepers` — and a folder the config does not name falls to
+  /// its default, so `library = "/mnt/photos"` alone gives
+  /// `<library>/final`, `<library>/exclude`, and the thumbnails a wall draws
+  /// at `<library>/thumbs`. `photo-frame` is pointed at the same folder by its
+  /// `PHOTO_LIBRARY` and derives the same three names, which is the whole of
+  /// how two programs find each other's work without either reading the
+  /// other's files.
+  ///
+  /// **An absolute `final` or `exclude` beside a library is refused**, by
+  /// [`Config::validate`]. The two would disagree about where the library
+  /// lives, and honouring the prefix while a person believes the path they
+  /// wrote is honoured is the quiet half of that mistake. A name says what a
+  /// library can use; a whole path says "no library", and says it by itself.
+  ///
+  /// `--final` and `--exclude` still take a whole path for one run: a flag is
+  /// the later word, and re-rooting a run by hand is what they are for. The
+  /// folder the flag leaves alone keeps this prefix, which is the part that has
+  /// to be spelled out on the way — see [`Config::with_folder_flags`].
+  pub library: Option<PathBuf>,
   #[serde(rename = "final")]
   pub final_dir: Option<PathBuf>,
   /// Where photos that are out of the library live: the model's exclusions,
@@ -523,10 +561,83 @@ impl Config {
     })
   }
 
+  /// `[paths]` with `ingest`'s `--final` and `--exclude` folded in.
+  ///
+  /// A flag is the later word, and a **whole path** on one is the same claim
+  /// `[paths].library` makes — where the library is — so the prefix goes with it.
+  /// But it goes only after it has spelled out what it was carrying, because a
+  /// flag re-roots *one* folder and `library` is the prefix for *both*. Dropping
+  /// the key plainly left the folder the flag never mentioned to be read against
+  /// the current directory: `library = "/mnt/photos"` with `final = "keepers"`
+  /// and an `--exclude /tmp/trial` resolved the keepers to a bare `keepers`,
+  /// which `Dirs::prepare` then created where the operator happened to be
+  /// standing. [`Dirs::spelled`] is the join every other reader uses, so a
+  /// frozen folder is spelled what the run would have echoed.
+  ///
+  /// The absolute flag is kept as given rather than frozen: a whole path through
+  /// that join loses everything but its last component, which is what a *name*
+  /// under a prefix means and not what a hand-typed path means. A bare name on a
+  /// flag (`--final keepers`) disagrees with a prefix about nothing, so the
+  /// library stays where it is and [`Config::validate`] keeps its refusal.
+  pub fn with_folder_flags(
+    mut self,
+    final_dir: Option<PathBuf>,
+    exclude: Option<PathBuf>,
+  ) -> Self {
+    let whole = |flag: &Option<PathBuf>| {
+      flag.as_deref().is_some_and(|p| p.is_absolute())
+    };
+    if final_dir.is_some() {
+      self.paths.final_dir = final_dir.clone();
+    }
+    if exclude.is_some() {
+      self.paths.exclude = exclude.clone();
+    }
+    if !whole(&final_dir) && !whole(&exclude) {
+      return self;
+    }
+    let honoured = |flag: &Option<PathBuf>,
+                    spelled: Option<PathBuf>| {
+      if whole(flag) {
+        flag.clone()
+      } else {
+        spelled
+      }
+    };
+    let (final_now, exclude_now) = Dirs::spelled(&self);
+    self.paths.final_dir = honoured(&final_dir, final_now);
+    self.paths.exclude = honoured(&exclude, exclude_now);
+    self.paths.library = None;
+    self
+  }
+
   /// Reject nonsense once, here, rather than turning a typo into thousands of
   /// identical per-file errors: `long_side = 0` yields a zero-sized resize and
   /// `quality = 0` fails the JPEG encoder, on every single photo.
   pub fn validate(&self) -> Result<()> {
+    // A library *is* the prefix, so an absolute folder beside it is two
+    // answers to one question, and the run refuses rather than picking one:
+    // writing `<library>/final` while the operator believes `/srv/disk/final`
+    // is honoured fills a folder nobody pointed at and leaves theirs empty. A
+    // flag may still take a whole path, because there the later word steps on
+    // the library knowingly — and it is [`Config::with_folder_flags`] that
+    // drops the prefix, before this ever sees the pair.
+    if let Some(library) = self.paths.library.as_deref() {
+      let both = [
+        ("final", self.paths.final_dir.as_deref()),
+        ("exclude", self.paths.exclude.as_deref()),
+      ];
+      for (key, path) in both {
+        if path.is_some_and(|p| p.is_absolute()) {
+          bail!(
+            "[paths] {key} is an absolute path and [paths] library is set \
+             ({}): a library is the prefix, so give {key} a folder name \
+             ({key} = \"keepers\") or drop library",
+            library.display()
+          );
+        }
+      }
+    }
     if !(1..=8192).contains(&self.output.long_side) {
       bail!(
         "[output] long_side must be between 1 and 8192, got {}",
@@ -885,6 +996,174 @@ mod tests {
     let c: Config =
       toml::from_str("[paths]\nsources = \"/a\"").unwrap();
     assert_eq!(c.paths.sources, vec![PathBuf::from("/a")]);
+  }
+
+  /// The one line a library needs, and the reason `[paths]` has a key that is
+  /// not a whole path: `library` is the folder, and the folders inside it are
+  /// layout rather than settings. `photo-frame` is told the same folder.
+  #[test]
+  fn a_library_is_one_key_and_needs_no_other() {
+    let c: Config =
+      toml::from_str("[paths]\nlibrary = \"/mnt/photos\"").unwrap();
+    assert_eq!(c.paths.library, Some(PathBuf::from("/mnt/photos")));
+    assert!(c.paths.final_dir.is_none());
+    assert!(c.paths.exclude.is_none());
+    c.validate().unwrap();
+  }
+
+  /// A library takes a folder *name* and refuses a whole path. The name is a
+  /// fact a prefix can carry; the absolute path is a second answer to "where is
+  /// this library", and honouring the prefix while a person believes their path
+  /// is honoured is the quiet half of that mistake. With no library, the same
+  /// two paths are the old spelling and read as they always did.
+  #[test]
+  fn a_library_takes_names_and_refuses_whole_paths() {
+    let renamed =
+      "[paths]\nlibrary = \"/mnt/photos\"\nfinal = \"keepers\"";
+    toml::from_str::<Config>(renamed)
+      .unwrap()
+      .validate()
+      .unwrap();
+
+    let whole = "[paths]\nlibrary = \"/mnt/photos\"\nfinal = \
+                 \"/srv/other/final\"\nexclude = \"/srv/other/exclude\"";
+    let err = toml::from_str::<Config>(whole)
+      .unwrap()
+      .validate()
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains("[paths] final"), "{err}");
+    assert!(err.contains("drop library"), "{err}");
+
+    let old = "[paths]\nfinal = \"/srv/other/final\"\nexclude = \
+               \"/srv/other/exclude\"";
+    toml::from_str::<Config>(old).unwrap().validate().unwrap();
+  }
+
+  /// The default config is the documentation, so the `library` lines in it have
+  /// to be a config this build reads — commented out, and correct if uncommented.
+  #[test]
+  fn the_default_config_shows_the_library_key() {
+    assert!(DEFAULT_CONFIG.contains("# library = \"/mnt/photos\""));
+    let uncommented = DEFAULT_CONFIG.replace(
+      "# library = \"/mnt/photos\"",
+      "library = \"/mnt/photos\"",
+    );
+    let c: Config = toml::from_str(&uncommented).unwrap();
+    assert_eq!(c.paths.library, Some(PathBuf::from("/mnt/photos")));
+  }
+
+  /// The escape hatch, and the reason it has to spell the prefix out on its way
+  /// out: `library` prefixes *both* folders and a flag re-roots *one*. Before
+  /// `with_folder_flags`, an `--exclude /tmp/trial` beside
+  /// `library` + `final = "keepers"` left the keepers as a bare `keepers` — a
+  /// path that resolves against the current directory, which a run then creates
+  /// and writes thirty thousand keepers into.
+  #[test]
+  fn a_whole_path_flag_keeps_the_other_folder_in_the_library() {
+    let cfg = Config {
+      paths: Paths {
+        library: Some(PathBuf::from("/mnt/photos")),
+        final_dir: Some(PathBuf::from("keepers")),
+        ..Default::default()
+      },
+      ..Default::default()
+    }
+    .with_folder_flags(
+      None,
+      Some(PathBuf::from("/tmp/trial/exclude")),
+    );
+    assert_eq!(
+      cfg.paths.final_dir,
+      Some(PathBuf::from("/mnt/photos/keepers")),
+      "the folder the flag never mentioned, prefix and all"
+    );
+    assert_eq!(
+      cfg.paths.exclude,
+      Some(PathBuf::from("/tmp/trial/exclude")),
+      "the flag's own path, not its last component under the library"
+    );
+    assert_eq!(cfg.paths.library, None);
+    cfg.validate().unwrap();
+  }
+
+  /// The documented use of the flags — one run whose keepers go to another
+  /// mount — has to work with a library set, and one flag has to be enough: the
+  /// folder left alone is the library's own, rather than a run that stops and
+  /// asks for `[paths].library` while it is set.
+  #[test]
+  fn one_whole_path_flag_reroots_the_run_and_nothing_else() {
+    let cfg = Config {
+      paths: Paths {
+        library: Some(PathBuf::from("/mnt/photos")),
+        ..Default::default()
+      },
+      ..Default::default()
+    }
+    .with_folder_flags(
+      Some(PathBuf::from("/Volumes/USB/final")),
+      None,
+    );
+    assert_eq!(
+      cfg.paths.final_dir,
+      Some(PathBuf::from("/Volumes/USB/final"))
+    );
+    assert_eq!(
+      cfg.paths.exclude,
+      Some(PathBuf::from("/mnt/photos/exclude"))
+    );
+    cfg.validate().unwrap();
+  }
+
+  /// A bare *name* on a flag disagrees with a prefix about nothing, so the
+  /// library is left standing and keeps doing the joining — the same respect a
+  /// renamed folder gets from `[paths]` and from `--at`.
+  #[test]
+  fn a_named_flag_leaves_the_library_alone() {
+    let cfg = Config {
+      paths: Paths {
+        library: Some(PathBuf::from("/mnt/photos")),
+        ..Default::default()
+      },
+      ..Default::default()
+    }
+    .with_folder_flags(Some(PathBuf::from("keepers")), None);
+    assert_eq!(cfg.paths.library, Some(PathBuf::from("/mnt/photos")));
+    let dirs = Dirs::resolve(&cfg).unwrap();
+    assert_eq!(
+      dirs.final_dir,
+      PathBuf::from("/mnt/photos/keepers"),
+      "the name is the operator's, the prefix is the library's"
+    );
+    assert_eq!(
+      dirs.exclude_dir,
+      PathBuf::from("/mnt/photos/exclude")
+    );
+  }
+
+  /// Flags nobody passed change nothing, including the old two-whole-paths
+  /// spelling: with no library there is no prefix to freeze, and the run reads
+  /// what it always read.
+  #[test]
+  fn no_flags_changes_nothing() {
+    let cfg = Config {
+      paths: Paths {
+        final_dir: Some(PathBuf::from("/srv/other/final")),
+        exclude: Some(PathBuf::from("/srv/other/exclude")),
+        ..Default::default()
+      },
+      ..Default::default()
+    }
+    .with_folder_flags(None, None);
+    assert_eq!(
+      cfg.paths.final_dir,
+      Some(PathBuf::from("/srv/other/final"))
+    );
+    assert_eq!(
+      cfg.paths.exclude,
+      Some(PathBuf::from("/srv/other/exclude"))
+    );
+    assert_eq!(cfg.paths.library, None);
   }
 
   /// A key this build does not read fails rather than being ignored. `review` is

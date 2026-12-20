@@ -652,12 +652,15 @@ fn roots(cfg: &Config) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
 /// on a sleeping share is minutes of blank terminal.
 ///
 /// `[paths]` is echoed as configured rather than canonicalized — the point is checking
-/// that the run is pointed where the operator meant.
+/// that the run is pointed where the operator meant. Under a library that means the
+/// folder it points at: `library` is what was written down, and the two folders are
+/// what it means, so printing the key alone would leave the check unfinished.
 fn announcement(cfg: &Config, opts: Options) -> String {
-  let shown = |p: Option<&Path>| {
+  let shown = |p: Option<PathBuf>| {
     p.map(|p| p.display().to_string())
       .unwrap_or_else(|| "(not set)".to_string())
   };
+  let (final_dir, exclude_dir) = Dirs::spelled(cfg);
   let sources = if cfg.paths.sources.is_empty() {
     "(not set)".to_string()
   } else {
@@ -676,8 +679,8 @@ fn announcement(cfg: &Config, opts: Options) -> String {
     } else {
       "ingest"
     },
-    shown(cfg.paths.final_dir.as_deref()),
-    shown(cfg.paths.exclude.as_deref()),
+    shown(final_dir),
+    shown(exclude_dir),
   )
 }
 
@@ -4268,6 +4271,7 @@ mod tests {
   fn the_startup_line_names_the_run_and_every_folder() {
     let cfg = Config {
       paths: Paths {
+        library: None,
         sources: vec![
           PathBuf::from("/mnt/photos"),
           PathBuf::from("/Volumes/SD card"),
@@ -4304,6 +4308,7 @@ mod tests {
     make_jpeg(&s.join("a.jpg"), 0);
     let cfg = Config {
       paths: Paths {
+        library: None,
         sources: vec![s.clone()],
         final_dir: Some(s.join("f")),
         exclude: Some(s.join("x")),
@@ -6243,6 +6248,7 @@ mod tests {
 
     let mut cfg = Config {
       paths: Paths {
+        library: None,
         sources: vec![s.clone()],
         final_dir: Some(f.clone()),
         exclude: Some(x.clone()),
@@ -6374,6 +6380,7 @@ mod tests {
     fn config(&self) -> Config {
       let mut cfg = Config {
         paths: Paths {
+          library: None,
           sources: vec![self.s.clone()],
           final_dir: Some(self.f.clone()),
           exclude: Some(self.x.clone()),
