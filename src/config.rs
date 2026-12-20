@@ -97,13 +97,15 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 #                                         # is one run over an existing library: every keeper it has
 #                                         # already decided about gets decoded once to fill the hole,
 #                                         # which is minutes on a big library and prints as it goes.
-# long_side = 320                          # the long edge of a thumbnail, resized to *fit*. The
+# long_side = 640                          # the long edge of a thumbnail, resized to *fit*. The
 #                                         # source's shape is kept and nothing is padded out to a
 #                                         # square, so a tile and the photo it grows into agree about
-#                                         # where the picture's edges are. Changing this does not
-#                                         # re-make the thumbnails already there: they are keyed on
-#                                         # nothing but their name, and emptying `thumbs/` is what
-#                                         # asks for them again.
+#                                         # where the picture's edges are. 640 is a wall tile baked
+#                                         # at a retina device pixel ratio, which is also what the
+#                                         # frame draws at. Changing this does not re-make the
+#                                         # thumbnails already there: they are keyed on nothing but
+#                                         # their name, and emptying `thumbs/` is what asks for them
+#                                         # again.
 # quality = 72                             # JPEG quality. Low on purpose: these are drawn at a
 #                                         # fraction of their pixels and are never the thing a person
 #                                         # stops on.
@@ -383,6 +385,20 @@ pub struct Thumbs {
   /// photo with the same "fit this box" maths needs the tile's picture edges to be the
   /// photo's. A square thumbnail looks better on its own and jumps at the handover.
   /// Held down by [`crate::thumbs::tests`], on a landscape and a portrait.
+  ///
+  /// **640 is set by the glass rather than by taste.** A wall tile is a fixed number of
+  /// CSS pixels baked at the device pixel ratio it will be drawn on, which works out at
+  /// roughly 311 on an iPad 2 and roughly 620 on a retina display; 640 is the retina
+  /// case rounded up, and it is the number `photo-frame` generates at too, because a
+  /// folder with two writers needs one size or the tool that got there first is what
+  /// sits on the glass for good. It costs roughly four times the bytes per tile — tens
+  /// of kilobytes, still two orders under a keeper — and a library that would rather
+  /// have 320 back can say so here; emptying `thumbs/` is what asks the folder again.
+  ///
+  /// A word about the two 640s in this file: `[output].min_long_side` is one too, and
+  /// the match is a coincidence rather than a shared idea. That number is a verdict
+  /// about whether a photo is a photograph at all; this one is a measurement of a
+  /// screen. Nothing ties them, and one moving is no reason to touch the other.
   pub long_side: u32,
   /// JPEG quality, low on purpose: these are drawn at a fraction of their own
   /// pixels.
@@ -393,7 +409,7 @@ impl Default for Thumbs {
   fn default() -> Self {
     Self {
       on: true,
-      long_side: 320,
+      long_side: 640,
       quality: 72,
     }
   }
@@ -832,10 +848,12 @@ mod tests {
     assert_eq!(c.output.long_side, 2048);
     assert_eq!(c.output.quality, 92);
     assert_eq!(c.output.min_long_side, 640);
-    // Thumbnails are on, and small: the one consumer is a frame pointed at
-    // `final/`, and a feature that must be enabled to be seen ships off.
+    // Thumbnails are on: the one consumer is a frame pointed at `final/`, and a
+    // feature that must be enabled to be seen ships off. The size is the wall tile
+    // baked at a retina device pixel ratio (~620), which is what the frame renders
+    // at too — one folder, one number — and not a taste for round figures.
     assert!(c.thumbs.on);
-    assert_eq!(c.thumbs.long_side, 320);
+    assert_eq!(c.thumbs.long_side, 640);
     assert_eq!(c.thumbs.quality, 72);
     // The width that keeps one event whole, and the point at which a run of
     // photos stops being worth a line in a listing.

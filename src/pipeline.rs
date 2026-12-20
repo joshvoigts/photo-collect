@@ -8454,7 +8454,7 @@ mod tests {
     make_jpeg(&fx.s.join("a.jpg"), 0);
     make_jpeg(&fx.s.join("b.jpg"), 1);
     let mut cfg = fx.config();
-    // 16 rather than the default 320: the fixtures are 96px and `[output].long_side`
+    // 16 rather than the default 640: the fixtures are 96px and `[output].long_side`
     // is 32, so a default-sized thumbnail could only be an upscale — and the rule here
     // is a shrink. The shape of one is pinned at its real size in `thumbs::tests`.
     cfg.thumbs.long_side = 16;

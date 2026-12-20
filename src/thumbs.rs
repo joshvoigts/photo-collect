@@ -5,11 +5,14 @@
 //! already fetched, and stops working the moment anyone wants to see more than six.
 //!
 //! **A cache, and nothing else** — derived from a keeper, read back into no decision,
-//! so deleting the folder loses only the decode the next run pays to refill it. Four
+//! so deleting the folder loses only the decode the next run pays to refill it. Five
 //! rules follow, each with the test that holds it down:
 //!
 //! - **Contained, never cropped** — [`crate::decode::fit`] is the whole resize, so a
 //!   tile's picture edges are the photo's. `a_thumbnail_fits_and_never_crops`.
+//! - **Upright in its pixels, and silent about it** — the turn a phone recorded is in
+//!   the samples, and a thumbnail carries no `Orientation` tag for a viewer to disagree
+//!   about. `a_thumbnail_is_upright_in_its_pixels_and_says_nothing`.
 //! - **Made at the encode, not at the stamp** — the thumbnail belongs to the image, so
 //!   it is produced where the image is, and a packet rewrite cannot reach it.
 //!   `rewriting_a_packet_leaves_the_thumbnails_alone`.
@@ -39,27 +42,65 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-/// The thumbnail belonging to a keeper: the keeper's own file name, unchanged, in
-/// `thumbs/`.
+/// The thumbnail belonging to a keeper: the keeper's own stem with `.jpg` on the
+/// end, in `thumbs/`.
 ///
 /// The name *is* the mapping, which is the whole reason it is a copy rather than
 /// something derived. A rename carries, a move carries, and a program that has a
 /// keeper and a directory listing can find its thumbnail with a string comparison —
 /// no database, no sidecar, nothing this tool has to be part of.
 ///
+/// **The stem rather than the whole file name, because a thumbnail is always a
+/// JPEG.** For every keeper this tool writes the two spellings are the same string —
+/// `naming` puts `.jpg` on everything — and the difference shows up only for a keeper
+/// somebody else dropped into `final/`, which is exactly the population [`fill`]
+/// walks, since it asks the folder and not the manifest. Say `final/IMG_4000.png` and
+/// taking the name unchanged writes `thumbs/IMG_4000.png` full of JPEG bytes: one keeper
+/// with two tiles beside the frame's `IMG_4000.jpg`, and ours served with a
+/// `Content-Type` contradicted by its own bytes — a thing a desktop browser forgives by
+/// sniffing and a thing not to bet an iPad 2 on. One folder, one rule, and it is the
+/// rule the frame already applies.
+///
+/// A `thumbs/IMG_4000.png` an older build wrote is left exactly where it is, which is
+/// what "a cache" and "an orphan is left alone" already mean: nobody asks for it, the
+/// next [`fill`] sees no `IMG_4000.jpg` and makes one, and nothing about the change
+/// deletes, reports, or fails a run over bytes it did not write.
+///
+/// The one thing the rule gives up is that it is many-to-one: a `final/` holding both
+/// `IMG_4000.jpg` and `IMG_4000.png` — which `naming` never writes, because a taken stem
+/// grows `-2`, but a hand can — has two keepers claiming one tile. Both are claimed and
+/// both are written, because [`fill`] takes its holes from a single listing made before
+/// any work starts and [`Sink::put`] asks nothing about what the folder already holds:
+/// the tile that survives is the last one written, which with more than one worker is
+/// not the same keeper from run to run, and the line says `2 made` over one file on
+/// disk. A wall drawing one of the two photographs is the price of the rule, and it is
+/// written down here rather than left to be noticed on the glass. Keeping the extension
+/// so the two could be told apart buys that collision back at the price of the original
+/// fault — JPEG bytes standing under a `.png` name, which a desktop browser forgives by
+/// sniffing and an iPad 2 need not.
+///
 /// `None` for a path with no file name to carry, which is a path no caller here has:
 /// both come out of a folder listing or out of a write that just landed.
 pub(crate) fn path_for(dir: &Path, keeper: &Path) -> Option<PathBuf> {
-  Some(dir.join(keeper.file_name()?))
+  let mut name = keeper.file_stem()?.to_os_string();
+  name.push(".jpg");
+  Some(dir.join(name))
 }
 
 /// The thumbnail of pixels this run just made: [`crate::decode::fit`] to
 /// `[thumbs].long_side`, then encoded.
 ///
 /// Fit rather than resized to a box: the long edge goes to `long_side` and the short
-/// one follows the source's own ratio, so a landscape and a portrait come out `320×240`
-/// and `240×320` and never both `320×320`. Nothing is composited into the leftover
+/// one follows the source's own ratio, so a landscape and a portrait come out `640×480`
+/// and `480×640` and never both `640×640`. Nothing is composited into the leftover
 /// space, either — the canvas *is* the picture.
+///
+/// What goes in is upright pixels — EXIF orientation was applied at the decode, before
+/// the resize — and what comes out is [`encode_jpeg`]: a fresh encoder over raw
+/// samples, JFIF and nothing else. No APP1, so no `0x0112` standing in a tile for a
+/// viewer to honour or ignore, which is the one arrangement correct on a canvas that
+/// paints stored pixels and on a browser that reads the tag. Both thumbnail paths end
+/// here, and neither reaches for the source's metadata.
 pub(crate) fn encode(img: RgbImage, cfg: &Thumbs) -> Result<Vec<u8>> {
   encode_jpeg(&decode::fit(img, cfg.long_side), cfg.quality)
 }
@@ -163,7 +204,7 @@ impl<'a> Sink<'a> {
     }
   }
 
-  /// `jpeg` into the folder under `keeper`'s own name.
+  /// `jpeg` into the folder, under [`path_for`]'s spelling of `keeper`.
   fn put(&self, keeper: &Path, jpeg: &[u8]) -> Result<()> {
     let path = path_for(&self.dir, keeper).with_context(|| {
       format!("{} has no file name to carry", keeper.display())
@@ -337,6 +378,7 @@ pub(crate) fn fill(
 mod tests {
   use super::*;
   use crate::dirs::THUMBS;
+  use image::codecs::jpeg::JpegEncoder;
   use image::ImageFormat;
 
   /// A picture whose every pixel differs from its neighbours, so a band of padding
@@ -356,6 +398,161 @@ mod tests {
       .to_rgb8()
   }
 
+  static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+  struct TempDir(PathBuf);
+
+  impl TempDir {
+    fn new(tag: &str) -> Self {
+      let p = std::env::temp_dir().join(format!(
+        "photo-collect-{}-{}-{}",
+        tag,
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+      ));
+      std::fs::create_dir_all(&p).unwrap();
+      Self(p)
+    }
+  }
+
+  impl Drop for TempDir {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  /// The four colours a fixture's corners are painted, far enough apart that a JPEG
+  /// round trip at `[thumbs].quality` cannot move a sample onto the wrong one.
+  const RED: [u8; 3] = [232, 24, 24];
+  const GREEN: [u8; 3] = [24, 208, 24];
+  const BLUE: [u8; 3] = [24, 24, 232];
+  const WHITE: [u8; 3] = [244, 244, 244];
+
+  /// A portrait with a colour painted in each corner, so "which way up is it" has a
+  /// name for every answer instead of only two numbers to compare.
+  ///
+  /// The gradient underneath stays everywhere else, so the swatches are the only flat
+  /// thing in the picture and a thumbnail that lost its way would show it at the edges
+  /// as well as at the corners.
+  fn portrait(w: u32, h: u32) -> RgbImage {
+    let mut img = gradient(w, h);
+    let side = (w.min(h) / 4).max(1);
+    for (x, y, colour) in [
+      (0, 0, RED),
+      (w - side, 0, GREEN),
+      (0, h - side, BLUE),
+      (w - side, h - side, WHITE),
+    ] {
+      for dy in 0..side {
+        for dx in 0..side {
+          img.put_pixel(x + dx, y + dy, image::Rgb(colour));
+        }
+      }
+    }
+    img
+  }
+
+  /// Which corner colour a pixel is nearest to.
+  ///
+  /// Nearest rather than equal, because the picture is re-encoded on the way into a
+  /// thumbnail: a flat swatch comes back a few units off in each channel, and ringing at
+  /// the swatch's own edge is enough to make an exact match a coin toss. [`corners`]
+  /// samples well inside the blocks for the same reason.
+  fn nearest(p: image::Rgb<u8>) -> &'static str {
+    [
+      ("red", RED),
+      ("green", GREEN),
+      ("blue", BLUE),
+      ("white", WHITE),
+    ]
+    .into_iter()
+    .map(|(name, c)| {
+      let away: i32 = (0..3)
+        .map(|i| {
+          let d = p.0[i] as i32 - c[i] as i32;
+          d * d
+        })
+        .sum();
+      (away, name)
+    })
+    .min()
+    .expect("four colours")
+    .1
+  }
+
+  /// The frame's four corners, as the names of the swatches painted in them, read
+  /// `[top-left, top-right, bottom-left, bottom-right]`.
+  ///
+  /// Corner destinations rather than dimensions, because two numbers can only say a
+  /// picture turned through a right angle *somewhere*: orientations 5 through 8 all
+  /// exchange width for height, so `225×300` is one answer shared by four mistakes, and
+  /// only a corner says which one ran.
+  fn corners(img: &RgbImage) -> [&'static str; 4] {
+    let (w, h) = img.dimensions();
+    // Half-way into the blocks, which are half again as wide as this: far enough from
+    // the block's own edge to ignore a hard colour change's ringing, far enough from the
+    // picture's edge to be the corner of the *photo* rather than of its border.
+    let in_by = (w.min(h) / 8).max(1);
+    [
+      nearest(*img.get_pixel(in_by, in_by)),
+      nearest(*img.get_pixel(w - 1 - in_by, in_by)),
+      nearest(*img.get_pixel(in_by, h - 1 - in_by)),
+      nearest(*img.get_pixel(w - 1 - in_by, h - 1 - in_by)),
+    ]
+  }
+
+  /// Whether a file holds the EXIF marker `Exif\0\0` anywhere in it.
+  ///
+  /// **A byte scan and not a parse, because that is the claim being made**: *there is
+  /// nothing there for a canvas to read*. Read the tag and assert it says `1`, and a
+  /// parser that quietly defaults a file it cannot read to `1` passes the test for the
+  /// wrong reason — the reason it has to fail is that a viewer which obeys the tag and a
+  /// viewer which ignores it would draw the same bytes a quarter turn apart.
+  fn carries_exif(bytes: &[u8]) -> bool {
+    const MARKER: &[u8] = b"Exif\0\0";
+    bytes.windows(MARKER.len()).any(|w| w == MARKER)
+  }
+
+  /// `jpeg` with a one-field EXIF APP1 spliced in behind SOI, saying `orientation`.
+  ///
+  /// Hand-written — twenty-odd bytes of little-endian TIFF with `0x0112` in it — rather
+  /// than reached for with another crate, because this is the exact thing a thumbnail
+  /// must *not* contain and the test should own the whole of it: the marker, the
+  /// segment, and the tag. It is the shape `provenance::splice_app1` uses for a keeper,
+  /// which is precisely the shortcut a well-meant change to a thumbnail would take.
+  fn tag_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+    let mut tiff: Vec<u8> = Vec::new();
+    tiff.extend_from_slice(b"II"); // little-endian
+    tiff.extend_from_slice(&[0x2A, 0x00]); // TIFF magic
+    tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 starts here
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // one entry
+    tiff.extend_from_slice(&[0x12, 0x01]); // 0x0112: Orientation
+    tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+    tiff.extend_from_slice(&1u32.to_le_bytes()); // one value
+    tiff.extend_from_slice(&(orientation as u32).to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // no IFD1
+
+    let payload: Vec<u8> = [b"Exif\0\0".as_slice(), &tiff].concat();
+    let segment_len = (payload.len() + 2) as u16;
+    let mut out =
+      Vec::with_capacity(jpeg.len() + segment_len as usize);
+    out.extend_from_slice(&jpeg[..2]); // SOI
+    out.extend_from_slice(&[0xFF, 0xE1]); // APP1
+    out.extend_from_slice(&segment_len.to_be_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+  }
+
+  /// `img` as JPEG, at a quality high enough that the fixture survives its own round
+  /// trip — the thumbnail's own quality is set by `cfg`.
+  fn jpeg(img: &RgbImage) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut buf, 92);
+    enc.encode_image(img).unwrap();
+    buf
+  }
+
   /// The load-bearing rule of the whole feature: **contained, not cropped**.
   ///
   /// A landscape and a portrait at the same long edge come out as the same two
@@ -364,37 +561,42 @@ mod tests {
   /// to be the photo's or the expansion jumps at the handover.
   ///
   /// The second half of the assertion is that nothing was *padded*: a canvas letterboxed
-  /// out to `320×320` would have the right picture in it and the wrong edges, and the
+  /// out to `640×640` would have the right picture in it and the wrong edges, and the
   /// only cheap way to tell the two apart is that this fixture changes value at every
   /// pixel, so a flat band is impossible to mistake for the photo.
   ///
   /// 2000×1500 rather than the 4000×3000 a phone actually writes: same ratio, same code
   /// path, and a sixth of the pixels to resample, which is the difference between this
   /// test costing a tenth of a second and a quarter of the whole suite. The number that
-  /// has to be exact is the 320, because that is the one in `[thumbs]`.
+  /// has to be exact is the 640, because that is the one in `[thumbs]` — and the reason
+  /// for 640 is the glass rather than a taste for round figures: a wall tile is a fixed
+  /// number of CSS pixels baked at the device pixel ratio it is drawn on, roughly 311 on
+  /// an iPad 2 and roughly 620 on a retina display. The frame's own generator cites the
+  /// same glass, which is the only way two programs writing one folder end up with one
+  /// tile size instead of whichever one arrived first.
   #[test]
   fn a_thumbnail_fits_and_never_crops() {
     let cfg = Thumbs::default();
     assert_eq!(
-      cfg.long_side, 320,
-      "the default the frame is built against"
+      cfg.long_side, 640,
+      "a wall tile at a retina device pixel ratio, whatever is drawing the wall"
     );
     let wide = encode(gradient(2000, 1500), &cfg).unwrap();
     let tall = encode(gradient(1500, 2000), &cfg).unwrap();
     let (wide, tall) = (pixels(&wide), pixels(&tall));
     assert_eq!(
       wide.dimensions(),
-      (320, 240),
+      (640, 480),
       "landscape, letterbox-free"
     );
     assert_eq!(
       tall.dimensions(),
-      (240, 320),
+      (480, 640),
       "portrait, the same rule"
     );
     for (what, img) in [("landscape", &wide), ("portrait", &tall)] {
       let (w, h) = img.dimensions();
-      assert_ne!((w, h), (320, 320), "{what} was squared");
+      assert_ne!((w, h), (640, 640), "{what} was squared");
       // No flat edge, which is what a padded band looks like: the four corners of a
       // fitted gradient are four different colours, and the four corners of a
       // letterbox are two of them and two of the padding.
@@ -415,8 +617,115 @@ mod tests {
     }
   }
 
+  /// The other half of the promise to the second program: a tile is **upright in its own
+  /// samples and says nothing about orientation**, so every viewer that draws it draws
+  /// the same photograph.
+  ///
+  /// A JPEG's pixels are not necessarily the picture. A phone held sideways when the
+  /// shutter went stores the frame lying on its side and writes `Orientation = 6` to say
+  /// so — and then two renderers that are both doing their best disagree, because the tag
+  /// is a suggestion: iOS 9's canvas paints the samples exactly as stored and never looks
+  /// at it, while every browser of this decade applies it. The same bytes are upright in
+  /// one and a quarter turn off in the other, and nothing on the glass explains why the
+  /// wall is right on one machine. A thumbnail made from pixels turned at the decode and
+  /// re-encoded from raw samples is the one arrangement correct on both.
+  ///
+  /// **This is the rule that breaks quietly.** Somebody gives the tiles their capture date
+  /// so a wall can order itself without reading the names, and the cheap implementation
+  /// copies the source's APP1 across or splices a TIFF in the way
+  /// [`crate::pipeline::stamped`] does for a keeper. Every tile goes a quarter turn
+  /// sideways, the folder still fills on schedule, the line still prints `thumbs: 41220
+  /// made`, and every other test in this repository still passes — dimensions and padding
+  /// are not things a metadata change disturbs.
+  ///
+  /// The fixture is therefore a portrait *stored sideways*, the way the phone does it, so
+  /// the turn has to be earned out of the tag rather than read off the file's own shape.
+  #[test]
+  fn a_thumbnail_is_upright_in_its_pixels_and_says_nothing() {
+    // The photo as taken: portrait, one colour per corner. Then as stored — the same
+    // picture turned back through 270°, with the tag that says "turn me clockwise and I
+    // stand up", which is what a phone writes when it is held sideways at the shutter.
+    let upright = portrait(450, 600);
+    let mut sideways = upright.clone();
+    decode::apply_orientation(&mut sideways, 8);
+    let bytes = tag_orientation(&jpeg(&sideways), 6);
+    let dir = TempDir::new("upright");
+    let keeper = dir.0.join("IMG_4000.jpg");
+    std::fs::write(&keeper, &bytes).unwrap();
+
+    // Three claims about the fixture before anything is made from it, because a fixture
+    // that quietly lost its tag would let everything below pass by proving nothing: the
+    // picture would already be upright and there would be no tag to leave out.
+    let raw = pixels(&bytes);
+    assert!(
+      raw.width() > raw.height(),
+      "{}×{}: the fixture is already upright, so whatever portrait arrives at the other \
+       end is something the file was rather than something the decoder made",
+      raw.width(),
+      raw.height()
+    );
+    assert_eq!(
+      corners(&raw),
+      ["green", "white", "red", "blue"],
+      "the fixture is the same picture rotated back and not a different one; the red \
+       corner is where a 270° turn puts it"
+    );
+    assert!(
+      carries_exif(&bytes),
+      "the fixture carries no EXIF, which means it is just an upright photo wearing a \
+       `.jpg` name and the assertions below are testing nothing"
+    );
+
+    // 300 rather than the default 640 so the resize runs too: the whole chain — decode,
+    // turn, fit, encode — is the one both paths use, in the order they use it.
+    let cfg = Thumbs {
+      long_side: 300,
+      ..Default::default()
+    };
+    // The production decode, which is where the tag is honoured. `size` is the pair
+    // measured after orientation and before the resize, so it is the decoder saying what
+    // it made of the tag rather than what this test hopes it did.
+    let decoded =
+      decode::decode(&keeper, &bytes, cfg.long_side).unwrap();
+    assert_eq!(
+      decoded.size,
+      (450, 600),
+      "the photo is 450 wide by 600 tall once turned — the file's own numbers are the \
+       other way round"
+    );
+
+    // Both ways a thumbnail is ever made, checked identically: [`render`], which is what
+    // [`fill`] runs over a library it did not write, and [`encode`], which is what an
+    // ingest runs beside the keeper out of the pixels it just decoded. Either one
+    // reaching for the source's metadata is enough to turn a wall sideways.
+    for (how, thumb) in [
+      ("fill", render(&keeper, &cfg).unwrap()),
+      ("ingest", encode(decoded.image, &cfg).unwrap()),
+    ] {
+      let img = pixels(&thumb);
+      assert!(
+        img.height() > img.width(),
+        "{how}: a {w}×{h} tile is the photo lying on its side, which is exactly what a \
+         viewer that ignores `Orientation` will draw",
+        w = img.width(),
+        h = img.height()
+      );
+      assert_eq!(
+        corners(&img),
+        ["red", "green", "blue", "white"],
+        "{how}: the tile's corners are the photo's corners, so the turn went into the \
+         samples rather than into a tag"
+      );
+      assert!(
+        !carries_exif(&thumb),
+        "{how}: a thumbnail carrying an EXIF marker is a tile whose uprightness is an \
+         opinion the viewer is asked to hold, and half of them disagree"
+      );
+    }
+  }
+
   /// The other half of "fit": a keeper smaller than the long side is copied rather
-  /// than scaled *up*, or a library of 600px web saves would arrive at 320px with
+  /// than scaled *up*, or a library of 600px web saves would arrive at 640px with
   /// soft edges nothing had a pixel to draw.
   #[test]
   fn a_small_keeper_is_never_upscaled() {
@@ -426,7 +735,9 @@ mod tests {
   }
 
   /// The mapping is the name and nothing else, so a rename carries and a program
-  /// outside this tool can do it with a string.
+  /// outside this tool can do it with a string — and the one thing the name does *not*
+  /// carry is the keeper's extension, because a thumbnail is always a JPEG whatever the
+  /// keeper was.
   #[test]
   fn a_thumbnails_name_is_the_keepers_name() {
     let dir = Path::new("/lib/thumbs");
@@ -445,6 +756,25 @@ mod tests {
       Some(PathBuf::from(
         "/lib/thumbs/20240714-143022_a1b2c3d4-2.jpg"
       ))
+    );
+    // A keeper this tool did not write — `fill` asks the folder and not the manifest,
+    // so it gets one either way — gets a JPEG under the name that says JPEG. Taking
+    // the file name unchanged would leave `IMG_4000.png` holding JPEG bytes beside the
+    // `IMG_4000.jpg` a frame writes for the same keeper: one photo, two tiles, and the
+    // one under a `.png` name served with a `Content-Type` contradicted by its own
+    // bytes, which a desktop browser forgives by sniffing and an iPad 2 need not.
+    assert_eq!(
+      path_for(dir, Path::new("/lib/final/IMG_4000.png")),
+      Some(PathBuf::from("/lib/thumbs/IMG_4000.jpg")),
+      "the stem plus `.jpg`, whatever the keeper ends in"
+    );
+    // The half that separates "replace the extension" from "refuse anything that is not
+    // already `.jpg`": the ordinary keeper, which is every keeper this tool writes,
+    // comes out under exactly the name it would have had before.
+    assert_eq!(
+      path_for(dir, Path::new("/lib/final/IMG_4000.jpg")),
+      Some(PathBuf::from("/lib/thumbs/IMG_4000.jpg")),
+      "a `.jpg` keeper keeps the name its thumbnail already had"
     );
     assert_eq!(path_for(dir, Path::new("/")), None);
   }

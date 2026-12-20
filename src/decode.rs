@@ -487,6 +487,22 @@ mod tests {
     );
   }
 
+  /// All eight `Orientation` values, over an image whose four pixels *are* its four
+  /// corners.
+  ///
+  /// That is what makes this a table rather than a smoke test: an assertion about where
+  /// the red pixel lands is an assertion about the frame, and it is the only kind that
+  /// separates 5, 6, 7 and 8, which all share one pair of dimensions. Which matters
+  /// because this is not the family's only copy of the eight cases — `photo-frame` holds
+  /// its own and rotates at draw time instead of at decode time — and two repositories
+  /// each keeping the table is fine while both are pinned to corner destinations. It is
+  /// prose otherwise, and prose does not fail a build.
+  ///
+  /// The two spell the diagonal cases differently: "turn clockwise, then mirror" here,
+  /// "mirror, then turn" there. Worked through, `rotate_cw` then `flip_horizontal` is the
+  /// transpose and `rotate_cw` then `flip_vertical` the transverse, which is exactly what
+  /// 5 and 7 are — the same transform under two names, agreeing at the corners, which is
+  /// where a wall notices.
   #[test]
   fn orientation_maps() {
     let expect = |o: u16| {
