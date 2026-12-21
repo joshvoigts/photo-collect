@@ -8,7 +8,7 @@ It reads your originals — never copying or modifying them — converts each ne
 library/
   final/    keepers — one flat folder, named for when the photo was taken
   exclude/  out of the library, every one of them with a JPEG
-  thumbs/   one small copy per keeper, for a wall display
+  thumbs/   one small copy per photo, for a wall display
 ```
 
 One setting names where all of that lives: `[paths] library = "/mnt/photos"`. Write `final` and `exclude` themselves only to rename a folder (`final = "keepers"`, still under the library) or to put one on another mount, which means dropping `library` — an absolute path beside a library is refused rather than silently prefixed, because the two would disagree about where the library is. A whole path on `--final` or `--exclude` still re-roots one run: the flag is the later word, and it takes the prefix with it while the folder the flag never mentions stays in the library. A wall display from [photo-frame](../photo-frame) is aimed at the same folder by its `PHOTO_LIBRARY` and derives the same three names, so the two agree by construction: a hide pressed on the glass renames a file into the `exclude/` that the next `ingest` reconciles, and neither program has to be told where the other's work is.
@@ -42,7 +42,7 @@ Move a JPEG and the folder it ends up in is the answer. `ingest` reconciles the 
 
 There are two folders, and you can write to either. A model exclusion goes to `exclude/`, and so does a photo you drag there, and the manifest writes both the same way: the folder is the answer, and `decision` is the verdict on the photo rather than a note about who reached for it. What a hand is visible in is that its row now stands where its own stored probabilities would not have put it — which is the count `ingest` prints as `left alone (a hand decided them)` and `stats` reports as `disagrees`. The probabilities ride in the JPEG either way, so the overrule stays legible in the file that travels.
 
-A library with `[thumbs].on` — which is the default — has a third folder beside these two, and it is not in the table because it answers nothing about a photo. `thumbs/` holds one small JPEG per keeper, under the keeper's stem with `.jpg` on the end; `rebuild` does not read it, `stats` does not count it, and deleting it is a refill rather than a repair. [What it is for](#what-gets-written).
+A library with `[thumbs].on` — which is the default — has a third folder beside these two, and it is not in the table because it answers nothing about a photo. `thumbs/` holds one small JPEG per photo, in whichever folder the photo stands, under the keeper's stem with `.jpg` on the end; `rebuild` does not read it, `stats` does not count it, and deleting it is a refill rather than a repair. [What it is for](#what-gets-written).
 
 `decision` is NULL where there is no verdict to record: a photo the run could not finish, and a copy in `final/` no row claims, which `rebuild` files as a keeper and says so about in `error`.
 
@@ -169,7 +169,7 @@ Every one of those is *this run's* number. The library's own totals — how many
 
 An idle run ends `nothing queued · 42279 photos untouched · 3140 rows this build cannot read` when a stripped binary is sitting on formats it can't decode — it never says nothing is left to do when the build is what's short.
 
-The one pass that can outlast the rest without asking anything of a model is the thumbnails. Turning `[thumbs].on` on over a library you ingested last year means decoding every keeper you already decided about, once, and a run doing that is indistinguishable from a hung one unless it says so:
+The one pass that can outlast the rest without asking anything of a model is the thumbnails. Turning `[thumbs].on` on over a library you ingested last year means decoding every photo you already decided about, once, and a run doing that is indistinguishable from a hung one unless it says so:
 
 ```
 thumbs: 41220 to make
@@ -177,7 +177,7 @@ thumbs: 41220 to make
 thumbs: 41220 made
 ```
 
-`--dry-run` prints the first line and stops. After the folder is full neither line ever appears again: the pass is a folder listing and a name comparison, and it opens a file only for a keeper with no thumbnail.
+`--dry-run` prints the first line and stops. After the folder is full neither line ever appears again: the pass is a folder listing and a name comparison, and it opens a file only for a photo with no thumbnail.
 
 A run that stopped asking says so under its summary, last on the screen because it is the thing to act on, and exits non-zero:
 
@@ -257,7 +257,7 @@ quality = 92
 min_long_side = 640                       # under this, exclude it as a thumbnail; 0 disables
 identity = "plain"                        # what a JPEG says about where it came from
 
-[thumbs]                                  # small JPEGs of the keepers, in `thumbs/` beside `final/`
+[thumbs]                                  # small JPEGs of every photo, in `thumbs/` beside the other two
 on = true                                 # on by default: the consumer is a frame pointed at final/,
                                           # and a feature that must be enabled to be seen ships off.
                                           # The honest cost is the first run after you turn it on —
@@ -302,7 +302,7 @@ Notes worth reading once:
 - `sources` takes as many roots as you have drives, shares, or import folders, and they are **one library**: dedup is global. A root nested inside another is walked once. A root that could not be scanned — unmounted, asleep, or mounted-but-empty — is skipped with a warning and its rows are left alone, so the drives that *are* there still get ingested and nothing is recorded as deleted.
 - `exclude_categories = []` excludes nothing by content; only the size floor still applies. A typo there fails at startup, naming the known questions.
 - Taking a category *off* `exclude_categories`, or moving `review_lo`, reaches the library you already have. The next run re-reads the stored probabilities of every photo that has any and moves the rows the new rules place differently — arithmetic, no model — and prints both halves of what it did: `criteria: 341 rows reclassified · 12 left alone`. What it leaves alone is every photo standing where the criteria *of the day* would not have put it, which is a gesture made in a file manager, and that keeps your word.
-- `[thumbs].on = true` is the default, and the run that turns it on over a library you ingested last year is the one that pays for it: every keeper gets decoded once to fill the folder, which is minutes on a real library and prints as it goes. `--dry-run` says how many first. Changing `long_side` afterwards does not re-make anything — thumbnails are keyed on their name and nothing else — so emptying `thumbs/` is what asks for them at the new size, and `on = false` writes nothing, reads nothing, and creates no folder to wonder about.
+- `[thumbs].on = true` is the default, and the run that turns it on over a library you ingested last year is the one that pays for it: every photo gets decoded once to fill the folder, which is minutes on a real library and prints as it goes. `--dry-run` says how many first. Changing `long_side` afterwards does not re-make anything — thumbnails are keyed on their name and nothing else — so emptying `thumbs/` is what asks for them at the new size, and `on = false` writes nothing, reads nothing, and creates no folder to wonder about.
 
 ## The model servers
 
@@ -348,21 +348,22 @@ Why sixteen independent questions rather than one multiple choice, and why exclu
 
 The first fifteen characters are the capture second, and they sort on their own: `20231231-235959…` before `20240101-000000…`, and every `-2` a collision adds comes after them. That is a promise to the reader as much as a property of the writer — an ordering by capture time is a directory listing, not a database query or forty thousand `exiftool` calls — and it is held down by a test rather than by this sentence, because a format with two readers is a format somebody eventually tidies.
 
-**`thumbs/` holds a small JPEG per keeper**, under the keeper's stem with `.jpg` on the end — a thumbnail is a JPEG whatever the keeper was — for anything that wants to draw a wall of photos without fetching the library:
+**`thumbs/` holds a small JPEG per photo**, in whichever folder the photo stands, under the keeper's stem with `.jpg` on the end — a thumbnail is a JPEG whatever the keeper was — for anything that wants to draw a wall of photos without fetching the library:
 
 ```
-final/20240714-143022_a1b2c3d4.jpg   the keeper, 2048px on the long side
-thumbs/20240714-143022_a1b2c3d4.jpg  the same photo, 640px on the long side
+final/20240714-143022_a1b2c3d4.jpg    the keeper, 2048px on the long side
+exclude/20240714-143022_a1b2c3d4.jpg  the same photo, out of the library
+thumbs/20240714-143022_a1b2c3d4.jpg   that photo, 640px on the long side
 ```
 
 The name *is* the mapping, so finding a thumbnail is one string comparison and no program needs this tool, its config or its database to draw one. Four things about it are worth knowing:
 
 - **It is a cache, not a third folder.** `final/` and `exclude/` are the two answers a photo can get; `thumbs/` is an answer about nothing, and a `rebuild` does not see it. Delete the whole folder and the next run makes it again; `stats` says the same thing either way.
 - **Contained, never cropped, and upright in its own pixels.** A 4000×3000 gives 640×480 and a 3000×4000 gives 480×640 — the photo's shape survives and nothing is padded out to a square. A square tile looks better on its own and disagrees with the full photo about where the picture's edges are, which is exactly what a viewer that grows a tile into the whole screen cannot afford. And the turn a phone recorded is in the samples, not in a tag: a `thumbs/` copy carries no EXIF at all, because some renderers obey `Orientation` and some — iOS 9's canvas, for one — paint the stored pixels and never look, so the only arrangement correct on both is the one with nothing to disagree about.
-- **Only keepers get one.** A photo in `exclude/` has no thumbnail, and a keeper you drag out of `final/` keeps the one it had, which is why dragging it back is free. *Keeper* here means whatever stands in `final/` — the fill pass asks the folder, not the manifest — so a JPEG the folders hold that no row claims still gets a tile, because a wall pointed at the folder means to draw it.
-- **A missing one is a hole, not a mystery.** The end of every `ingest` lists `final/` and decodes whatever has no thumbnail — so a library that turns `[thumbs].on` on after the fact is filled in by one run, a rescue out of `exclude/` gets one on the next run, and a run with nothing missing opens no file at all. A keeper the pass cannot decode prints its own name and is left a hole; it does not stop the pass, because one unreadable file says nothing about the folder beside it. A folder that will not *receive* a thumbnail is the opposite case — it answers the same way forty thousand times in a row — so it prints once, the rest of the run stops trying, and the summary says how many were `left for the next run`.
+- **Both folders get one, and the frame decides what to draw.** A tile belongs to the photograph, not to the verdict, so a photo a rule or a person threw out has one too — and a photo you drag out of `final/` keeps its tile while it is out, which is why dragging it back is free. What decides whether a display may *see* a tile is the reader, not the cache: `photo-frame` answers `/thumbs/<name>` only for a photo in its own scan of `final/`, so an exclusion's tile is never sent to a client. *Photo* here means whatever stands in either folder — the fill pass asks the folders, not the manifest — so a JPEG no row claims still gets a tile.
+- **A missing one is a hole, not a mystery.** The end of every `ingest` lists both folders and decodes whatever has no thumbnail — so a library that turns `[thumbs].on` on after the fact is filled in by one run, a tile deleted beside an exclusion is made again on the next run, and a run with nothing missing opens no file at all. A keeper the pass cannot decode prints its own name and is left a hole; it does not stop the pass, because one unreadable file says nothing about the folder beside it. A folder that will not *receive* a thumbnail is the opposite case — it answers the same way forty thousand times in a row — so it prints once, the rest of the run stops trying, and the summary says how many were `left for the next run`.
 
-Nothing here waits on a reader: the folder is written whether or not anything draws from it. `photo-frame` is the reader it is written for — it keeps a `thumbs/` out of its scan, serves a small copy at the photo's own path under `/thumbs/`, and fills a wall of tiles from those rather than from the keepers — but no part of `ingest` asks whether a frame exists, and a library nobody displays still pays the same small decode to hold one.
+Nothing here waits on a reader: the folder is written whether or not anything draws from it. `photo-frame` is the reader it is written for — it keeps a `thumbs/` out of its scan, serves a small copy at the photo's own path under `/thumbs/` — only for a photo in its own scan of `final/` — and fills a wall of tiles from those rather than from the keepers — but no part of `ingest` asks whether a frame exists, and a library nobody displays still pays the same small decode to hold one.
 
 **Every output JPEG carries an EXIF packet** describing the photo it came from, so a keeper is readable by something that has never heard of this tool. Every one written into `final/` or `exclude/`, that is, and not a thumbnail: a copy in `thumbs/` carries no EXIF at all, which is the other half of its drawing the same way everywhere.
 

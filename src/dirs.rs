@@ -125,7 +125,9 @@ pub struct Dirs {
 /// Spelled once, because two programs read it: this one writes the name, and
 /// `photo-frame` serves a thumbnail at the photo's own path relative to the keepers,
 /// so `<library>/thumbs/<keeper>.jpg` is the entire mapping between them — a rename
-/// carries, a move carries, and no database is needed to find a small copy.
+/// carries, a move carries, and no database is needed to find a small copy. The frame
+/// answers that path only for a photo in its own scan of `final/`, so a tile beside an
+/// exclusion is never sent to a client.
 ///
 /// The frame no longer has to *recognise* this folder, which is worth writing down
 /// because it once did, and badly: it walked whatever folder it was pointed at and
@@ -134,9 +136,10 @@ pub struct Dirs {
 /// walks `<library>/final` alone, so a cache beside the keepers is out of the way by
 /// position — and both programs are aimed at that one library folder, here by
 /// `[paths].library` and there by `PHOTO_LIBRARY`, which is the whole of how they
-/// find each other's work. What they share is a layout, not a rule about a name: a
-/// frame aimed at a folder with no `final/` under it fails at startup instead of
-/// quietly paging small copies past as photographs.
+/// find each other's work. What they share is a layout and a name — the keeper's stem
+/// with `.jpg` on the end, on both sides — and a frame aimed at a folder with no
+/// `final/` under it fails at startup instead of quietly paging small copies past as
+/// photographs.
 pub const THUMBS: &str = "thumbs";
 
 /// The two answer folders by name, for a library that does not name them.
@@ -235,8 +238,8 @@ impl Dirs {
     }
   }
 
-  /// Where this library's thumbnails belong: beside the keepers, under the name
-  /// [`THUMBS`] — or `None` when `[thumbs].on` says there is no such folder.
+  /// Where this library's thumbnails belong: beside both answer folders, under the
+  /// name [`THUMBS`] — or `None` when `[thumbs].on` says there is no such folder.
   ///
   /// **An accessor, and deliberately not a third `Folder`.** `Folder` is the verdict
   /// table — `status`, `decision`, and the pair that reconcile reads as *the answer* —
@@ -246,9 +249,9 @@ impl Dirs {
   /// stays out of `answers()`, out of `jpegs()` and out of every sweep that asks a
   /// folder what it says about a photo, and hangs off the layout here instead.
   ///
-  /// Beside `final/` rather than inside it, because a JPEG the keepers' folder holds
-  /// that no row claims is an orphan finding, and a thumbnail in there would be one
-  /// per keeper. Being a sibling is what lets [`Dirs::jpegs`] and
+  /// Beside the keepers rather than inside either answer folder, because a JPEG a
+  /// folder holds that no row claims is an orphan finding, and a thumbnail in there
+  /// would be one per photo. Being a sibling is what lets [`Dirs::jpegs`] and
   /// [`crate::rebuild`] stay exactly as they are.
   ///
   /// An `Option` carrying *whether* and *where* together, so no consumer reads
@@ -347,7 +350,10 @@ impl Dirs {
   /// test rather than a content one, which is what keeps a dotfile or a `.part` out of
   /// it — and what makes a JPEG the folders hold but that no row claims a thing to
   /// report rather than a thing to re-create: the folders hold what they hold, and
-  /// [`crate::rebuild`] then asks each file what it says about itself.
+  /// [`crate::rebuild`] then asks each file what it says about itself. The extension
+  /// test is case-insensitive, because a camera writes `.JPG` as readily as `.jpg`
+  /// and the frame's walk does not care which — two listings that disagree about a
+  /// file are two listings, and one of them is this one.
   pub(crate) fn jpegs(&self) -> Vec<(Folder, PathBuf)> {
     // One `stat` per keeper in a flat folder, most likely on a share — the reason a
     // folder of thirty thousand keepers is a pass worth a heartbeat rather than a
@@ -365,7 +371,9 @@ impl Dirs {
           .map(|entry| entry.path())
           .filter(|path| {
             path.is_file()
-              && path.extension().is_some_and(|e| e == "jpg")
+              && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("jpg"))
           })
           .inspect(|_| {
             beat.tick(Some(dir));

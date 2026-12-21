@@ -89,14 +89,17 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 #                                         # back into one without the value it was hashed with.
 
 # [thumbs]
-# on = true                                # write a small JPEG for every keeper, in `thumbs/`
-#                                         # beside `final/`. On by default because the thing they
-#                                         # are for is another program pointed at `final/`, and a
-#                                         # feature that has to be switched on to be seen is a
-#                                         # feature that ships off. The honest cost of that default
-#                                         # is one run over an existing library: every keeper it has
-#                                         # already decided about gets decoded once to fill the hole,
-#                                         # which is minutes on a big library and prints as it goes.
+# on = true                                # write a small JPEG for every photo, in `thumbs/`
+#                                         # beside `final/` and `exclude/`. On by default because
+#                                         # the thing they are for is another program pointed at
+#                                         # `final/`, and a feature that has to be switched on to be
+#                                         # seen is a feature that ships off. Every photo gets one,
+#                                         # in whichever folder it stands: which folder it stands in
+#                                         # is what the frame reads before it sends a tile. The
+#                                         # honest cost of that default is one run over an existing
+#                                         # library: every photo it has already decided about gets
+#                                         # decoded once to fill the hole, which is minutes on a big
+#                                         # library and prints as it goes.
 # long_side = 640                          # the long edge of a thumbnail, resized to *fit*. The
 #                                         # source's shape is kept and nothing is padded out to a
 #                                         # square, so a tile and the photo it grows into agree about
@@ -360,14 +363,18 @@ impl Output {
   }
 }
 
-/// Small JPEGs of the keepers, one per keeper, in `thumbs/` beside them.
+/// Small JPEGs of every photo, one per photo, in `thumbs/` beside the two answer
+/// folders.
 ///
 /// A thumbnail is a *cache* and not a record, which is the whole shape of the
-/// feature: it is made where the keeper's pixels are produced, nothing reads it
+/// feature: it is made where the photo's pixels are produced, nothing reads it
 /// back, and a library that deletes the folder loses only the decode the next run
-/// pays to fill it in again — `stats` says the same thing either way. What it is for
-/// is another program drawing a wall of photos without dragging the library across a
-/// network, and [`crate::thumbs`] holds the folder's rules.
+/// pays to fill it in again — `stats` says the same thing either way. A tile belongs
+/// to the photograph and not to the verdict, so an exclusion gets one too; which
+/// folder a photo stands in is what another program reads before it will send a tile
+/// to a client. What it is for is another program drawing a wall of photos without
+/// dragging the library across a network, and [`crate::thumbs`] holds the folder's
+/// rules.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Thumbs {

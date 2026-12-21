@@ -1,4 +1,4 @@
-//! `thumbs/`: one small JPEG per keeper, for a wall of them.
+//! `thumbs/`: one small JPEG per photo, for a wall of them.
 //!
 //! The point is another program. A tile that is a full keeper scaled down in the
 //! browser works exactly as long as the wall is the handful of photos a display has
@@ -19,8 +19,17 @@
 //! - **A hole is filled** — [`fill`] runs at the end of every ingest, and absence here
 //!   is a hole to fill rather than, as it is for the two record folders, a fact to
 //!   distrust. `a_deleted_thumbnail_is_made_and_the_next_run_makes_none`.
-//! - **An orphan is left alone** — a keeper that leaves `final/` keeps its thumbnail,
-//!   which is what makes the rescue free. `a_keeper_that_leaves_the_library_keeps_its_thumbnail`.
+//! - **An orphan is left alone** — a photo that leaves `final/` keeps its thumbnail,
+//!   which is what makes the rescue free and the hide cost nothing.
+//!   `a_keeper_that_leaves_the_library_keeps_its_thumbnail`.
+//!
+//! And **the folder is the verdict, and the verdict is not the cache's business.** Both
+//! `final/` and `exclude/` get a tile, under one name, because a tile belongs to the
+//! photograph and not to what a model or a person said about it. Which of the two a
+//! photo stands in decides whether a display may *see* it, and that decision is made by
+//! the reader: `photo-frame` answers `/thumbs/<name>` only for a photo its own scan of
+//! `final/` handed out. So the cache is complete and the gate is a fact about a listing,
+//! not about the shape of the folder.
 //!
 //! And **nothing here is allowed to cost a photo**, with the two ways that could go
 //! wrong answered apart: a keeper that will not decode is printed with its own name
@@ -32,7 +41,7 @@
 
 use crate::config::{Config, Thumbs};
 use crate::decode;
-use crate::dirs::{sweep_parts, Dirs, Folder};
+use crate::dirs::{sweep_parts, Dirs};
 use crate::pipeline::encode_jpeg;
 use crate::progress::Beat;
 use anyhow::{Context, Result};
@@ -53,24 +62,32 @@ use std::sync::Mutex;
 /// **The stem rather than the whole file name, because a thumbnail is always a
 /// JPEG.** For every keeper this tool writes the two spellings are the same string —
 /// `naming` puts `.jpg` on everything — and the difference shows up only for a keeper
-/// somebody else dropped into `final/`, which is exactly the population [`fill`]
-/// walks, since it asks the folder and not the manifest. Say `final/IMG_4000.png` and
+/// somebody else dropped into `final/` or `exclude/`. The reason the rule matters is
+/// the one on the other side: `photo-frame` asks for `<stem>.jpg` whatever the keeper's
+/// own extension (`library::thumb_name`), so a tile written under the keeper's unchanged
+/// name would be JPEG bytes standing under a `.png` name. [`fill`] walks JPEGs and
+/// nothing else (`jpegs()` is a rebuild concern, not a walker for every format), so such
+/// a keeper's tile is one the frame makes itself, under the spelling it asks for. Say
+/// `final/IMG_4000.png` and
 /// taking the name unchanged writes `thumbs/IMG_4000.png` full of JPEG bytes: one keeper
 /// with two tiles beside the frame's `IMG_4000.jpg`, and ours served with a
 /// `Content-Type` contradicted by its own bytes — a thing a desktop browser forgives by
-/// sniffing and a thing not to bet an iPad 2 on. One folder, one rule, and it is the
-/// rule the frame already applies.
+/// sniffing and a thing not to bet an iPad 2 on. One rule for both folders, and it is
+/// the rule the frame already applies.
 ///
 /// A `thumbs/IMG_4000.png` an older build wrote is left exactly where it is, which is
 /// what "a cache" and "an orphan is left alone" already mean: nobody asks for it, the
 /// next [`fill`] sees no `IMG_4000.jpg` and makes one, and nothing about the change
 /// deletes, reports, or fails a run over bytes it did not write.
 ///
-/// The one thing the rule gives up is that it is many-to-one: a `final/` holding both
-/// `IMG_4000.jpg` and `IMG_4000.png` — which `naming` never writes, because a taken stem
-/// grows `-2`, but a hand can — has two keepers claiming one tile. Both are claimed and
-/// both are written, because [`fill`] takes its holes from a single listing made before
-/// any work starts and [`Sink::put`] asks nothing about what the folder already holds:
+/// The one thing the rule gives up is that it is many-to-one, and that the two claimants
+/// no longer have to sit in the same folder: `final/X.jpg` and `exclude/X.jpg` share one
+/// tile, since a tile answers to the photograph and not to the folder it stands in. So
+/// is a `final/` holding both `IMG_4000.jpg` and `IMG_4000.png` — which `naming` never
+/// writes, because a taken stem grows `-2`, but a hand can — has two keepers claiming one
+/// tile. Both are claimed and both are written, because [`fill`] takes its holes from a
+/// single listing made before any work starts and [`Sink::put`] asks nothing about what
+/// the folder already holds:
 /// the tile that survives is the last one written, which with more than one worker is
 /// not the same keeper from run to run, and the line says `2 made` over one file on
 /// disk. A wall drawing one of the two photographs is the price of the rule, and it is
@@ -263,11 +280,13 @@ impl<'a> Sink<'a> {
 /// makes `on = false` needing no second code path — this returns at the door, and
 /// turning the feature on later is just the run with a folder full of holes.
 ///
-/// **`final/` only.** Nothing here wants a JPEG of an exclusion: `exclude/` is where
-/// photos a person may never see again go, and the rule that an orphan's thumbnail
-/// survives is about a keeper that left, not about a photo that was never in. Note
-/// what *keeper* means to this pass, since it is the folder and not the manifest it
-/// asks: every JPEG standing in `final/` gets a thumbnail, including one no row
+/// **Both folders, one rule.** `final/` and `exclude/` are the two answers a photo can
+/// get, and a tile belongs to the photograph rather than to the verdict, so the pass
+/// looks for holes in each. Whether a display may draw one is a question for the
+/// reader: `photo-frame` answers only for a photo in its own scan of `final/`, so the
+/// cache being complete about an exclusion costs nothing on the glass. Note what
+/// *keeper* means to this pass, since it is the folder and not the manifest it asks:
+/// every JPEG standing in `final/` or `exclude/` gets a thumbnail, including one no row
 /// claims, which is what a `rebuild` calls a finding and what a wall pointed at the
 /// folder intends to draw anyway.
 ///
@@ -280,7 +299,7 @@ impl<'a> Sink<'a> {
 ///
 /// The line is the whole cost of `[thumbs].on = true` being the default, and the
 /// reason the beats are worth having: a first run over a settled library decodes every
-/// keeper it already decided about, which is minutes on a real one and looks exactly
+/// photo it already decided about, which is minutes on a real one and looks exactly
 /// like a hang if nothing says which pass it is in.
 pub(crate) fn fill(
   dirs: &Dirs,
@@ -292,14 +311,13 @@ pub(crate) fn fill(
   };
   // The run's own list of what the folders hold — the same call `reconcile` makes at
   // the front and a `rebuild` makes whole — with the keepers picked out of it, rather
-  // than a second walker that could disagree about what counts as a JPEG. It walks
-  // `exclude/` too, which is the price of owning one rule about JPEGs instead of two:
-  // what this pass then costs per keeper is a name comparison and a `stat`, and no
-  // file opened at all on a library that already has its wall.
+  // than a second walker that could disagree about what counts as a JPEG. Both folders
+  // are in it because a tile belongs to the photograph and not to its verdict: what
+  // this pass then costs per photo is a name comparison and a `stat`, and no file
+  // opened at all on a library that already has its wall.
   let holes: Vec<PathBuf> = dirs
     .jpegs()
     .into_iter()
-    .filter(|(folder, _)| *folder == Folder::Final)
     .filter_map(|(_, keeper)| {
       let thumb = path_for(&dir, &keeper)?;
       (!thumb.exists()).then_some(keeper)
@@ -777,6 +795,37 @@ mod tests {
       "a `.jpg` keeper keeps the name its thumbnail already had"
     );
     assert_eq!(path_for(dir, Path::new("/")), None);
+  }
+
+  /// The same table as `photo-frame`'s `library` tests, kept in step on purpose: for a
+  /// flat `final/` the two programs must name a tile identically, or the wall is a
+  /// folder of holes. `path_for` is handed a keeper's file name here because
+  /// collect's `final/` is flat; a nested keeper is the frame's alone.
+  #[test]
+  fn the_name_rule_matches_the_frame() {
+    let dir = Path::new("/lib/thumbs");
+    for (keeper, tile) in [
+      (
+        "20240714-143022_a1b2c3d4.jpg",
+        "20240714-143022_a1b2c3d4.jpg",
+      ),
+      (
+        "20240714-143022_a1b2c3d4-2.jpg",
+        "20240714-143022_a1b2c3d4-2.jpg",
+      ),
+      ("IMG_4000.png", "IMG_4000.jpg"),
+      ("IMG_4000.JPG", "IMG_4000.jpg"),
+      (".keep.jpg", ".keep.jpg"),
+      ("a photo with spaces.jpeg", "a photo with spaces.jpg"),
+    ] {
+      let got = path_for(dir, &Path::new("/lib/final").join(keeper))
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+      assert_eq!(got, tile, "{keeper}");
+    }
   }
 
   /// The name of the folder is the contract with the frame, so it is spelled once

@@ -2891,15 +2891,15 @@ fn process_one(
   // Held as encoded bytes rather than as the picture, and resized before anybody
   // knows where the photo is going: keeping `img` alive to the decision below would
   // hold nine megabytes per worker across a model request, which is a worse trade than
-  // one cheap resize spent on the minority of photos that end up excluded. A photo the
-  // size floor has already thrown out is skipped — it has no thumbnail in any branch,
-  // and its keeper is small anyway.
+  // one cheap resize spent on the minority of photos that end up excluded. Every photo
+  // gets one, in whichever folder it lands in: a photo the size floor throws out is no
+  // exception, and its keeper is small anyway, so the resize costs it nothing.
   //
   // And a failure here is printed, not returned: nothing about a derived cache is
   // allowed to cost a photograph, which is the same bargain [`stamped`] strikes with
   // the packet. The hole is what [`crate::thumbs::fill`] looks for next run.
-  let thumb = match (ctx.thumbs, too_small) {
-    (Some(sink), false) if sink.live() => {
+  let thumb = match ctx.thumbs {
+    Some(sink) if sink.live() => {
       match thumbs::encode(img, &ctx.cfg.thumbs) {
         Ok(small) => Some(small),
         Err(error) => {
@@ -3044,21 +3044,18 @@ fn process_one(
   )?;
   let out_bytes = on_disk.len() as i64;
 
-  // A thumbnail belongs to a keeper. An exclusion does not get one — `exclude/` is
-  // where photos a person may never look at again go, and a JPEG of one is a thing to
-  // delete later and nothing else — and the write comes *after* the keeper's own, so a
-  // thumbnail is never the only proof that a photograph exists.
+  // A thumbnail belongs to a photograph, in whichever folder it landed: an exclusion
+  // gets one like any other photo, and whether a display may draw it is the reader's
+  // question, not this one's. The write comes *after* the keeper's own, so a thumbnail
+  // is never the only proof that a photograph exists.
   //
   // Its name is the keeper's, taken from the path that actually landed rather than
   // from `stem`, because `write_output` may have pushed this photo to a `-2`: two
   // near-duplicates in one second own two names and their thumbnails have to be
   // findable by the same rule. A thumbnail that cannot be written is printed once by
   // the sink and left a hole; it does not touch the row, the counts or the exit.
-  if folder == Folder::Final {
-    if let (Some(sink), Some(small)) = (ctx.thumbs, thumb.as_deref())
-    {
-      sink.write(&out_path, small);
-    }
+  if let (Some(sink), Some(small)) = (ctx.thumbs, thumb.as_deref()) {
+    sink.write(&out_path, small);
   }
 
   let rec = Record {
@@ -8412,13 +8409,16 @@ mod tests {
     );
   }
 
-  /// Nothing here wants a JPEG of an exclusion.
+  /// An exclusion gets a tile too.
   ///
-  /// `exclude/` is where photos a person may never look at again go, so a thumbnail of
-  /// one is a file to delete later and nothing else. The size floor's victims never
-  /// have their pixels in hand at all, and a model's no arrives after them.
+  /// A tile belongs to the photograph, not to the verdict, so the write side makes one
+  /// for every photo in the library and the pass that fills holes looks in both folders.
+  /// Which folder a photo stands in is what the frame reads before it will send a tile
+  /// to a client — it is not a statement about whether the cache holds one. The old rule
+  /// here ("an exclusion does not get one") had the cache standing in for a decision;
+  /// the decision lives in the folder, and the cache does not answer it.
   #[test]
-  fn an_exclusion_gets_no_thumbnail() {
+  fn an_exclusion_gets_a_thumbnail() {
     let fx = Fixture::new("thumb-out");
     make_jpeg(&fx.s.join("keep.jpg"), 0);
     make_jpeg(&fx.s.join("blur.jpg"), 1);
@@ -8435,10 +8435,34 @@ mod tests {
       (1, 1),
       "one photo in and one photo out"
     );
+    let listed = thumbs_listing(&cfg);
     assert_eq!(
-      thumbs_listing(&cfg).len(),
-      1,
-      "the keeper's, and only the keeper's"
+      listed.len(),
+      2,
+      "one tile per photo, in whichever folder the photo landed"
+    );
+    let keeper_name = PathBuf::from(out_path_of(&fx, "keep.jpg"))
+      .file_name()
+      .unwrap()
+      .to_string_lossy()
+      .into_owned();
+    assert!(
+      listed.iter().any(|(n, _)| n == &keeper_name),
+      "the keeper's tile is the one a wall of keepers draws"
+    );
+
+    // The exclusion's tile is a hole like any other, and the pass that fills holes
+    // fills it: the listing it walks covers `exclude/` as well as `final/`.
+    let excluded = listed
+      .iter()
+      .find(|(n, _)| n != &keeper_name)
+      .map(|(n, _)| n.clone())
+      .expect("two tiles, two photos");
+    std::fs::remove_file(thumbs_dir(&cfg).join(&excluded)).unwrap();
+    kept(&cfg, &fx.db).unwrap();
+    assert!(
+      thumbs_dir(&cfg).join(&excluded).exists(),
+      "a tile deleted beside an exclusion is made again"
     );
   }
 
