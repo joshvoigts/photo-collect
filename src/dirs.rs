@@ -139,7 +139,8 @@ pub struct Dirs {
 /// find each other's work. What they share is a layout and a name — the keeper's stem
 /// with `.jpg` on the end, on both sides — and a frame aimed at a folder with no
 /// `final/` under it fails at startup instead of quietly paging small copies past as
-/// photographs.
+/// photographs. A keeper in a subfolder is never named here — `final/` is flat and the
+/// fill pass does not recurse — so the frame alone handles one.
 pub const THUMBS: &str = "thumbs";
 
 /// The two answer folders by name, for a library that does not name them.

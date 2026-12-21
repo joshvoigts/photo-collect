@@ -356,7 +356,7 @@ exclude/20240714-143022_a1b2c3d4.jpg  the same photo, out of the library
 thumbs/20240714-143022_a1b2c3d4.jpg   that photo, 640px on the long side
 ```
 
-The name *is* the mapping, so finding a thumbnail is one string comparison and no program needs this tool, its config or its database to draw one. Four things about it are worth knowing:
+The name *is* the mapping, so finding a thumbnail is one string comparison and no program needs this tool, its config or its database to draw one. `final/` is flat for this tool and the fill pass does not recurse into it, so a keeper in a subfolder is named by photo-frame alone; the two rules agree wherever this tool can produce a name. Four things about it are worth knowing:
 
 - **It is a cache, not a third folder.** `final/` and `exclude/` are the two answers a photo can get; `thumbs/` is an answer about nothing, and a `rebuild` does not see it. Delete the whole folder and the next run makes it again; `stats` says the same thing either way.
 - **Contained, never cropped, and upright in its own pixels.** A 4000×3000 gives 640×480 and a 3000×4000 gives 480×640 — the photo's shape survives and nothing is padded out to a square. A square tile looks better on its own and disagrees with the full photo about where the picture's edges are, which is exactly what a viewer that grows a tile into the whole screen cannot afford. And the turn a phone recorded is in the samples, not in a tag: a `thumbs/` copy carries no EXIF at all, because some renderers obey `Orientation` and some — iOS 9's canvas, for one — paint the stored pixels and never look, so the only arrangement correct on both is the one with nothing to disagree about.

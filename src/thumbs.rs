@@ -75,6 +75,10 @@ use std::sync::Mutex;
 /// sniffing and a thing not to bet an iPad 2 on. One rule for both folders, and it is
 /// the rule the frame already applies.
 ///
+/// Collect's `final/` is flat and [`fill`] does not recurse into it, so a keeper in a
+/// subfolder is never named here: the frame alone handles one, and the two rules agree
+/// wherever this tool can produce a name.
+///
 /// A `thumbs/IMG_4000.png` an older build wrote is left exactly where it is, which is
 /// what "a cache" and "an orphan is left alone" already mean: nobody asks for it, the
 /// next [`fill`] sees no `IMG_4000.jpg` and makes one, and nothing about the change
