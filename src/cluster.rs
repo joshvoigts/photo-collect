@@ -35,6 +35,7 @@
 
 use crate::dirs::Folder;
 use crate::manifest::{ClusterRow, Manifest, Status};
+use crate::pipeline::output_stands;
 use crate::provenance::{self, Identity, IdentityForm, Reading};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -325,10 +326,11 @@ enum Dest<'a> {
 /// duplicate long after that somebody stopped having a file.
 ///
 /// So a keeper is asked of the disk rather than of a column: a row that names a
-/// folder — `placed` or `excluded` — and has that folder's file actually there. Using
-/// [`Folder::of_status`] rather than a `matches!` of its own is the point: "owns a
-/// folder" and "can stand behind a list of names" are the same question, and a third
-/// spelling of it is a third answer waiting to disagree.
+/// folder — `placed` or `excluded` — and has that folder's file actually there,
+/// with bytes in it. Using [`Folder::of_status`] rather than a `matches!` of its
+/// own is the point: "owns a folder" and "can stand behind a list of names" are
+/// the same question, and a third spelling of it is a third answer waiting to
+/// disagree.
 fn is_keeper(row: Option<&ClusterRow>) -> bool {
   let Some(row) = row else { return false };
   let chosen = Folder::of_status(row.status).is_some();
@@ -336,7 +338,7 @@ fn is_keeper(row: Option<&ClusterRow>) -> bool {
     && row
       .out_path
       .as_deref()
-      .is_some_and(|out| Path::new(out).exists())
+      .is_some_and(|out| output_stands(Path::new(out)))
 }
 
 /// Follow one duplicate's `near_of` links to the keeper that holds its bytes.

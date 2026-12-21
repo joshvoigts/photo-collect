@@ -1149,10 +1149,11 @@ pub fn restamp(
 ///
 /// By way of a `.part` file, so a run killed mid-write leaves the old JPEG
 /// standing rather than a truncated one that looks stamped — the same pattern as
-/// `pipeline::write_output`, for the case where the name is already chosen and
-/// only the bytes change. Both passes that revisit a keeper write through here:
-/// "one function owns every stamped byte" is a claim about files as well as about
-/// the packet inside them, and a half-written JPEG is the way that claim breaks.
+/// `pipeline::stage_output` and `pipeline::place_output`, for the case where the
+/// name is already chosen and only the bytes change. Both passes that revisit a
+/// keeper write through here: "one function owns every stamped byte" is a claim
+/// about files as well as about the packet inside them, and a half-written JPEG is
+/// the way that claim breaks.
 ///
 /// **Which is also why a keeper's mtime means nothing about the photograph.** This
 /// runs for a caption, for a folded-in duplicate list and for a backfilled category,

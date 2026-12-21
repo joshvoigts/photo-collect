@@ -185,9 +185,13 @@ pub struct Summary {
   /// without it. The moves among it are applied before this run queues anything, so
   /// what is here is what it found, not what it left.
   pub folders: Recon,
-  /// The run stopped asking the decision model with this many photos still in the
-  /// queue: `None` for every run that asked what it meant to, *and* for a streak
-  /// that arrived after the queue had drained.
+  /// The run stopped with this many photos still in the queue: `None` for every
+  /// run that did what it meant to, *and* for a streak that arrived after the queue
+  /// had drained.
+  ///
+  /// Two streaks can set it — eight photos in a row the decision model did not
+  /// answer, or eight in a row whose sources could not be read — and
+  /// [`Summary::stop_by_source`] says which one this was.
   ///
   /// A state rather than a count, which is why it is an option and not a number:
   /// `Some(0)` would be a stop that left nothing behind, and the sentence it feeds
@@ -200,6 +204,14 @@ pub struct Summary {
   /// are exactly what yesterday's run wrote — which is what makes an early stop as
   /// cheap to recover from as restarting the server and running again.
   pub stopped: Option<usize>,
+  /// Which streak set [`Summary::stopped`]: `true` when source reads stopped the
+  /// run, `false` when the decision model did.
+  ///
+  /// Read only by [`Summary::stopped_line`], which is the one place the reason is
+  /// put into words. A plain flag rather than an enum because there are two
+  /// streaks and both are already modelled by their own health counter — the
+  /// summary is a report, not a third place for the rule to live.
+  pub stop_by_source: bool,
 }
 
 impl Summary {
@@ -362,23 +374,34 @@ impl Summary {
   }
 
   /// The line a stopped run prints under its summary, and nothing at all when the
-  /// run asked what it meant to.
+  /// run did what it meant to.
   ///
   /// This `Option` is also what the command exits non-zero on, so the sentence and
   /// the status are one decision rather than two that have to be kept in step.
   ///
-  /// Phrased about the endpoint rather than the photos, because that is what has to
-  /// go and be fixed — a photo essentially cannot refuse this request (it arrives
-  /// decoded, resized and oriented, and carries no path), so eight in a row is a
-  /// fact about `[model].url`. The individual reasons are *not* repeated here: the
-  /// worker printed each one beside its own path as it failed, and a stop is a
-  /// claim about the pattern rather than about any one photo.
+  /// Phrased about the thing to go and check rather than about the photos, because
+  /// that is what has to be fixed — a photo essentially cannot refuse a model
+  /// request, and a readable file does not become unreadable by itself, so eight
+  /// in a row is a fact about what holds the photos: `[model].url` for an answered
+  /// streak, the mounts behind `[paths].sources` for a read one. The individual
+  /// reasons are *not* repeated here: the worker printed each one beside its own
+  /// path as it failed, and a stop is a claim about the pattern rather than about
+  /// any one photo.
   ///
   /// The photos left in the queue are named as owed rather than lost, because that
   /// is what they are: a stopped run wrote nothing for them, so restarting the
-  /// server and running again is the whole recovery.
+  /// server (or the share) and running again is the whole recovery.
   pub fn stopped_line(&self) -> Option<String> {
     let left = self.stopped?;
+    if self.stop_by_source {
+      return Some(format!(
+        "stopped: {} photos in a row could not be read from their sources, so \
+         the other {left} wait for the next run — as do the captions and the \
+         session names · check that every root in [paths].sources is mounted; \
+         each reason is printed above, beside its own path",
+        SOURCE_ABORT_AFTER
+      ));
+    }
     Some(format!(
       "stopped: {} photos in a row got no answer from the decision model, so \
        the other {left} wait for the next run — as do the captions and the \
@@ -413,12 +436,13 @@ impl Summary {
     self.renamed += counts.renamed;
     self.rekeyed += counts.rekeyed;
     self.restamped += counts.restamped;
-    // The one field that is not a count, and so the one that does not add: it
-    // describes the run rather than a number of things it did, and `ingest` writes
-    // it once the workers are in. It is merged anyway because `snapshot` always
-    // hands back `None`, and a field silently missing from here is the failure
-    // this function exists to prevent.
+    // The two fields that are not counts, and so the two that do not add: they
+    // describe the run rather than a number of things it did, and `ingest` writes
+    // them once the workers are in. They are merged anyway because `snapshot`
+    // always hands back the empty answer, and a field silently missing from here
+    // is the failure this function exists to prevent.
     self.stopped = self.stopped.or(counts.stopped);
+    self.stop_by_source |= counts.stop_by_source;
   }
 
   /// The tail a line gets when the run could not scan every root. Empty when it
@@ -495,9 +519,11 @@ impl Counters {
       // The run's own read of the folders, folded in by `ingest`: nothing a worker
       // does belongs in it, and nothing in it belongs to the workers' half.
       folders: Recon::default(),
-      // Likewise the decision model's health, which the workers only *report* —
-      // one number they share, read and written by `ingest`'s own queue loop.
+      // Likewise the streaks that can stop the queue, which the workers only
+      // *report* — both numbers are shared, read and written by `ingest`'s own
+      // queue loop.
       stopped: None,
+      stop_by_source: false,
     }
   }
 }
@@ -561,6 +587,61 @@ impl ModelHealth {
   }
 }
 
+/// How many source reads in a row may fail before the queue stops.
+///
+/// Eight, the same number and the same argument as [`describe::ABORT_AFTER`] for
+/// the decision model: one file that cannot be read can be a hand deleting it
+/// between the walk and the read, while eight in a row is a fact about the mount.
+const SOURCE_ABORT_AFTER: usize = 8;
+
+/// The sources' health as the workers see it: one number, the photos in a row whose
+/// source bytes could not be read.
+///
+/// **The same rule as [`ModelHealth`] and for the same reason.** An SMB share that
+/// goes away mid-run answers every following `std::fs::read` with the same error;
+/// without a breaker the run would walk the rest of the queue recording an `error`
+/// row for every photo left on it and printing a line for each — work that buys
+/// nothing and turns one fact about a mount into thousands of facts about photos.
+/// A failed read is a failed read because of the share or because of that one file,
+/// and only a streak can tell the two apart.
+///
+/// It counts only the source read itself, exactly as [`ModelHealth`] counts only the
+/// model's own answer. A file whose bytes arrived and whose decoder then refused
+/// them leaves the count alone: eight undecodable files are a fact about eight files.
+///
+/// A consequence worth having, the same one the model's rule has: the counter
+/// *re-arms*. A share that comes back resets it, and one that drops again later
+/// trips it again.
+#[derive(Default)]
+struct SourceHealth(AtomicUsize);
+
+impl SourceHealth {
+  /// Reading the source bytes failed.
+  fn read_failed(&self) {
+    self.0.fetch_add(1, Ordering::Relaxed);
+  }
+
+  /// The source bytes arrived, so the streak is over.
+  ///
+  /// Unless the threshold has already been reached, when the count is left standing:
+  /// a worker mid-file must not un-stop the run it has already stopped.
+  fn read_ok(&self) {
+    let _ = self.0.fetch_update(
+      Ordering::Relaxed,
+      Ordering::Relaxed,
+      |n| (n < SOURCE_ABORT_AFTER).then_some(0),
+    );
+  }
+
+  /// Whether the queue should stop handing out photos.
+  ///
+  /// Overshoot is expected and bounded by one file per worker, for the same reason
+  /// [`ModelHealth::stopped`] states.
+  fn stopped(&self) -> bool {
+    self.0.load(Ordering::Relaxed) >= SOURCE_ABORT_AFTER
+  }
+}
+
 struct Ctx<'a> {
   cfg: &'a Config,
   manifest: &'a Manifest,
@@ -573,6 +654,9 @@ struct Ctx<'a> {
   /// The run's view of whether that model is answering at all, shared by every
   /// worker and read by the queue loop. See [`ModelHealth`].
   health: &'a ModelHealth,
+  /// The run's view of whether the sources are still readable, shared by every
+  /// worker and read by the queue loop. See [`SourceHealth`].
+  sources: &'a SourceHealth,
   counters: &'a Counters,
   final_dir: &'a Path,
   exclude_dir: &'a Path,
@@ -1127,6 +1211,7 @@ pub(crate) fn ingest(
   let done = Arc::new(AtomicUsize::new(0));
   let claimed = Arc::new(Mutex::new(HashSet::new()));
   let health = Arc::new(ModelHealth::default());
+  let sources = Arc::new(SourceHealth::default());
 
   let workers = cfg.worker_count();
   let total = queue.len();
@@ -1166,6 +1251,7 @@ pub(crate) fn ingest(
       let done = Arc::clone(&done);
       let claimed = Arc::clone(&claimed);
       let health = Arc::clone(&health);
+      let sources = Arc::clone(&sources);
       let cfg = cfg.clone();
       let final_dir = dirs.final_dir.clone();
       let exclude_dir = dirs.exclude_dir.clone();
@@ -1177,6 +1263,7 @@ pub(crate) fn ingest(
           index: &index,
           judge,
           health: &health,
+          sources: &sources,
           counters: &counters,
           final_dir: &final_dir,
           exclude_dir: &exclude_dir,
@@ -1192,7 +1279,7 @@ pub(crate) fn ingest(
           // is left in the queue stays there — unopened, and therefore unchanged —
           // which is what makes a stopped run recoverable by restarting the server
           // and running the same command again.
-          if health.stopped() {
+          if health.stopped() || sources.stopped() {
             break;
           }
           let next = queue
@@ -1252,8 +1339,11 @@ pub(crate) fn ingest(
   // as it happened, and the captions run over a library that was decided as far as
   // there was any deciding to do.
   let left = queue.lock().unwrap_or_else(|e| e.into_inner()).len();
-  let stopped = health.stopped() && left > 0;
+  let stopped_model = health.stopped();
+  let stopped_source = sources.stopped();
+  let stopped = (stopped_model || stopped_source) && left > 0;
   summary.stopped = stopped.then_some(left);
+  summary.stop_by_source = stopped && stopped_source;
   // Retirements, now that the cascade has had its say: a row whose source turned up
   // under another name was moved by the pass above and is in `seen` under the new
   // one, so nothing here retires it.
@@ -2014,9 +2104,23 @@ impl QueueMix {
   }
 }
 
-/// Whether a row claims a JPEG and that JPEG is not there. Statting each placed
-/// row on every run is the price of trusting the disk over the database, and it is
-/// a cheap price.
+/// Whether a JPEG is standing where `path` says: a file that exists *and has
+/// bytes in it*.
+///
+/// A zero-length file is not a JPEG, whatever its name and its row say. It is the
+/// shape a write leaves when its data never reached the disk — an unclean shutdown,
+/// a drive pulled, a filesystem replaying a rename whose blocks were never flushed —
+/// and the manifest still carries the row that saw the encoder's `out_bytes`, so
+/// nothing about the row can tell it from a keeper except the `stat` it would take
+/// anyway. Counting zero bytes as gone is what lets the ordinary refill path re-encode
+/// the photo over the empty name instead of treating the row as settled forever.
+pub(crate) fn output_stands(path: &Path) -> bool {
+  std::fs::metadata(path).is_ok_and(|md| md.len() > 0)
+}
+
+/// Whether a row claims a JPEG and no usable JPEG is standing there. Statting each
+/// placed row on every run is the price of trusting the disk over the database, and
+/// it is a cheap price.
 ///
 /// `false` when the row names no file at all — which is *not* the same answer as
 /// [`output_present`]'s `false`, and that third state is why there are two
@@ -2028,14 +2132,16 @@ impl QueueMix {
 fn output_missing(r: &Record) -> bool {
   r.out_path
     .as_deref()
-    .is_some_and(|p| !Path::new(p).exists())
+    .is_some_and(|p| !output_stands(Path::new(p)))
 }
 
 /// The other question, not the negation: a row that claims a JPEG *and* one
 /// standing where the row says it is. See [`output_missing`] for the case where
 /// the two part company.
 fn output_present(r: &Record) -> bool {
-  r.out_path.as_deref().is_some_and(|p| Path::new(p).exists())
+  r.out_path
+    .as_deref()
+    .is_some_and(|p| output_stands(Path::new(p)))
 }
 
 /// Rule 2 of the cascade: a row exists somewhere under a path this walk did not
@@ -2184,13 +2290,15 @@ fn relocate(
 }
 
 /// The JPEG a row claims, and only while it is standing: `out_path` is the claim
-/// and the file on disk is the fact.
+/// and the file on disk is the fact. The same standing-rule the queue uses — a
+/// zero-byte file is not a JPEG — so a row whose bytes were lost is treated as
+/// owning nothing by the passes that reason about what the row still has.
 fn claimed_output(r: &Record) -> Option<PathBuf> {
   r.out_path
     .as_deref()
     .filter(|p| !p.is_empty())
     .map(Path::new)
-    .filter(|p| p.exists())
+    .filter(|p| output_stands(p))
     .map(Path::to_path_buf)
 }
 
@@ -2559,7 +2667,10 @@ fn try_process(
   let row = ctx.manifest.get(key)?;
   // Take the row's output path only if the file is still there. A path whose
   // file is gone is why this photo is being processed again at all, and
-  // treating it as a live output would leave the new JPEG unreachable.
+  // treating it as a live output would leave the new JPEG unreachable. A
+  // zero-byte file is kept here rather than filtered out: it is not a photo, but
+  // its name is the one the row claims, and holding onto it is what lets the
+  // refill write back over that name instead of pushing the photo to a `-2`.
   let previous = row
     .as_ref()
     .and_then(|r| r.out_path.clone())
@@ -2679,6 +2790,13 @@ fn process_one(
     // attempt produced something else. The row goes on saying `placed`, and the
     // photo stays where the folder put it until a build that can read it turns
     // up — which is the same deal [`cause`] offers its row, from the other side.
+    //
+    // A row that already stands behind a JPEG is left exactly as it is, and a
+    // zero-byte file counts: this build cannot re-render what it cannot decode,
+    // so writing the note about the missing decoder would erase the decision, the
+    // answers and the caption from the one place they still are, and handing
+    // `try_process` no output would delete the name the row claims. What is owed
+    // here is a build with the decoder, not a hole this run can fill.
     if let Some(previous) = previous {
       return Ok(Placed::Ours(previous.into()));
     }
@@ -2695,8 +2813,17 @@ fn process_one(
     return Ok(Placed::Nothing);
   }
 
-  let bytes = std::fs::read(&f.path)
-    .with_context(|| format!("reading {}", f.path.display()))?;
+  let bytes = match std::fs::read(&f.path) {
+    Ok(bytes) => {
+      ctx.sources.read_ok();
+      bytes
+    }
+    Err(error) => {
+      ctx.sources.read_failed();
+      return Err(error)
+        .with_context(|| format!("reading {}", f.path.display()));
+    }
+  };
   let sha = provenance::hex(&Sha256::digest(&bytes));
 
   // Rule 2 of the cascade, and the only thing allowed to answer a file without
@@ -3035,7 +3162,10 @@ fn process_one(
   prov.answers = answers.as_ref().map(|a| a.to_json());
 
   let on_disk = stamped(&jpeg, &prov, &f.path);
-  let out_path = write_output(
+  // The name is claimed and the bytes are staged in a `.part` file — a name the
+  // folders do not list and the next run sweeps. Nothing stands under a `.jpg`
+  // name yet, because the row that names it has not been written.
+  let (out_path, tmp) = stage_output(
     ctx.dir_of(folder),
     previous,
     &stem,
@@ -3043,20 +3173,6 @@ fn process_one(
     ctx.claimed,
   )?;
   let out_bytes = on_disk.len() as i64;
-
-  // A thumbnail belongs to a photograph, in whichever folder it landed: an exclusion
-  // gets one like any other photo, and whether a display may draw it is the reader's
-  // question, not this one's. The write comes *after* the keeper's own, so a thumbnail
-  // is never the only proof that a photograph exists.
-  //
-  // Its name is the keeper's, taken from the path that actually landed rather than
-  // from `stem`, because `write_output` may have pushed this photo to a `-2`: two
-  // near-duplicates in one second own two names and their thumbnails have to be
-  // findable by the same rule. A thumbnail that cannot be written is printed once by
-  // the sink and left a hole; it does not touch the row, the counts or the exit.
-  if let (Some(sink), Some(small)) = (ctx.thumbs, thumb.as_deref()) {
-    sink.write(&out_path, small);
-  }
 
   let rec = Record {
     src_path: key.into(),
@@ -3081,7 +3197,29 @@ fn process_one(
     // has, which is the asymmetry `upsert`'s column list is built to express.
     ..Default::default()
   };
+  // The row names the JPEG *before* the JPEG takes its name, and the order is the
+  // protection. A run killed in the other order could leave a finished-looking
+  // file no row claimed — the next run would see its name taken, push the photo
+  // to `-2`, and leave the first one behind as an orphan the thumbnails pass then
+  // failed to decode on every run. This way an interruption leaves either a
+  // `.part` (swept next run, as before) or a row that owes a file, and a row that
+  // owes a file is the one state the run after always heals out of the row itself.
   ctx.manifest.upsert(&rec)?;
+  place_output(&tmp, &out_path)?;
+
+  // A thumbnail belongs to a photograph, in whichever folder it landed: an exclusion
+  // gets one like any other photo, and whether a display may draw it is the reader's
+  // question, not this one's. The write comes *after* the keeper's own, so a thumbnail
+  // is never the only proof that a photograph exists.
+  //
+  // Its name is the keeper's, taken from the path that actually landed rather than
+  // from `stem`, because the name claimed may have pushed this photo to a `-2`: two
+  // near-duplicates in one second own two names and their thumbnails have to be
+  // findable by the same rule. A thumbnail that cannot be written is printed once by
+  // the sink and left a hole; it does not touch the row, the counts or the exit.
+  if let (Some(sink), Some(small)) = (ctx.thumbs, thumb.as_deref()) {
+    sink.write(&out_path, small);
+  }
 
   ctx.counters.wrote.fetch_add(1, Ordering::Relaxed);
   if too_small {
@@ -3180,23 +3318,40 @@ fn stamped(
   }
 }
 
-/// Write `jpeg` into `dir` under a name nothing else owns and return its path.
-/// The bytes land in a `.part` file first, so a killed run cannot leave a
-/// half-written JPEG that looks like finished output.
-fn write_output(
+/// Claim the name `jpeg` will stand under and write the bytes to its `.part`
+/// sibling, returning both.
+///
+/// **Staging and publishing are two functions because a row has to name the file
+/// before the file stands under its `.jpg` name.** The `.part` spelling is what
+/// keeps the bytes out of `Dirs::jpegs` and out of the thumbnails queue while the
+/// row that will own them is being written, and the next run's sweep clears it if
+/// this one is killed. The alternative — rename first, row second — leaves a
+/// finished-looking JPEG that no row claims when a run dies between the two; the
+/// run after that sees the name taken and pushes the photo to `-2`, orphaned.
+fn stage_output(
   dir: &Path,
   previous: Option<&str>,
   stem: &str,
   jpeg: &[u8],
   claimed: &Mutex<HashSet<String>>,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, PathBuf)> {
   let out_path = claim_output_name(dir, stem, previous, claimed);
   let tmp = out_path.with_extension("jpg.part");
   std::fs::write(&tmp, jpeg)
     .with_context(|| format!("writing {}", tmp.display()))?;
-  std::fs::rename(&tmp, &out_path)
+  Ok((out_path, tmp))
+}
+
+/// Put staged bytes under the name the row already claims.
+///
+/// The one step that makes them visible to the folders, and it runs only after
+/// [`Manifest::upsert`] has written the row naming `out_path`. If the process dies
+/// before this, what is left is a row owing a JPEG rather than a JPEG no row claims;
+/// if it dies after, both sides agree.
+fn place_output(tmp: &Path, out_path: &Path) -> Result<()> {
+  std::fs::rename(tmp, out_path)
     .with_context(|| format!("placing {}", out_path.display()))?;
-  Ok(out_path)
+  Ok(())
 }
 
 /// Pick an output path that nothing else is using.
@@ -3243,6 +3398,7 @@ mod tests {
   use crate::model::{FakeJudge, FakeWriter};
   use crate::provenance::{Identity, IdentityForm};
   use crate::rebuild::{self, Finding};
+  use rusqlite::Connection;
   use std::fs::{FileTimes, OpenOptions};
   use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -4761,6 +4917,33 @@ mod tests {
       "the only column a smaller binary may not write is the one a decoder \
        earns by trying"
     );
+
+    // The same row with its JPEG truncated to zero bytes: a lost write is a hole
+    // in the file, not a reason to erase the row that still knows what the photo
+    // was. This binary cannot decode the source either, so the row is the only
+    // record left and the empty name it claims survives — a later build with the
+    // decoder fills that name back from the row.
+    std::fs::write(&keeper, b"").unwrap();
+    sc.run(&cfg, OFF).unwrap();
+    let row = Manifest::open(&sc.fx.db)
+      .unwrap()
+      .get(&key)
+      .unwrap()
+      .expect("the row");
+    assert_eq!(
+      (row.decision.as_deref(), row.phash.as_deref()),
+      (Some(Decision::Keep.as_str()), Some("ffff0000ffff0000")),
+      "the decision and the hashes outlive a lost write too"
+    );
+    assert_eq!(
+      row.answers.as_deref(),
+      Some(r#"{"portrait":0.9}"#),
+      "and so does the model's own answer"
+    );
+    assert!(
+      keeper.exists(),
+      "and the empty name the row claims is kept, not deleted"
+    );
   }
 
   /// A photo under the size floor is out without anyone being asked: no
@@ -5737,6 +5920,264 @@ mod tests {
     );
   }
 
+  /// A share that goes away mid-run is one fact about the mount, not one error per
+  /// photo left on the queue.
+  ///
+  /// The read is the first thing `process_one` touches; after it fails the model is
+  /// never asked and no file is written. Without a breaker the run would walk the
+  /// rest of the queue marking every row `error` and printing a line for each, which
+  /// buys nothing — the share is still gone — and leaves an error row per photo to
+  /// be retried tomorrow. This is the same rule as the model's: eight in a row stops
+  /// the queue, the rest are never opened, and the next run resumes from nothing.
+  #[test]
+  #[cfg(unix)]
+  fn a_share_that_stops_reading_stops_the_run_after_eight_photos() {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    let mut sc = Scenario::new();
+    for n in 1..=10 {
+      sc.photo(&format!("p{n:02}.jpg"), Verdict::Say(KEEP));
+    }
+    for n in 1..=10 {
+      let path = sc.fx.s.join(format!("p{n:02}.jpg"));
+      std::fs::set_permissions(&path, Permissions::from_mode(0o000))
+        .unwrap();
+    }
+    let cfg = sc.config();
+
+    let run = sc.run(&cfg, OFF).unwrap();
+    // Put the modes back before the asserts, so a failed one cannot leave an
+    // unreadable tree for `TempDir` to trip over.
+    for n in 1..=10 {
+      let path = sc.fx.s.join(format!("p{n:02}.jpg"));
+      std::fs::set_permissions(&path, Permissions::from_mode(0o600))
+        .unwrap();
+    }
+
+    assert_eq!(
+      run.errors, SOURCE_ABORT_AFTER,
+      "eight unreadable sources in a row is the stop"
+    );
+    assert_eq!(
+      run.stopped,
+      Some(2),
+      "and the two it never started are reported as still owed"
+    );
+    assert!(
+      run.stop_by_source,
+      "the line has to name the mounts, not the model"
+    );
+    assert_eq!(
+      sc.asked(),
+      0,
+      "no unreadable photo reached the model"
+    );
+    assert_eq!(
+      (listing(&sc.fx.f).len(), listing(&sc.fx.x).len()),
+      (0, 0),
+      "and a read that failed wrote nothing"
+    );
+    // The queue is the walk's sorted list taken from the back: p10 … p03 were
+    // tried, p02 and p01 were never started.
+    for name in ["p01.jpg", "p02.jpg"] {
+      assert!(
+        !has_row(&sc, name),
+        "{name} was never opened, so it has no row saying it failed"
+      );
+    }
+    for name in ["p03.jpg", "p10.jpg"] {
+      assert_eq!(
+        sc.row(name).status,
+        Status::Error,
+        "{name} was tried"
+      );
+    }
+  }
+
+  /// The other half of the source rule: read failures that are not consecutive do
+  /// not add up to a missing share. A readable photo resets the streak, so a disk
+  /// with a handful of unreadable files still gets its queue finished.
+  #[test]
+  #[cfg(unix)]
+  fn source_read_failures_that_are_not_consecutive_do_not_stop_the_run(
+  ) {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    let mut sc = Scenario::new();
+    for n in 1..=10 {
+      sc.photo(&format!("p{n:02}.jpg"), Verdict::Say(KEEP));
+    }
+    // Queue order is p10 … p01; odd-numbered photos are the unreadable ones, so
+    // every failure is followed or preceded by one that reads.
+    for n in (1..=10).step_by(2) {
+      let path = sc.fx.s.join(format!("p{n:02}.jpg"));
+      std::fs::set_permissions(&path, Permissions::from_mode(0o000))
+        .unwrap();
+    }
+    let cfg = sc.config();
+
+    let run = sc.run(&cfg, OFF).unwrap();
+    for n in (1..=10).step_by(2) {
+      let path = sc.fx.s.join(format!("p{n:02}.jpg"));
+      std::fs::set_permissions(&path, Permissions::from_mode(0o600))
+        .unwrap();
+    }
+
+    assert_eq!(
+      run.errors, 5,
+      "five files genuinely could not be read"
+    );
+    assert_eq!(
+      run.stopped, None,
+      "and the run asked about every photo"
+    );
+    assert!(!run.stop_by_source);
+    assert_eq!(run.wrote, 5, "the five readable photos were placed");
+    assert_eq!(
+      sc.asked(),
+      5,
+      "the five readable photos reached the model"
+    );
+  }
+
+  /// The source stop's own line: it names the mounts and the name to check, because
+  /// that is the thing to go and fix, and it is the one place the distinction from
+  /// a model stop is read.
+  #[test]
+  fn a_stopped_source_run_names_the_mounts() {
+    let line = Summary {
+      stopped: Some(7),
+      stop_by_source: true,
+      ..Default::default()
+    }
+    .stopped_line()
+    .expect("a stopped run");
+    assert!(
+      line
+        .contains(&format!("{} photos in a row", SOURCE_ABORT_AFTER)),
+      "{line}"
+    );
+    assert!(line.contains("[paths].sources"), "{line}");
+    assert!(!line.contains("[model].url"), "{line}");
+  }
+
+  /// A row whose JPEG is still named but has lost its bytes is owed a rendering,
+  /// not treated as settled.
+  ///
+  /// This is the state a crash leaves after the rename and the row write both
+  /// returned success and the filesystem lost the data: `out_path` exists, so an
+  /// `exists()` test says the photo is fine while it is 0 bytes. The re-render comes
+  /// out of the row — folder, decision and answers are all still there — so the
+  /// model is not asked again, and it writes back over the same name rather than
+  /// pushing the photo to `-2` because the empty file held the name.
+  #[test]
+  fn an_empty_claimed_jpeg_is_made_again_in_place() {
+    let mut sc = Scenario::new();
+    sc.photo("keep.jpg", Verdict::Say(KEEP));
+    sc.photo("drop.jpg", Verdict::Say(BLUR));
+    let cfg = sc.config();
+    let first = sc.run(&cfg, OFF).unwrap();
+    assert_eq!(
+      (first.wrote, first.keepers, first.exclusions),
+      (2, 1, 1),
+      "one keeper and one exclusion to truncate"
+    );
+
+    let mut named = Vec::new();
+    for name in ["keep.jpg", "drop.jpg"] {
+      let out = sc.row(name).out_path.expect("placed");
+      std::fs::write(&out, b"").unwrap();
+      named.push((name, out));
+    }
+
+    let asked = sc.asked();
+    let again = sc.run(&cfg, OFF).unwrap();
+
+    assert_eq!(again.wrote, 2, "both empty files were re-rendered");
+    assert_eq!(
+      again.errors, 0,
+      "an empty file is not an error any more"
+    );
+    assert_eq!(
+      sc.asked(),
+      asked,
+      "the answers were on the row, so no model was asked"
+    );
+    for (name, out) in &named {
+      assert_eq!(
+        sc.row(name).out_path.as_deref(),
+        Some(out.as_str()),
+        "{name} kept the name its row already claimed"
+      );
+      assert!(
+        std::fs::metadata(out).unwrap().len() > 0,
+        "{name} was written back over the empty file"
+      );
+    }
+    assert_eq!(
+      listing(&sc.fx.f).len(),
+      1,
+      "no `-2` was made in final/"
+    );
+    assert_eq!(
+      listing(&sc.fx.x).len(),
+      1,
+      "no `-2` was made in exclude/"
+    );
+  }
+
+  /// The row lands before the JPEG takes its name, and this is what that buys: a
+  /// manifest write that fails leaves no file a folder lists.
+  ///
+  /// Simulated with a trigger that refuses every insert into `photos`, which is the
+  /// exact failure the order exists for. The bytes are staged in a `.part` file and
+  /// nothing under `.jpg` is standing; once the trigger is lifted the next run fills
+  /// the hole from scratch. In the old order the rename ran first, so this run
+  /// would have left a finished-looking JPEG with no row and the next one would
+  /// have pushed the photo to `-2`.
+  #[test]
+  fn a_failed_row_write_leaves_no_jpeg_in_the_folder() {
+    let mut sc = Scenario::new();
+    sc.photo("a.jpg", Verdict::Say(KEEP));
+    let cfg = sc.config();
+    // Create the schema, then make every insert into `photos` fail.
+    drop(Manifest::open(&sc.fx.db).unwrap());
+    let conn = Connection::open(&sc.fx.db).unwrap();
+    conn.execute_batch(
+      "CREATE TRIGGER refuse_photo_insert BEFORE INSERT ON photos \
+       BEGIN SELECT RAISE(ABORT, 'simulated manifest write failure'); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let failed = sc.run(&cfg, OFF).unwrap();
+    assert_eq!(failed.wrote, 0);
+    assert_eq!(
+      failed.errors, 1,
+      "the failed row write is the one error"
+    );
+    let listed = listing(&sc.fx.f);
+    assert!(
+      !listed.iter().any(|n| n.ends_with(".jpg")),
+      "no JPEG may be listed without a row claiming it: {listed:?}"
+    );
+    assert!(
+      listed.iter().any(|n| n.ends_with(".jpg.part")),
+      "the bytes should be staged and swept, not published: {listed:?}"
+    );
+
+    let conn = Connection::open(&sc.fx.db).unwrap();
+    conn
+      .execute_batch("DROP TRIGGER refuse_photo_insert")
+      .unwrap();
+    drop(conn);
+
+    let again = sc.run(&cfg, OFF).unwrap();
+    assert_eq!(again.wrote, 1, "the next run fills the hole");
+    assert_eq!(listing(&sc.fx.f).len(), 1);
+    assert!(listing(&sc.fx.f)[0].ends_with(".jpg"));
+  }
+
   /// The case a rule that any early success disarms cannot see: a model that
   /// answers all morning and stops answering at photo nine.
   ///
@@ -6341,9 +6782,13 @@ mod tests {
         std::fs::create_dir_all(d).unwrap();
       }
       Self {
-        // `run` canonicalizes the source, and so must we to look rows up.
+        // `run` canonicalizes the source, and `Dirs::resolve` canonicalizes the two
+        // output folders; a fixture that compares paths has to spell them the same
+        // way. On macOS `/var` is a symlink to `/private/var`, so a fixture that
+        // canonicalized only the sources looks at two different spellings of one
+        // folder.
         s: std::fs::canonicalize(&s).unwrap(),
-        f,
+        f: std::fs::canonicalize(&f).unwrap(),
         x: std::fs::canonicalize(&x).unwrap(),
         db: state.0.join("db.sqlite3"),
         _dirs: (src, fin, exc, state),
@@ -8245,7 +8690,7 @@ mod tests {
   /// Nothing else on the way catches a read-only destination. `create_dir_all` —
   /// what [`Dirs::prepare`] does — succeeds against a folder that exists and cannot
   /// be written to, which is exactly what a read-only mount point is, and a run that
-  /// only fails at `write_output` still asks the model about every photo in the
+  /// only fails at [`stage_output`] still asks the model about every photo in the
   /// library to end up with a summary line made of failures. Refusing before the
   /// manifest is opened is the whole claim, so it is asserted with the database.
   #[test]

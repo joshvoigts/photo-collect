@@ -267,7 +267,11 @@ mod tests {
   /// A path we cannot losslessly turn into a string would collide with
   /// another such path on the manifest's unique key, so it must be reported
   /// rather than ingested.
-  #[cfg(unix)]
+  ///
+  /// macOS cannot build the fixture at all: APFS refuses a filename that is not
+  /// UTF-8 with `EILSEQ` (`Illegal byte sequence`). The rule is still the right one
+  /// on the Unix filesystems that allow such names, so the test stays there.
+  #[cfg(all(unix, not(target_os = "macos")))]
   #[test]
   fn non_utf8_paths_are_skipped_and_reported() {
     use std::ffi::OsStr;

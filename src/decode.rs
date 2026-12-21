@@ -143,6 +143,12 @@ pub fn decode(
   bytes: &[u8],
   long_side: u32,
 ) -> Result<Decoded> {
+  // An empty file is not a photo whatever its extension says — the shape an
+  // interrupted copy or a lost write leaves behind — and saying so beats letting
+  // the decoder answer "the image format could not be determined" about zero bytes.
+  if bytes.is_empty() {
+    bail!("empty file (0 bytes)");
+  }
   let format =
     format_for_ext(path).context("unrecognized photo format")?;
   let (img, exif_date) = match format {
@@ -569,6 +575,19 @@ mod tests {
     assert_eq!(format_for_ext(Path::new("x.dng")), Some(Format::Raw));
     assert_eq!(format_for_ext(Path::new("notes.txt")), None);
     assert_eq!(format_for_ext(Path::new("noext")), None);
+  }
+
+  /// An empty keeper is not a decoding mystery: it has no bytes to be a format.
+  /// Saying so beats image-rs's generic "format could not be determined", which is
+  /// what the thumbnail pass used to print about the zero-byte files a lost write
+  /// left behind.
+  #[test]
+  fn an_empty_file_is_not_a_photo() {
+    let err = match decode(Path::new("a.jpg"), &[], 100) {
+      Err(e) => format!("{e:#}"),
+      Ok(_) => panic!("an empty file decoded as a photo"),
+    };
+    assert!(err.contains("empty file (0 bytes)"), "{err}");
   }
 
   /// The RAW list is the optional decoder's list, so it is long. A Sony ARW
