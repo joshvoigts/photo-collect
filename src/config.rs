@@ -121,16 +121,16 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 #                                         # same occasion. Wide enough that a ceremony and a
 #                                         # reception stay one event; narrow enough that Tuesday
 #                                         # does not become Saturday.
-# min_photos = 5                         # a shorter run gets no session at all: four shots before
+# min_photos = 5                         # a shorter run gets no occasion at all: four shots before
 #                                         # dinner is not an occasion, and a listing of one-photo
-#                                         # sessions is noise.
-# name = false                           # give every session a short label, derived from the
+#                                         # occasions is noise.
+# name = false                           # give every occasion a short label, derived from the
                                          # categories and captions its own photos already carry.
                                          # The one key in here that costs model calls — one short
-                                         # generation per session that has no label yet, at the end
+                                         # generation per occasion that has no label yet, at the end
                                          # of each `ingest` and each `rebuild` — so it is off until
                                          # you want it, and it needs [describe].url below.
-                                         # A session that has a label is never asked again: that is
+                                         # An occasion that has a label is never asked again: that is
                                          # both the resume marker, and the reason a label you change
                                          # by hand outlives the next run.
 
@@ -155,7 +155,7 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 # workers = 4                            # concurrent captions. Raise it only to match llama-server's
 #                                         # --parallel: requests past that queue on the server, and a
 #                                         # queued request still counts against the read timeout.
-# max_tokens = 2048                      # the ceiling on one generation — a caption, or a session's
+# max_tokens = 2048                      # the ceiling on one generation — a caption, or an occasion's
 #                                         # six words — plus whatever a thinking model spends before
 #                                         # it answers. A fuse, not a budget: an answer that reaches it
 #                                         # stopped mid-sentence, and is refused rather than stored.
@@ -428,9 +428,9 @@ pub struct Workers {
   pub count: Option<usize>,
 }
 
-/// How capture times are grouped into occasions, and whether their sessions get
+/// How capture times are grouped into occasions, and whether those occasions get
 /// labels (see `occasion`). Both numbers are cheap to change because the grouping
-/// is recomputed from `taken_at` on every run — a session id nobody likes is a
+/// is recomputed from `taken_at` on every run — an occasion id nobody likes is a
 /// config edit away, not a migration.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -441,15 +441,15 @@ pub struct Occasions {
   /// reception. The cost of the slack is a wedding merged with the next
   /// morning, which is both rarer and the one a human notices and fixes.
   pub gap_hours: f64,
-  /// A run shorter than this is an ordinary Tuesday: it gets no session rather
+  /// A run shorter than this is an ordinary Tuesday: it gets no occasion rather
   /// than a one-photo occasion.
   pub min_photos: usize,
-  /// Whether the passes that write a manifest also name the sessions they find.
+  /// Whether the passes that write a manifest also name the occasions they find.
   ///
-  /// A bool rather than a flag because a name is a cache entry like the session id
+  /// A bool rather than a flag because a name is a cache entry like the occasion id
   /// beside it: derived, cheap to redo, and there whether a run was told to make
   /// it or not. What the bool is paying for is the request — one short generation
-  /// per session that has no label yet — which is the same reason
+  /// per occasion that has no label yet — which is the same reason
   /// `[describe].enabled` is off by default, and why turning this on without
   /// `[describe].url` is refused at startup rather than discovered once per
   /// afternoon.
@@ -743,7 +743,7 @@ impl Config {
     if m.name.trim().is_empty() {
       bail!("[model] name must not be empty: llama-server rejects requests without one");
     }
-    // A gap of zero or less makes every photo its own session and the listing
+    // A gap of zero or less makes every photo its own occasion and the listing
     // pointless; a gap of a year merges the library into one. Neither is what
     // anyone means, and both are a typo away.
     let o = &self.occasions;

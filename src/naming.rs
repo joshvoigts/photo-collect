@@ -98,7 +98,7 @@ pub fn stamp(
 /// that its timestamp came from the filesystem rather than from EXIF.
 ///
 /// The one place that question is asked, because two things derive from the
-/// answer: the offset the library votes on, and which rows a session's span may
+/// answer: the offset the library votes on, and which rows an occasion's span may
 /// be measured across. A photo *with* EXIF whose stamp happens to land on the
 /// same second as its mtime is classed with the fallback and positioned
 /// identically either way; it only loses its vote on the offset.
@@ -127,7 +127,7 @@ pub fn from_fallback(stored: &str, mtime_ns: i64) -> bool {
 ///
 /// A library spanning a daylight-savings boundary has two peaks an hour apart and
 /// the vote can only pick one. Survivable rather than solved: a whole season
-/// moves together, so the sessions inside it stay whole, and the lost hour only
+/// moves together, so the occasions inside it stay whole, and the lost hour only
 /// bites where a photo positioned by its mtime sits within an hour of a gap limit.
 pub fn offset<'a>(
   rows: impl IntoIterator<Item = (&'a str, i64)>,
@@ -170,7 +170,7 @@ pub fn offset<'a>(
 }
 
 /// The one-string spelling the manifest keeps in `photos.taken_at`, and the one
-/// session ids are taken from.
+/// occasion ids are taken from.
 pub fn taken_at(stamp: &(String, String)) -> String {
   format!("{}-{}", stamp.0, stamp.1)
 }
@@ -434,7 +434,7 @@ mod tests {
     );
   }
 
-  /// Session ids are taken from `taken_at` and compared as moments, so the
+  /// Occasion ids are taken from `taken_at` and compared as moments, so the
   /// round trip has to be exact — including the leap days and the new year,
   /// which is where a hand-rolled calendar usually breaks.
   #[test]
@@ -462,7 +462,7 @@ mod tests {
   }
 
   /// Which clock a stored stamp came from — the one test both the offset vote
-  /// and a session's span now rely on.
+  /// and an occasion's span now rely on.
   #[test]
   fn a_row_that_matches_the_fallback_admits_it_has_no_exif() {
     let ns = 1_720_967_422_000_000_000_i64; // 2024-07-14 14:30:22 UTC

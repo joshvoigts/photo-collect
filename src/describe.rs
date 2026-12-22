@@ -306,7 +306,7 @@ pub(crate) fn clean(text: &str) -> Option<String> {
 ///
 /// Shared with the naming pass, which needs the same judgement for the same
 /// reason — and pays more for getting it wrong, because having a label is what
-/// takes a session off the naming queue, so a stored decline quietly retires the
+/// takes an occasion off the naming queue, so a stored decline quietly retires the
 /// afternoon from every later pass as well as mislabelling it.
 pub(crate) fn no_claim(text: &str) -> bool {
   let lower = text.to_ascii_lowercase();
@@ -409,7 +409,7 @@ pub(crate) const ABORT_AFTER: usize = 8;
 /// Whether the pass has proved the endpoint useless rather than merely unlucky.
 ///
 /// Shared by both passes that speak to the writing model — captions over keepers
-/// and labels over sessions — because they are guarding the same failure: a server
+/// and labels over occasions — because they are guarding the same failure: a server
 /// that cannot answer, discovered one request at a time, with nothing written in
 /// between.
 pub(crate) fn give_up(succeeded: usize, failed: usize) -> bool {

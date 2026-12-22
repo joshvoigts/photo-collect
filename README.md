@@ -60,8 +60,8 @@ A failure gets no folder, and that is deliberate: "the model did not answer" is 
 | `init` | write a starter config file |
 | `ingest` | the whole pipeline: reconcile your hand moves, convert, dedupe, decide, place, regroup occasions — and name them, with `[occasions].name` |
 | `stats` | manifest counts — statuses, decisions, categories, sizes, what's excluded |
-| `rebuild` | write a fresh manifest out of the JPEGs in the two output folders, naming the sessions they spell once `[occasions].name` is on; `--dry-run` reports what the folders say and writes nothing, `--at DIR` reads a copy instead of the configured library |
-| `occasions` | list the sessions the capture times spell, with the labels `[occasions].name` has derived for them |
+| `rebuild` | write a fresh manifest out of the JPEGs in the two output folders, naming the occasions they spell once `[occasions].name` is on; `--dry-run` reports what the folders say and writes nothing, `--at DIR` reads a copy instead of the configured library |
+| `occasions` | list the occasions the capture times spell, with the labels `[occasions].name` has derived for them |
 | `grep WORDS…` | find keepers by the words in their captions |
 | `backfill QUESTION` | ask one question of every keeper in `final/`, out of its own JPEG — for a category added or merged after the library was built; `--all` re-asks, `--workers N`, `--dry-run` prices it |
 
@@ -76,8 +76,8 @@ A failure gets no folder, and that is deliberate: "the model did not answer" is 
 That is all of them, and it is deliberate. Every other reason a photo goes back to the model is read off the library rather than typed in, because a flag is a thing somebody has to remember to pass at three in the morning:
 
 - **A failure is asked again on every run.** A photo whose last attempt failed has nothing on its row to retry *from* — no folder, no decision, no probabilities — so there is nothing to lose by asking once more, and a library whose server was down overnight should not wait for a remembered flag.
-- **…and a run stops asking after eight photos in a row get no answer.** Because a failure is retried forever, an unreachable `[model].url` would otherwise be retried forever too — three attempts per photo, and the sleeps between them, on every run, for a library that was never going to be decided. So the run stops and says so, and exits non-zero. What makes it a *streak* rather than a total is the failure worth catching: a server misconfigured from the first photo costs eight requests either way, but one that dies at photo twenty thousand (an OOM, a rebooted box, a share that went to sleep under the weights) has already succeeded, and a counter any early success disarms can never see it coming. Eight photos in a row getting no answer is about the endpoint, not the photos — they arrive decoded, resized and oriented, and the request carries no path. The photos left in the queue are never opened, so they have no rows and nothing to tidy: restart the server and run the same command. A run that stops this way also skips the captions and the session names, since a run that stopped deciding has not finished deciding.
-- **…and stops reading after eight photos in a row cannot be read from their sources.** An SMB share that goes away mid-run answers every later read the same way; without this rule the run would walk the rest of the queue recording an `error` row and printing a line for each photo left on it. It is the same streak and the same stop as the model's, counted on the one thing that says the source is gone — the `std::fs::read` itself, not a decoder's refusal of a file that did arrive. The rest of the queue is never opened, the captions and session names are skipped, and the line names `[paths].sources` (and the mounts behind it) rather than `[model].url`. Run the same command once the share is back.
+- **…and a run stops asking after eight photos in a row get no answer.** Because a failure is retried forever, an unreachable `[model].url` would otherwise be retried forever too — three attempts per photo, and the sleeps between them, on every run, for a library that was never going to be decided. So the run stops and says so, and exits non-zero. What makes it a *streak* rather than a total is the failure worth catching: a server misconfigured from the first photo costs eight requests either way, but one that dies at photo twenty thousand (an OOM, a rebooted box, a share that went to sleep under the weights) has already succeeded, and a counter any early success disarms can never see it coming. Eight photos in a row getting no answer is about the endpoint, not the photos — they arrive decoded, resized and oriented, and the request carries no path. The photos left in the queue are never opened, so they have no rows and nothing to tidy: restart the server and run the same command. A run that stops this way also skips the captions and the occasion names, since a run that stopped deciding has not finished deciding.
+- **…and stops reading after eight photos in a row cannot be read from their sources.** An SMB share that goes away mid-run answers every later read the same way; without this rule the run would walk the rest of the queue recording an `error` row and printing a line for each photo left on it. It is the same streak and the same stop as the model's, counted on the one thing that says the source is gone — the `std::fs::read` itself, not a decoder's refusal of a file that did arrive. The rest of the queue is never opened, the captions and occasion names are skipped, and the line names `[paths].sources` (and the mounts behind it) rather than `[model].url`. Run the same command once the share is back.
 - **A question nobody was asked goes back.** Add a question to the model and the next run queues exactly the keepers whose stored answers do not cover it, and nothing else. A row that holds no answers was never a candidate for the question set — the size floor excludes without asking — so it is never queued for an answer it could not be given.
 - **A criteria change re-reads the library instead of re-asking it.** Take a category off `exclude_categories` or move `review_lo` and the next run re-runs every photo's stored probabilities against the new rules and moves the rows that changed, calling no model. It prints what it did and what it refused to do: `criteria: 341 rows reclassified · 12 left alone (a hand decided them, and the folder keeps their word)` — and prints nothing at all when both numbers are zero, because a threshold nudge that moved no photo is not news. The rows left alone are the ones standing where the *criteria on record* would not have put them, which is exactly what a person in a file manager looks like — so the old "this will overwrite your decisions" warning is now a count printed afterwards, and there is nothing to warn about.
 - **Captions are a config key.** `[describe].enabled` is the whole switch, and the library says which keepers still have no sentence. Nothing needs passing beside it when the prompt changes, either: the prompt the captions were written under is stored beside them, so a new binary recaptions a library once and then leaves it. (The prompt is compiled in, so that day is always a new binary's.)
@@ -184,7 +184,7 @@ A run that stopped asking says so under its summary, last on the screen because 
 
 ```
 scanned 34104 · untouched 0 · queued 34104 · asked 8 · wrote 0 (final 0 · exclude 0 · small 0) · dup 0 · unsupported 0 · errors 8 · gone 0
-stopped: 8 photos in a row got no answer from the decision model, so the other 34096 wait for the next run — as do the captions and the session names · check [model].url and [model].name; each reason is printed above, beside its own path
+stopped: 8 photos in a row got no answer from the decision model, so the other 34096 wait for the next run — as do the captions and the occasion names · check [model].url and [model].name; each reason is printed above, beside its own path
 ```
 
 A source stop prints the same shape with the mounts named instead — `could not be read from their sources … check that every root in [paths].sources is mounted` — and the speech is the same: the rest of the queue was never opened, so run again once it is back.
@@ -203,7 +203,7 @@ failures: 3
   /mnt/share/Photos/2024/DSC_0417.CR3: the model refused this photo
   /mnt/share/Photos/2024/DSC_0418.CR3: read timed out after 30s
   /mnt/share/Photos/2023/IMG_2201.jpg: reply held no probabilities at all
-names: 397 of 412 sessions named (from their own categories and captions; [occasions].name)
+names: 397 of 412 occasions named (from their own categories and captions; [occasions].name)
 identity: plain (what the next run writes; files already stamped keep their own form)
 ```
 
@@ -277,10 +277,10 @@ quality = 72                              # these are drawn at a fraction of the
 
 [occasions]
 gap_hours = 4                             # the longest gap that is still the same occasion
-min_photos = 5                            # a shorter run gets no session
-name = false                              # label each session, from its own photos' categories and captions.
+min_photos = 5                            # a shorter run gets no occasion
+name = false                              # label each occasion, from its own photos' categories and captions.
                                           # The one occasions key that costs model calls: one short
-                                          # generation per session that has no label yet, at the end of
+                                          # generation per occasion that has no label yet, at the end of
                                           # every `ingest` and `rebuild`. Needs [describe].url.
 
 [workers]
@@ -337,9 +337,9 @@ llama-server -hf LiquidAI/LFM3-VL-2B-GGUF:Q4_0 -c 16384 --port 8383 --jinja
 
 `[describe].url` is a separate key rather than a default from `[model].url`, because pointing it at the deciding model would fail every photo in a way that looks like a broken server. If you do get that pairing wrong, the caption pass notices — it stops after eight failures with nothing succeeded, rather than spending the afternoon failing thirty thousand times. Aimed straight at a server holding only d1-2B, that mistake answers 501 and the server says so in its own words. The quieter version is a router serving both models, which answers 200 with an empty completion; the per-photo line above the stop then reads the numbers out of the reply. `completion=0 finish_reason=length` is no room left in `-c`. An empty `content` beside a full `reasoning_content` is a model that ran out inside its own thinking. `completion=0 finish_reason=stop` from a model answering under a name you did not ask for is a checkpoint that cannot write. `curl http://127.0.0.1:8383/v1/models` prints what is behind the address, and `architecture.output_modalities` is the field to read: `["text"]` writes, `["decisions"]` does not.
 
-**`max_tokens` is a fuse, not a budget.** `[describe].max_tokens` — 2048 unless the file says otherwise — caps one generation. The ceiling used to be sized for the answer, 128 tokens for a 15-to-25-word caption, and a thinking model spends its budget *before* it answers, so the generation stopped mid-thought and every keeper came back with an empty caption at HTTP 200. A ceiling that small is a second prompt nobody wrote. What a ceiling is actually for is a decoder in a repetition loop, which otherwise runs until the server's context is gone while every other worker waits behind it; 2048 stops that in seconds and still leaves a thinking model room to think. Keep it under the `-c` the server was started with, because an answer that reaches either number stopped mid-sentence — and a stopped answer is refused rather than stored. Half a sentence is what a screen reader reads aloud, and a half a *label* is worse than that: having a name is what takes a session off the naming queue, so a truncated one is the single outcome no later run would ever revisit.
+**`max_tokens` is a fuse, not a budget.** `[describe].max_tokens` — 2048 unless the file says otherwise — caps one generation. The ceiling used to be sized for the answer, 128 tokens for a 15-to-25-word caption, and a thinking model spends its budget *before* it answers, so the generation stopped mid-thought and every keeper came back with an empty caption at HTTP 200. A ceiling that small is a second prompt nobody wrote. What a ceiling is actually for is a decoder in a repetition loop, which otherwise runs until the server's context is gone while every other worker waits behind it; 2048 stops that in seconds and still leaves a thinking model room to think. Keep it under the `-c` the server was started with, because an answer that reaches either number stopped mid-sentence — and a stopped answer is refused rather than stored. Half a sentence is what a screen reader reads aloud, and a half a *label* is worse than that: having a name is what takes an occasion off the naming queue, so a truncated one is the single outcome no later run would ever revisit.
 
-The other length rules live where the length is understood, since a byte ceiling cannot tell a runaway from a thinker. A caption over 40 words, or a session label over 60 characters, is refused and sent back to the model as a transcript — your ask, its own answer, and one line naming the rule it broke — and a second refusal is a counted failure that leaves the row's `alt` NULL, or the session unnamed, for the next run. The retry has to change what the model is shown: both writer passes are greedy, so repeating the request earns the same answer back. A landmark claim over six words is the exception, and the mildest one — the claim is dropped and the caption beside it kept, because a description is worth more than a guess about a place.
+The other length rules live where the length is understood, since a byte ceiling cannot tell a runaway from a thinker. A caption over 40 words, or an occasion label over 60 characters, is refused and sent back to the model as a transcript — your ask, its own answer, and one line naming the rule it broke — and a second refusal is a counted failure that leaves the row's `alt` NULL, or the occasion unnamed, for the next run. The retry has to change what the model is shown: both writer passes are greedy, so repeating the request earns the same answer back. A landmark claim over six words is the exception, and the mildest one — the claim is dropped and the caption beside it kept, because a description is worth more than a guess about a place.
 
 Cost is still the thing to measure before a long run, and it is not where it looks. A caption request is mostly *reading*: a couple of thousand prompt tokens for the photograph against a few dozen for the sentence, so a keeper that thinks for 400 tokens costs a fraction more in tokens and a great deal more in seconds. Seconds are what a pass over thirty thousand keepers is measured in, and one inference slot serves them one at a time. `photo-collect ingest --dry-run` counts what is owed before anything is asked; if the answer is too slow rather than too dear, turn reasoning off on the server.
 
@@ -408,25 +408,25 @@ It needs nothing beside the folders: no database to inherit a secret from, and n
 
 ## Occasions
 
-An **occasion** is a run of placed photos whose capture times have no gap longer than `[occasions].gap_hours` (default 4) and number at least `min_photos` (default 5). Everything else is an ordinary Tuesday. The grouping is recomputed from capture times at the end of every `ingest`, in milliseconds, and it decides nothing: no photo changes folder or category because of the session it landed in.
+An **occasion** is a run of placed photos whose capture times have no gap longer than `[occasions].gap_hours` (default 4) and number at least `min_photos` (default 5). Everything else is an ordinary Tuesday. The grouping is recomputed from capture times at the end of every `ingest`, in milliseconds, and it decides nothing: no photo changes folder or category because of the occasion it landed in.
 
 ```sh
-photo-collect occasions                            # the newest 30 sessions
+photo-collect occasions                            # the newest 30 occasions
 photo-collect occasions --since 2024-06-15 --limit 200
 photo-collect occasions --refresh                  # recompute, then list
-photo-collect occasions --session 20240615-180000  # one afternoon, in full
+photo-collect occasions --occasion 20240615-180000  # one afternoon, in full
 ```
 
 ```
 20240615-180000    312 photos  18:00→21:10   wedding, backyard, ~20   portrait,occasion,food  20240615-180000_a1b2c3d4.jpg .. 20240615-211012_9f8e7d6c.jpg
 20240609-120233     18 photos  12:02→13:05   picnic, dog, park        nature,pet              20240609-120233_5c3d2e1f.jpg .. 20240609-130510_77aa00bb.jpg
 
-412 sessions · 30112 of 33480 placed photos grouped · gap 4h · min 5 photos · 397 of 412 named ([occasions].name is on)
+412 occasions · 30112 of 33480 placed photos grouped · gap 4h · min 5 photos · 397 of 412 named ([occasions].name is on)
 ```
 
-A session's label is derived, not typed: with `[occasions].name = true` the end of each `ingest` and each `rebuild` asks the description model once per session that has no label yet — from its categories and the captions under it, no images — and stores what it says. It is off by default because it is the one part of a run measured in generations rather than milliseconds, and it needs `[describe].url`.
+An occasion's label is derived, not typed: with `[occasions].name = true` the end of each `ingest` and each `rebuild` asks the description model once per occasion that has no label yet — from its categories and the captions under it, no images — and stores what it says. It is off by default because it is the one part of a run measured in generations rather than milliseconds, and it needs `[describe].url`.
 
-Because having a label is what takes a session off that queue, an interrupted sweep finishes itself, a nightly run asks about nothing, and a label you change yourself outlasts every run after it:
+Because having a label is what takes an occasion off that queue, an interrupted sweep finishes itself, a nightly run asks about nothing, and a label you change yourself outlasts every run after it:
 
 ```sh
 sqlite3 $XDG_STATE_HOME/photo-collect/db.sqlite3 \
@@ -435,9 +435,9 @@ sqlite3 $XDG_STATE_HOME/photo-collect/db.sqlite3 \
 
 Delete the row instead of updating it and the next pass derives a fresh one. A name is a cache entry, which is also why a rebuild names a recovered library rather than leaving it anonymous.
 
-Being a cache entry costs one thing worth knowing about. A session's id *is* its first photo, so a regroup that gives an afternoon an earlier start gives it a new id, and the label filed at the old one goes with it — a `gap_hours` you corrected re-derives the whole library's names once. Both `ingest` and `occasions --refresh` print that when they do it (`· 3 sessions lost their labels — …`), because with `[occasions].name` off a label is the only value in the database nothing recomputes, and a listing that cost you three of them without a word would be the worst way to find out.
+Being a cache entry costs one thing worth knowing about. An occasion's id *is* its first photo, so a regroup that gives an afternoon an earlier start gives it a new id, and the label filed at the old one goes with it — a `gap_hours` you corrected re-derives the whole library's names once. Both `ingest` and `occasions --refresh` print that when they do it (`· 3 occasions lost their labels — …`), because with `[occasions].name` off a label is the only value in the database nothing recomputes, and a listing that cost you three of them without a word would be the worst way to find out.
 
-Why sessions are derived rather than asked, why the naming pass never overwrites a name, and how the tool resolves EXIF-vs-mtime timezones without a timezone database or a config key: [docs/design.md](docs/design.md#occasions).
+Why occasions are derived rather than asked, why the naming pass never overwrites a name, and how the tool resolves EXIF-vs-mtime timezones without a timezone database or a config key: [docs/design.md](docs/design.md#occasions).
 
 ## Captions and search
 
@@ -500,7 +500,7 @@ A format this build can't decode is recorded as `unsupported` and skipped, count
 - Timestamps mix two bases: EXIF capture times are local, the mtime fallback is UTC. Inside the tool the difference is voted out of the library itself; outside it, a `sqlite3` query over `taken_at` is still comparing two clocks.
 - Filenames that are not valid UTF-8 are skipped and reported, not ingested: rows are keyed by path text, and a lossy conversion would let two files claim the same row.
 - Schema changes are one-way doors: a binary from before a column change and a database written after one do not open each other's files, and nothing migrates them for you. Copy `db.sqlite3` before the first run of a new build if you want the option of going back ([why that is the rule](docs/design.md#migrations-are-one-way-doors)).
-- Categories and captions are descriptive only — nothing routes a photo on either, so a wrong one costs you a bad query and never a photo. `photos.landmark` is the sharpest form of that: a place name in `grep` output is a small model's claim. The same goes for a session's label, which is why nothing files a photo because of the afternoon it was named into.
+- Categories and captions are descriptive only — nothing routes a photo on either, so a wrong one costs you a bad query and never a photo. `photos.landmark` is the sharpest form of that: a place name in `grep` output is a small model's claim. The same goes for an occasion's label, which is why nothing files a photo because of the afternoon it was named into.
 
 ## Documentation
 

@@ -72,7 +72,7 @@ pub struct Summary {
   ///
   /// Named `queued` because that is the word every other pass in this tool already
   /// uses for "a piece of work this run has taken on" (`captions: N keepers
-  /// queued`, `names: N sessions queued`), and because the same number was spelled
+  /// queued`, `names: N occasions queued`), and because the same number was spelled
   /// three ways until now — `todo` in the field, `queued` on the line, `to process`
   /// on a dry run.
   ///
@@ -96,7 +96,7 @@ pub struct Summary {
   /// endpoint costs more calls than this says. Counting attempts instead would make
   /// the number move with the retry policy rather than with the library.
   ///
-  /// The decision endpoint only. Captions and session names are slow in wall-clock
+  /// The decision endpoint only. Captions and occasion names are slow in wall-clock
   /// terms and report their own counts at the end of a run.
   pub asked: usize,
   pub gone: usize,
@@ -397,7 +397,7 @@ impl Summary {
       return Some(format!(
         "stopped: {} photos in a row could not be read from their sources, so \
          the other {left} wait for the next run — as do the captions and the \
-         session names · check that every root in [paths].sources is mounted; \
+         occasion names · check that every root in [paths].sources is mounted; \
          each reason is printed above, beside its own path",
         SOURCE_ABORT_AFTER
       ));
@@ -405,7 +405,7 @@ impl Summary {
     Some(format!(
       "stopped: {} photos in a row got no answer from the decision model, so \
        the other {left} wait for the next run — as do the captions and the \
-       session names · check [model].url and [model].name; each reason is \
+       occasion names · check [model].url and [model].name; each reason is \
        printed above, beside its own path",
       describe::ABORT_AFTER
     ))
@@ -800,7 +800,7 @@ pub fn run(
     ),
   };
   // `[describe].url` being unset is a perfectly normal library — nothing is
-  // captioned and no session is named unless a setting asks for it — so `validate`
+  // captioned and no occasion is named unless a setting asks for it — so `validate`
   // does not require it. This does, because a run that means to write words and has
   // no model that can write them is the one configuration where every keeper or
   // every afternoon fails. Better one startup error naming the key than thirty
@@ -1195,7 +1195,7 @@ pub(crate) fn ingest(
     // started — the library is already ingested, and tonight's job is the
     // captions — so this path runs it too, the same way it refreshes occasions.
     describe_keepers(&manifest, writer, cfg)?;
-    name_sessions(&manifest, cfg, writer)?;
+    name_occasions(&manifest, cfg, writer)?;
     return Ok(summary);
   }
 
@@ -1369,14 +1369,14 @@ pub(crate) fn ingest(
   // A run that stopped asking has *by definition* not finished deciding, so the two
   // passes that spend generations are skipped rather than run over a library that is
   // mid-decision. Both of them write caches that the next run rebuilds — `alt` and
-  // the session labels are their own resume markers — so skipping costs nothing but
+  // the occasion labels are their own resume markers — so skipping costs nothing but
   // the hours, which is precisely what the stop was for. The cheap passes above
   // still run: they are row arithmetic, and they are what leaves the library
   // coherent for the run after the one that failed.
   if !stopped {
     describe_keepers(&manifest, writer, cfg)?;
-    // …and the names after them, which is the only order that can be right: a
-    // session's label is made of the captions under it, so a pass that ran first
+    // …and the names after them, which is the only order that can be right: an
+    // occasion's label is made of the captions under it, so a pass that ran first
     // would spend a thin label on every afternoon of a library it was about to be
     // given the words for. A name is never re-derived once it stands, so a label
     // named off two category names because the captions arrived after it is a
@@ -1384,7 +1384,7 @@ pub(crate) fn ingest(
     // make, and the reason the cheap-looking order is not a free one.
     // [`a_label_is_named_off_the_captions_of_its_own_run`] reads back the brief it
     // was actually handed.
-    name_sessions(&manifest, cfg, writer)?;
+    name_occasions(&manifest, cfg, writer)?;
   }
   Ok(summary)
 }
@@ -1700,8 +1700,8 @@ fn settle_occasions(manifest: &Manifest, cfg: &Config) -> Result<()> {
   // line that goes quiet the day it matters.
   if r.changed > 0 || !labels.is_empty() {
     println!(
-      "occasions: {} sessions over {} photos · {} rows changed{}{}",
-      r.sessions,
+      "occasions: {} over {} photos · {} rows changed{}{}",
+      r.occasions,
       r.photos,
       r.changed,
       occasion::offset_note(r.offset, r.agreed),
@@ -1711,7 +1711,7 @@ fn settle_occasions(manifest: &Manifest, cfg: &Config) -> Result<()> {
   Ok(())
 }
 
-/// Label the sessions this library has none for, if `[occasions].name` says to.
+/// Label the occasions this library has none for, if `[occasions].name` says to.
 ///
 /// Runs after the folders have settled and after the captions, because both are what
 /// a label is made of: an afternoon a hand just moved into `exclude/` is a different
@@ -1722,7 +1722,7 @@ fn settle_occasions(manifest: &Manifest, cfg: &Config) -> Result<()> {
 /// eight requests and stored no names has to say so out loud: the alternative —
 /// `[occasions].name` on, `[describe].url` unreachable, every afternoon still
 /// nameless next morning — looks exactly like a library with nothing to name.
-fn name_sessions(
+fn name_occasions(
   manifest: &Manifest,
   cfg: &Config,
   writer: Option<&dyn Writer>,
@@ -2187,7 +2187,7 @@ fn output_present(r: &Record) -> bool {
 /// writes the file it owes ([`Moved::Renamed`]).
 ///
 /// And when a row does move, only the row moves. Nothing is re-decided by this pass,
-/// and the row's hashes, caption and session travel with it — which is the other
+/// and the row's hashes, caption and occasion travel with it — which is the other
 /// reason to move rather than re-derive: filing the source `dup_exact` of a keeper
 /// throws away a caption to save a re-encode.
 fn relocate(
@@ -3394,7 +3394,7 @@ mod tests {
   use crate::backfill;
   use crate::config::{Paths, Workers};
   use crate::dirs::{Dirs, Folder, THUMBS};
-  use crate::manifest::{Listing, Session, UnreadableRow};
+  use crate::manifest::{Listing, Occasion, UnreadableRow};
   use crate::model::{FakeJudge, FakeWriter};
   use crate::provenance::{Identity, IdentityForm};
   use crate::rebuild::{self, Finding};
@@ -3931,14 +3931,14 @@ mod tests {
     );
   }
 
-  /// Only keepers form sessions, and only two statuses name a folder.
+  /// Only keepers form occasions, and only two statuses name a folder.
   #[test]
   fn only_placed_rows_are_groupable() {
     assert!(Status::Placed.is_groupable());
     assert_eq!(
       Status::ALL.iter().filter(|s| s.is_groupable()).count(),
       1,
-      "a session is made of keepers, and of nothing else"
+      "an occasion is made of keepers, and of nothing else"
     );
   }
 
@@ -4486,7 +4486,7 @@ mod tests {
   }
 
   /// Ingest settles the occasions on the way out, so there is no second command
-  /// to remember: photos placed in one afternoon become one session, and a
+  /// to remember: photos placed in one afternoon become one occasion, and a
   /// duplicate is not a second moment in time.
   #[test]
   fn a_run_groups_the_photos_it_just_placed() {
@@ -4504,7 +4504,7 @@ mod tests {
 
     let m = Manifest::open(&fx.db).unwrap();
     let list = m
-      .sessions(
+      .occasions(
         &Listing {
           limit: 30,
           ..Default::default()
@@ -4513,22 +4513,22 @@ mod tests {
       )
       .unwrap();
     assert_eq!(
-      (list.placed, list.grouped, list.sessions.len()),
+      (list.placed, list.grouped, list.occasions.len()),
       (2, 2, 1),
-      "the two placed photos are one session; the exact duplicate has no capture \
+      "the two placed photos are one occasion; the exact duplicate has no capture \
        time of its own to group by"
     );
-    assert_eq!(list.sessions[0].photos, 2);
+    assert_eq!(list.occasions[0].photos, 2);
 
     // Dragging one out of the library is a run with nothing to *process*, which
     // is the path most likely to forget the refresh: the folders still changed,
-    // and the session has to notice.
+    // and the occasion has to notice.
     move_to(&out_path_of(&fx, "b.jpg"), &fx.x);
     let summary = kept(&cfg, &fx.db).unwrap();
     assert_eq!(summary.queued, 0, "nothing to re-encode here");
     let m = Manifest::open(&fx.db).unwrap();
     let list = m
-      .sessions(
+      .occasions(
         &Listing {
           limit: 30,
           ..Default::default()
@@ -4537,9 +4537,9 @@ mod tests {
       )
       .unwrap();
     assert_eq!(
-      (list.placed, list.grouped, list.sessions.len()),
+      (list.placed, list.grouped, list.occasions.len()),
       (1, 0, 0),
-      "the vetoed photo left its session, and one photo is not an occasion"
+      "the vetoed photo left its occasion, and one photo is not an occasion"
     );
   }
 
@@ -4601,7 +4601,7 @@ mod tests {
     assert!(err.contains("[occasions].name"), "{err}");
 
     // The dry run gets through, because a report writes no rows and so has no
-    // sessions to label: the guard's own reason does not reach it.
+    // occasions to label: the guard's own reason does not reach it.
     let priced = run(&cfg, DRY, &fx.db).unwrap();
     assert_eq!(
       priced.queued, 1,
@@ -4636,7 +4636,7 @@ mod tests {
       keep_everything(&cfg, OFF, &fx.db).unwrap_err().to_string();
     assert!(err.contains("[occasions].name"), "{err}");
 
-    // The key off, the library finishes: it has three keepers and one session, and
+    // The key off, the library finishes: it has three keepers and one occasion, and
     // a run that wants no names is not missing anything.
     cfg.occasions.name = false;
     let summary = keep_everything(&cfg, OFF, &fx.db).unwrap();
@@ -4647,7 +4647,7 @@ mod tests {
     assert_eq!(
       Manifest::open(&fx.db)
         .unwrap()
-        .sessions(
+        .occasions(
           &Listing {
             limit: 30,
             ..Default::default()
@@ -4655,9 +4655,9 @@ mod tests {
           0.5
         )
         .unwrap()
-        .sessions_total,
+        .occasions_total,
       1,
-      "three keepers, one session, and no name asked for"
+      "three keepers, one occasion, and no name asked for"
     );
   }
 
@@ -6393,7 +6393,7 @@ mod tests {
     // And the two passes skipped with it, so a library that is still uncaptioned
     // tomorrow is not a second mystery to chase.
     assert!(line.contains("captions"), "{line}");
-    assert!(line.contains("session names"), "{line}");
+    assert!(line.contains("occasion names"), "{line}");
 
     // Every other run says nothing: an ordinary run's last line is its summary.
     assert_eq!(Summary::default().stopped_line(), None);
@@ -6622,14 +6622,14 @@ mod tests {
     }
     assert!(
       !briefs[0].contains("nobody has described these yet"),
-      "…and not out of the sentence a session with no captions gets: {}",
+      "…and not out of the sentence an occasion with no captions gets: {}",
       briefs[0]
     );
 
     // And the label landed on the afternoon rather than on a photograph.
-    let sessions = Manifest::open(&sc.fx.db)
+    let occasions = Manifest::open(&sc.fx.db)
       .unwrap()
-      .sessions(
+      .occasions(
         &Listing {
           limit: 30,
           ..Default::default()
@@ -6637,11 +6637,11 @@ mod tests {
         0.5,
       )
       .unwrap()
-      .sessions;
+      .occasions;
     assert_eq!(
-      sessions[0].name.as_deref(),
+      occasions[0].name.as_deref(),
       Some("two keepers, same afternoon"),
-      "the session is what got named"
+      "the occasion is what got named"
     );
   }
 

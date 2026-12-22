@@ -106,8 +106,8 @@ impl Library {
 
     let mut cfg = sc.config();
     cfg.output.min_long_side = FLOOR;
-    // The box needs a session to exist for the naming test at the end, and a
-    // session needs two placed photos, which the default threshold of five forbids
+    // The box needs an occasion to exist for the naming test at the end, and an
+    // occasion needs two placed photos, which the default threshold of five forbids
     // in a fixture this size.
     cfg.occasions.min_photos = 2;
     // One source that is not mounted, because that is the ordinary state of a
@@ -189,7 +189,7 @@ impl Library {
         dry_run: true,
         ..Default::default()
       },
-      // A report names nothing: it writes no rows, so it has no sessions to label
+      // A report names nothing: it writes no rows, so it has no occasions to label
       // and nobody to ask about them.
       None,
     )
@@ -324,22 +324,22 @@ impl Library {
     out
   }
 
-  /// The id of the one session this library makes: three keepers in `final/`
+  /// The id of the one occasion this library makes: three keepers in `final/`
   /// taken minutes apart, over the box's `min_photos` of two.
-  fn only_session(&self) -> String {
+  fn only_occasion(&self) -> String {
     self
       .listing()
       .first()
-      .expect("the box makes one session")
+      .expect("the box makes one occasion")
       .id
       .clone()
   }
 
-  /// The sessions `photo-collect occasions` would print, newest first.
-  fn listing(&self) -> Vec<Session> {
+  /// The occasions `photo-collect occasions` would print, newest first.
+  fn listing(&self) -> Vec<Occasion> {
     Manifest::open(&self.sc.fx.db)
       .unwrap()
-      .sessions(
+      .occasions(
         &Listing {
           limit: 30,
           ..Default::default()
@@ -347,16 +347,16 @@ impl Library {
         0.5,
       )
       .unwrap()
-      .sessions
+      .occasions
   }
 
-  /// The session on the listing under `id`.
+  /// The occasion on the listing under `id`.
   ///
   /// `None` means the grouping no longer makes that afternoon at all, which is a
   /// different loss from an afternoon nobody has named — and asking for the name
   /// alone cannot tell the two apart, which is exactly the pair a rebuild is
   /// supposed to get right.
-  fn session(&self, id: &str) -> Option<Session> {
+  fn occasion(&self, id: &str) -> Option<Occasion> {
     self.listing().into_iter().find(|s| s.id == id)
   }
 
@@ -388,7 +388,7 @@ impl Library {
     FakeWriter::new(move |_, prompt| {
       assert!(
         prompt.jpeg().is_none(),
-        "a session is named off the library, not off a photograph"
+        "an occasion is named off the library, not off a photograph"
       );
       let brief = prompt.instruction();
       assert!(
@@ -768,14 +768,14 @@ fn a_library_survives_losing_its_manifest() {
     Some("exclude")
   );
 
-  // A session name: the one value in this database that used to be unrecoverable,
+  // An occasion name: the one value in this database that used to be unrecoverable,
   // and the one a rebuild therefore used to lose. It is a cache entry now — derived
   // from the categories and the captions, both of which come back out of the JPEGs —
   // so `[occasions].name` goes on here, between the run and the loss, and the
   // recovery is expected to name the library with no manifest to have held a label
   // and nobody in the loop to type one.
   lib.cfg.occasions.name = true;
-  let session = lib.only_session();
+  let occasion = lib.only_occasion();
 
   // ── The read: folders, rows and packets in agreement. ───────────────────
   //
@@ -825,13 +825,13 @@ fn a_library_survives_losing_its_manifest() {
     rebuilt.line()
   );
   // Two claims, and only a test that asks them apart can hold both: the afternoon
-  // comes back, because a session is a function of `taken_at` and every stamped file
+  // comes back, because an occasion is a function of `taken_at` and every stamped file
   // carries one; and it comes back *named*, because a label is derived from the
   // categories and the caption under it, both of which travelled inside the same
   // JPEGs. Asking for the name alone cannot tell a lost grouping from an unnamed one
   // — which is how a rebuild that lost the grouping entirely used to pass a test
   // about losing a label.
-  let grouped = lib.session(&session).expect(
+  let grouped = lib.occasion(&occasion).expect(
     "the rebuild re-grouped the afternoon out of the capture times in its own files",
   );
   assert_eq!(
@@ -963,7 +963,7 @@ fn a_library_survives_losing_its_manifest() {
     namer.asked(),
     1,
     "and the run after the recovery asked about nothing: the rebuild named the \
-     afternoon, a named session is off the queue, and a nightly ingest does not \
+     afternoon, a named occasion is off the queue, and a nightly ingest does not \
      pay twice for the same label"
   );
 

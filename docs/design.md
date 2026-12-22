@@ -115,7 +115,7 @@ A folder rename changes every directory and nobody's file name, and a keeper sha
 
 An earlier rule insisted the row be finished — that it own a JPEG — before it could follow its source. That left the same loss open by a third door: a photo whose only row was a failure declined the move for want of a file to show (which is every failure, since a failure writes nothing at all), and the index answered for its bytes with that very row a moment before it was retired.
 
-Now a move is always taken when it can be proved, and the row's state decides only what happens next — a keeper is done, a row still owed a photo gets it written in the same run, keeping its hashes, its caption and its session instead of trading them for a duplicate row.
+Now a move is always taken when it can be proved, and the row's state decides only what happens next — a keeper is done, a row still owed a photo gets it written in the same run, keeping its hashes, its caption and its occasion instead of trading them for a duplicate row.
 
 ### Why two files that traded places are moved as a pair
 
@@ -215,7 +215,7 @@ Precisely, because this count is the mode's advertised price and an overstated o
 
 Everything the manifest knows about a *photo* is inside that photo's file, which after step 6 is literally true of every table: a `rebuild` recomputes the whole database out of the two output folders. The one column that does not come back is `photos.landmark` — recoverable only by paying for the caption again, and not worth a field in a JPEG for something that should never be trusted as a fact.
 
-Two things used to be on that list besides it. A *session's* name is derived from the categories and the captions, both of which a rebuild brings back, so a lost database costs a naming pass rather than a library's history. The path salt was the other, and it was the only one that had no way back at all: a library-wide value with no photo to live in, which is why losing it cost a read pass over every source and why `rebuild` used to refuse to write without it. Deleting the form that hashed a folder deleted the value with it, and with it the last thing a lost database cost you more than one pass of reads.
+Two things used to be on that list besides it. An *occasion's* name is derived from the categories and the captions, both of which a rebuild brings back, so a lost database costs a naming pass rather than a library's history. The path salt was the other, and it was the only one that had no way back at all: a library-wide value with no photo to live in, which is why losing it cost a read pass over every source and why `rebuild` used to refuse to write without it. Deleting the form that hashed a folder deleted the value with it, and with it the last thing a lost database cost you more than one pass of reads.
 
 ## Why `rebuild` is the test, not the recovery
 
@@ -233,27 +233,27 @@ Five rules follow from that:
 
 The answers for a keeper whose file is gone. `landmark`. And, for a photo with no JPEG of its own — a duplicate its keeper answers for — the numbers of the source file itself: its size, its mtime, and the format it was read as.
 
-A session's name is no longer on this list, which is what step 5 was for: the grouping comes back because it is a function of `taken_at`, and the label comes back off the categories and captions the recovered rows carry, with `[occasions].name` on. It costs one short generation per afternoon rather than nothing, which is the difference between a name and the rest of what survives — so a rebuild of a library with the key *off* ends unnamed, and says nothing about it, exactly as a library with `[describe].enabled` off ends uncaptioned.
+An occasion's name is no longer on this list, which is what step 5 was for: the grouping comes back because it is a function of `taken_at`, and the label comes back off the categories and captions the recovered rows carry, with `[occasions].name` on. It costs one short generation per afternoon rather than nothing, which is the difference between a name and the rest of what survives — so a rebuild of a library with the key *off* ends unnamed, and says nothing about it, exactly as a library with `[describe].enabled` off ends uncaptioned.
 
 A content hash does survive, because the keeper's list carries one for every copy it stands for. A failure is the other case: it wrote no file, so after a rebuild the library has no row for that photo at all, and the next ingest walks its source and asks about it from the beginning — the free retry, and the reason a recovery does not fill in a to-do item nobody made. Nothing outside a photo's own file ever read those sources, so nothing can say what they were; the next ingest re-meets each one, puts the row back the way it was, and costs one read per photo and no model call.
 
 ## Occasions
 
-### Why sessions are derived, not asked
+### Why occasions are derived, not asked
 
 The `occasion` question asks whether a celebration is *visible* — cake, decorations, a stage. It cannot tell you which photos are from the party, and no question can: that fact is in none of the four hundred frames, it is in the fact that they came off one camera between one lunch and one dinner. So it is derived from capture times instead.
 
-### Why one column, and no sessions table
+### Why one column, and no separate grouping table
 
 `photos.occasion_id`, and `GROUP BY occasion_id` is the listing. Not a category (it never appears in the `stats` tally), not a folder, not an album tree.
 
-A session's id is its first photo's own timestamp — `20240615-180000` — spelled exactly the way the JPEGs were named, so an id and the files under it read alike, and the `18:00→21:10` on the line starts where the id says it starts. That span is read on the id's clock and only the id's clock: a session can hold a photo whose name came off the other one — a scan, a file a restore redated — and that photo is listed by name without stretching the evening. The id itself needs no storage anywhere: it is derived from `taken_at`, which now lives in the filename, the manifest, and `DateTimeOriginal`.
+An occasion's id is its first photo's own timestamp — `20240615-180000` — spelled exactly the way the JPEGs were named, so an id and the files under it read alike, and the `18:00→21:10` on the line starts where the id says it starts. That span is read on the id's clock and only the id's clock: an occasion can hold a photo whose name came off the other one — a scan, a file a restore redated — and that photo is listed by name without stretching the evening. The id itself needs no storage anywhere: it is derived from `taken_at`, which now lives in the filename, the manifest, and `DateTimeOriginal`.
 
-### Why nothing is decided by a session
+### Why nothing is decided by an occasion
 
-No photo changes folder, category, or decision because of the session it landed in. A session is metadata, and the only way to move a photo between sessions is the one you already have: move the file. That is what keeps the step cheap to undo, and cheap to change your mind about — both numbers are config, and the value is recomputable.
+No photo changes folder, category, or decision because of the occasion it landed in. An occasion is metadata, and the only way to move a photo between occasions is the one you already have: move the file. That is what keeps the step cheap to undo, and cheap to change your mind about — both numbers are config, and the value is recomputable.
 
-Hand moves are picked up by the next pass: a JPEG dragged into `exclude/` leaves its session and stops counting toward `min_photos` (so a session can dissolve below the threshold once someone starts vetting it), and one dragged back rejoins.
+Hand moves are picked up by the next pass: a JPEG dragged into `exclude/` leaves its occasion and stops counting toward `min_photos` (so an occasion can dissolve below the threshold once someone starts vetting it), and one dragged back rejoins.
 
 ### The timezone problem, solved by derivation
 
@@ -267,21 +267,21 @@ The cost is a reader outside the tool: a `sqlite3` query over `taken_at` has no 
 
 A photo with **no** EXIF is positioned by its mtime and nothing else, so if a copy or a restore rewrote that mtime it lands on the day it was copied and drops out as the singleton it now looks like — the honest answer to a photo that no longer knows when it was taken. A photo *with* EXIF is unaffected: its own stamp places it, and one rewritten mtime is one lost vote rather than a moved library.
 
-A library photographed in two zones gets the majority's offset, so the minority's photos shift as a block: each stretch stays internally consistent and it is the boundaries that move, which is the failure a human notices and fixes by moving a file. Daylight savings is the same arithmetic an hour wide, and unlike two zones it reaches almost every library: half a year's EXIF stamps sit an hour from the offset the rest of the library voted for. It costs little because a whole season moves together, so sessions stay whole — the hour only shows where a photo with no EXIF happens to sit within an hour of a gap limit, and it takes that to split an evening or merge two.
+A library photographed in two zones gets the majority's offset, so the minority's photos shift as a block: each stretch stays internally consistent and it is the boundaries that move, which is the failure a human notices and fixes by moving a file. Daylight savings is the same arithmetic an hour wide, and unlike two zones it reaches almost every library: half a year's EXIF stamps sit an hour from the offset the rest of the library voted for. It costs little because a whole season moves together, so occasions stay whole — the hour only shows where a photo with no EXIF happens to sit within an hour of a gap limit, and it takes that to split an evening or merge two.
 
 ### Why a label is its own table, and stays out of the JPEGs
 
-A session's label is one row of `occasion_names(occasion_id, name)` rather than a column on `photos` because a session is four hundred rows: on the row it would repeat four hundred times and disagree with itself the first time one of them was edited.
+An occasion's label is one row of `occasion_names(occasion_id, name)` rather than a column on `photos` because an occasion is four hundred rows: on the row it would repeat four hundred times and disagree with itself the first time one of them was edited.
 
-And it stays out of the JPEGs for the opposite reason: one label over three hundred photos means a rename is three hundred file writes, and a sweep that dies halfway leaves a library disagreeing with itself with no way to tell which copy is right. A caption goes *in* a file because it belongs to one photo; a session name stays in the database, where renaming it is one write — and where it is now also just a cache entry, because the same sentence can be derived again from the categories and captions under the session. That is what made it possible for step 3 to delete `occasions.tsv`, and what makes a lost database cost a naming pass rather than a history.
+And it stays out of the JPEGs for the opposite reason: one label over three hundred photos means a rename is three hundred file writes, and a sweep that dies halfway leaves a library disagreeing with itself with no way to tell which copy is right. A caption goes *in* a file because it belongs to one photo; an occasion name stays in the database, where renaming it is one write — and where it is now also just a cache entry, because the same sentence can be derived again from the categories and captions under the occasion. That is what made it possible for step 3 to delete `occasions.tsv`, and what makes a lost database cost a naming pass rather than a history.
 
 ### Why a name is asked of the library, not the photographs
 
-One request's worth of text per session, no images: the session's dominant categories with their counts, an even sweep of a dozen of its captions, and whatever landmarks those captions claimed. The frames were already looked at once, by the pass that wrote those captions, and asking again about three hundred photographs to name one afternoon is a different price for the same information. That is what makes the step cheap enough to run over a whole library, and it is why the pass runs *after* the captions rather than before them: a label is made of the sentences under it, and naming first would spend a thin label on every afternoon of a library it was about to be given the words for.
+One request's worth of text per occasion, no images: the occasion's dominant categories with their counts, an even sweep of a dozen of its captions, and whatever landmarks those captions claimed. The frames were already looked at once, by the pass that wrote those captions, and asking again about three hundred photographs to name one afternoon is a different price for the same information. That is what makes the step cheap enough to run over a whole library, and it is why the pass runs *after* the captions rather than before them: a label is made of the sentences under it, and naming first would spend a thin label on every afternoon of a library it was about to be given the words for.
 
 ### Why a name is only saved when it is a name
 
-Having a label is what takes a session off the queue, so storing the wrong thing retires the afternoon from every later pass. Four replies are refused rather than written: a model that wrote `NAME:` and then nothing (`Sure!` is not an afternoon's name), a model that declined (`none`, `N/A`, `none visible.` — the same list `photos.landmark` uses for the same reason), a reply with no label in it at all, and a label too long to be a label.
+Having a label is what takes an occasion off the queue, so storing the wrong thing retires the afternoon from every later pass. Four replies are refused rather than written: a model that wrote `NAME:` and then nothing (`Sure!` is not an afternoon's name), a model that declined (`none`, `N/A`, `none visible.` — the same list `photos.landmark` uses for the same reason), a reply with no label in it at all, and a label too long to be a label.
 
 A refused answer is not dropped quietly: it goes back with the model's own reply attached and one line saying what was wrong with it, because both writer passes are greedy and a second request that repeats the first gets the first answer back. Two asks is the whole policy, and what is left is counted as a failure and asked again next run — the same shape a failed caption is, and the same recovery. Which is why nothing is trimmed to fit: a stored `birthday party in the…` is a label no later run would ever revisit, because having a name is the thing that leaves the queue.
 
@@ -291,9 +291,9 @@ The known cost of sharing that decline rule: a label that *begins* with the word
 
 ### Why the naming pass never overwrites a name
 
-The queue it walks is *sessions with no row in `occasion_names`*, so a label that stands is never asked about again. One rule does the two jobs that used to need a column and a refusal:
+The queue it walks is *occasions with no row in `occasion_names`*, so a label that stands is never asked about again. One rule does the two jobs that used to need a column and a refusal:
 
-- **A killed sweep finishes itself.** The pass wrote four hundred names and died on the four hundred and first; the next run finds four hundred sessions off the queue and one on it. This is `photos.alt`'s shape, and for the same reason.
+- **A killed sweep finishes itself.** The pass wrote four hundred names and died on the four hundred and first; the next run finds four hundred occasions off the queue and one on it. This is `photos.alt`'s shape, and for the same reason.
 - **An edit you make by hand outlives every run after it.** Nothing in the tool writes a label any more, so the only thing that can overwrite yours is a pass that mistook your afternoon for an unnamed one — and it cannot, because yours has a row.
 
 To *replace* a name you dislike, delete the row and let the next pass have another go (or write your own word and it stays):
@@ -305,15 +305,15 @@ sqlite3 $XDG_STATE_HOME/photo-collect/db.sqlite3 \
 
 The listing prints a label plain, with no `?` in front of it. There used to be one, and it meant *nobody agreed to this* — the whole difference between a model's guess and a human's answer, made visible because a listing gets pasted into a screenshot. With one source for both there is nothing left to distinguish: every name in the library is derived, which is worth saying once, here and in `stats`, rather than repeated down a column.
 
-### Why a label whose session is gone goes with it
+### Why a label whose occasion is gone goes with it
 
-A session that gains an earlier photo has a new id — the id *is* its first photo — so the label stored at the old one describes an afternoon no listing can show, while the afternoon itself, under its new id, has nothing. Writing labels used to mean keeping that orphan for ever, because it held the one value in the database nothing could recompute. A name is derived now, so the answer is what a cache does: `set_occasions` writes the ids a regroup produced and drops the labels whose id it no longer makes, in the same transaction, and the next pass names the afternoon again for the id that replaced it.
+An occasion that gains an earlier photo has a new id — the id *is* its first photo — so the label stored at the old one describes an afternoon no listing can show, while the afternoon itself, under its new id, has nothing. Writing labels used to mean keeping that orphan for ever, because it held the one value in the database nothing could recompute. A name is derived now, so the answer is what a cache does: `set_occasions` writes the ids a regroup produced and drops the labels whose id it no longer makes, in the same transaction, and the next pass names the afternoon again for the id that replaced it.
 
-Two things that buys are worth having out loud rather than discovered. One afternoon's regroup costs one request, which is what a wrong `gap_hours` costs when you fix it — the whole library's names are re-derived once, and `names: N derived` says so. And `occasion_names` then holds nothing but the library's own sessions, which is why `stats` can count it plainly instead of filtering for rows nobody can list.
+Two things that buys are worth having out loud rather than discovered. One afternoon's regroup costs one request, which is what a wrong `gap_hours` costs when you fix it — the whole library's names are re-derived once, and `names: N derived` says so. And `occasion_names` then holds nothing but the library's own occasions, which is why `stats` can count it plainly instead of filtering for rows nobody can list.
 
-One command can strand a name and it is worth knowing which: `occasions --refresh` re-groups and does not name, because a listing has no reason to hold a model the way a run does. A session that moves its id under a `--refresh` is therefore unnamed until the next `ingest` or `rebuild` with `[occasions].name` on — and with the key off nothing names it at all, whether the label it lost was a model's word or yours.
+One command can strand a name and it is worth knowing which: `occasions --refresh` re-groups and does not name, because a listing has no reason to hold a model the way a run does. An occasion that moves its id under a `--refresh` is therefore unnamed until the next `ingest` or `rebuild` with `[occasions].name` on — and with the key off nothing names it at all, whether the label it lost was a model's word or yours.
 
-So the drop is *said*, not merely documented: `set_occasions` counts the rows it deletes, `Refresh::dropped_labels` carries the number, and both printers end their line with `· 3 sessions lost their labels — [occasions].name is off, so nothing re-derives them` ([`label_note`](../src/occasion.rs)). It is the one number a refresh prints that reports a loss rather than a change, and the one an operator cannot recover by running the command again, which is a poor thing to learn from a paragraph in a design document. `--refresh`'s `--help` says it too, because the clause only prints when there is something to report.
+So the drop is *said*, not merely documented: `set_occasions` counts the rows it deletes, `Refresh::dropped_labels` carries the number, and both printers end their line with `· 3 occasions lost their labels — [occasions].name is off, so nothing re-derives them` ([`label_note`](../src/occasion.rs)). It is the one number a refresh prints that reports a loss rather than a change, and the one an operator cannot recover by running the command again, which is a poor thing to learn from a paragraph in a design document. `--refresh`'s `--help` says it too, because the clause only prints when there is something to report.
 
 ## Captions
 

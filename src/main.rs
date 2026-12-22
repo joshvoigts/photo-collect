@@ -105,25 +105,25 @@ enum Cmd {
   /// afternoon, grouped from capture times rather than asked of the model, with the
   /// labels `[occasions].name` has derived for them
   Occasions {
-    /// Recompute the grouping from `taken_at` before listing it. A session's id is
+    /// Recompute the grouping from `taken_at` before listing it. An occasion's id is
     /// its first photo, so a refresh can move one — and a label lives at an id, so
-    /// a moved session loses it, which this command prints when it happens. With
+    /// a moved occasion loses it, which this command prints when it happens. With
     /// `[occasions].name` on the next `ingest` or `rebuild` names what moved; with
     /// it off nothing re-derives it, whoever wrote it.
     #[arg(long)]
     refresh: bool,
-    /// Only sessions starting on or after this date: `2024`, `202406`,
-    /// `2024-06-15`. A session is filtered by its day, so a time of day is
+    /// Only occasions starting on or after this date: `2024`, `202406`,
+    /// `2024-06-15`. An occasion is filtered by its day, so a time of day is
     /// ignored rather than guessed at.
     #[arg(long)]
     since: Option<String>,
-    /// Maximum number of sessions (default 30, newest first)
+    /// Maximum number of occasions (default 30, newest first)
     #[arg(long)]
     limit: Option<usize>,
-    /// Restrict the listing to one session by id. The id's punctuation is
+    /// Restrict the listing to one occasion by id. The id's punctuation is
     /// flexible — `2024-06-15 18:00` is `20240615-180000`.
     #[arg(long)]
-    session: Option<String>,
+    occasion: Option<String>,
   },
   /// Find photos by the words in their captions — a keyword match over the alt
   /// text and the landmark, not a search over meaning
@@ -285,7 +285,7 @@ fn main() -> Result<()> {
       let cfg = load_cfg(cli.config.as_deref())?;
       // `[occasions].name` is on for a rebuild the same way it is for a run: a
       // library read back out of its own folders names itself, rather than coming
-      // back with sessions and no labels and waiting for somebody to notice the gap.
+      // back with occasions and no labels and waiting for somebody to notice the gap.
       let wanted = match (cfg.occasions.name, dry_run) {
         (true, false) => vec!["[occasions].name"],
         _ => Vec::new(),
@@ -419,14 +419,14 @@ fn main() -> Result<()> {
       // what the line is for — 400 of 412 is a library that has been named, and
       // 400 of 4900 is one whose newest imports have not been — and the names are
       // spelled as what they are, because there is no command that writes them:
-      // a label comes from the categories and captions under the session, and
+      // a label comes from the categories and captions under the occasion, and
       // `[occasions].name` is the switch that pays for it.
       let names = m.name_counts()?;
       if names.named > 0 {
         println!(
-          "names: {} of {} sessions named (from their own categories and \
+          "names: {} of {} occasions named (from their own categories and \
            captions; [occasions].name)",
-          names.named, names.sessions
+          names.named, names.occasions
         );
       }
       // Two separate lines because they answer two different questions: what the
@@ -443,20 +443,20 @@ fn main() -> Result<()> {
       refresh,
       since,
       limit,
-      session,
+      occasion,
     } => {
       let cfg = load_cfg(cli.config.as_deref())?;
       let m = Manifest::open(&config::state_path()?)?;
       if refresh {
         // A refresh writes, so it checks the two numbers it is about to group
-        // by first: a gap of zero would make every photo its own session and
+        // by first: a gap of zero would make every photo its own occasion and
         // the run would look successful.
         cfg.validate()?;
         let r = occasion::refresh(&m, &cfg.occasions)?;
         println!(
-          "grouped {} photos into {} sessions · {} rows changed{}{}",
+          "grouped {} photos into {} occasions · {} rows changed{}{}",
           r.photos,
-          r.sessions,
+          r.occasions,
           r.changed,
           occasion::offset_note(r.offset, r.agreed),
           occasion::label_note(r.dropped_labels, cfg.occasions.name)
@@ -472,23 +472,23 @@ fn main() -> Result<()> {
       let limit = limit.unwrap_or(30);
       let listing = manifest::Listing {
         since: since.as_ref().map(|(_, f)| f.clone()),
-        session: session.as_deref().map(occasion::session_filter),
+        occasion: occasion.as_deref().map(occasion::occasion_filter),
         limit,
       };
-      let list = m.sessions(&listing, cfg.model.category_min)?;
-      // An id nothing has is a typo, and saying so beats printing "no sessions"
+      let list = m.occasions(&listing, cfg.model.category_min)?;
+      // An id nothing has is a typo, and saying so beats printing "no occasions"
       // at someone who asked about one specific afternoon.
-      if list.sessions.is_empty() {
-        if let Some(id) = &listing.session {
+      if list.occasions.is_empty() {
+        if let Some(id) = &listing.occasion {
           bail!(
-            "no session {id}: ids come from `photo-collect occasions`, and \
-             a --refresh can move one when a session gains an earlier photo"
+            "no occasion {id}: ids come from `photo-collect occasions`, and \
+             a --refresh can move one when an occasion gains an earlier photo"
           );
         }
       }
-      if list.sessions.is_empty() {
+      if list.occasions.is_empty() {
         println!(
-          "no sessions{}: a session is {} placed photos with no gap over {}",
+          "no occasions{}: an occasion is {} placed photos with no gap over {}",
           match &since {
             Some((raw, _)) => format!(" starting {raw} or later"),
             None => String::new(),
@@ -497,13 +497,13 @@ fn main() -> Result<()> {
           occasion::fmt_gap(cfg.occasions.gap_hours),
         );
         println!(
-          "{} sessions · {} placed photos, {} of them grouped",
-          list.sessions_total, list.placed, list.grouped
+          "{} occasions · {} placed photos, {} of them grouped",
+          list.occasions_total, list.placed, list.grouped
         );
         // Only worth suggesting when nothing has ever been grouped: if the
-        // library has sessions and `--since` hid them, a refresh is advice about
+        // library has occasions and `--since` hid them, a refresh is advice about
         // the wrong problem.
-        if list.sessions_total == 0 {
+        if list.occasions_total == 0 {
           println!(
             "`photo-collect occasions --refresh` groups what is placed now"
           );
@@ -516,12 +516,12 @@ fn main() -> Result<()> {
       // `MAX_LABEL_CHARS` and one written by hand stops at nothing — and the
       // filenames are the part worth keeping lined up.
       let categories: Vec<String> = list
-        .sessions
+        .occasions
         .iter()
         .map(|s| occasion::dominant(&s.categories, 4))
         .collect();
       let labels: Vec<String> =
-        list.sessions.iter().map(occasion::label).collect();
+        list.occasions.iter().map(occasion::label).collect();
       let cat_width = categories
         .iter()
         .map(|c| c.chars().count())
@@ -530,10 +530,10 @@ fn main() -> Result<()> {
         .max(12);
       let label_width =
         labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-      for (i, s) in list.sessions.iter().enumerate() {
+      for (i, s) in list.occasions.iter().enumerate() {
         println!(
           "{}",
-          occasion::session_line(
+          occasion::occasion_line(
             s,
             &labels[i],
             label_width,
@@ -543,23 +543,23 @@ fn main() -> Result<()> {
         );
       }
       // `grouped` of `placed` is the number to watch: photos that join no
-      // session are the ones whose timestamps disagree about the timezone, or
-      // that really were taken on a quiet Tuesday. The session count is the
+      // occasion are the ones whose timestamps disagree about the timezone, or
+      // that really were taken on a quiet Tuesday. The occasion count is the
       // whole library's, so a page of 30 says what it is a page of. The last
       // clause is the same shape, over the other derived fact: a library with 40
-      // of 412 sessions named has had the pass run on it recently, and one with
+      // of 412 occasions named has had the pass run on it recently, and one with
       // 40 of 4900 has a year of imports nobody has asked about yet — which is
       // `[occasions].name`, not a flag on this command, because a listing that
       // cost a generation per row on the page would not be a listing.
       let names = m.name_counts()?;
       println!(
-        "\n{} sessions · {} of {} placed photos grouped · gap {} · min {} photos{}{}",
-        list.sessions_total,
+        "\n{} occasions · {} of {} placed photos grouped · gap {} · min {} photos{}{}",
+        list.occasions_total,
         list.grouped,
         list.placed,
         occasion::fmt_gap(cfg.occasions.gap_hours),
         cfg.occasions.min_photos,
-        if list.sessions.len() == limit {
+        if list.occasions.len() == limit {
           format!(" · newest {limit}, --limit for more")
         } else {
           String::new()
@@ -570,7 +570,7 @@ fn main() -> Result<()> {
           format!(
             " · {} of {} named ({})",
             names.named,
-            names.sessions,
+            names.occasions,
             if cfg.occasions.name {
               "[occasions].name is on"
             } else {

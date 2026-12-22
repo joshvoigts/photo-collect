@@ -120,7 +120,7 @@ impl Status {
     )
   }
 
-  /// Whether a photo with this status belongs to a session. Only keepers do: a
+  /// Whether a photo with this status belongs to an occasion. Only keepers do: a
   /// party is made of the photos kept from it, and one that went to `exclude/` or
   /// was never decoded does not help reach `[occasions].min_photos`.
   pub fn is_groupable(self) -> bool {
@@ -276,10 +276,10 @@ pub struct Record {
   pub alt: Option<String>,
 }
 
-/// A photo's session is deliberately not mirrored on `Record`. It is derived
+/// A photo's occasion is deliberately not mirrored on `Record`. It is derived
 /// from `taken_at` by `occasion::refresh` at the end of every run, and `upsert`
 /// clears the column — a row carrying an id through a re-ingest would be claiming
-/// the session of a timestamp it no longer has. Read it back with
+/// the occasion of a timestamp it no longer has. Read it back with
 /// `occasion_rows`, write it with `set_occasions`.
 #[derive(Debug, Clone)]
 pub struct OccasionRow {
@@ -292,68 +292,68 @@ pub struct OccasionRow {
   pub placed: bool,
 }
 
-/// One session, as `photo-collect occasions` prints it: the aggregate over the
+/// One occasion, as `photo-collect occasions` prints it: the aggregate over the
 /// rows that share an `occasion_id`, plus what those rows say.
 #[derive(Debug, Clone)]
-pub struct Session {
-  /// The session's start: the earliest photo's own `taken_at`, on the axis the
+pub struct Occasion {
+  /// The occasion's start: the earliest photo's own `taken_at`, on the axis the
   /// grouping ran on. It is spelled exactly like the JPEGs, which is why the
-  /// printed span starts here rather than at `MIN(taken_at)` — in a session that
+  /// printed span starts here rather than at `MIN(taken_at)` — in an occasion that
   /// mixes EXIF stamps with mtime stamps, the minimum is read off a different
-  /// clock and can name a time before the session began.
+  /// clock and can name a time before the occasion began.
   pub id: String,
   pub photos: i64,
-  /// The last photo of the session *on the clock the id is spelled in*; a
+  /// The last photo of the occasion *on the clock the id is spelled in*; a
   /// different date from the id's means it ran past midnight.
   ///
-  /// One clock and not the whole session on purpose: `taken_at` mixes EXIF local
+  /// One clock and not the whole occasion on purpose: `taken_at` mixes EXIF local
   /// with mtime UTC, and a maximum taken across both prints a length that never
-  /// happened. What it cannot fix is a session whose only photo on the id's clock
+  /// happened. What it cannot fix is an occasion whose only photo on the id's clock
   /// is also its first, which prints as an instant — honest about that clock,
   /// since it has one data point.
   pub last: Option<String>,
-  /// Dominant categories over the session's rows, strongest first — the same
+  /// Dominant categories over the occasion's rows, strongest first — the same
   /// tally `stats` reads out of the answers, over fewer rows.
   pub categories: Vec<(String, i64)>,
   /// Output filenames, sorted the way the filenames sort. Leaving the library
   /// clears a row's id, so nothing here is `gone` or vetoed — which is what makes
   /// one name per row a fair claim after a refresh.
   pub names: Vec<String>,
-  /// What this session is called, if anything has called it yet. `None` is the
+  /// What this occasion is called, if anything has called it yet. `None` is the
   /// common case and it is not a gap to fill: most afternoons are not worth a
   /// name. What a name *is* is in
   /// [design.md](../docs/design.md#why-a-name-is-asked-of-the-library-not-the-photographs):
-  /// derived from the categories and captions under the session, by the pass
+  /// derived from the categories and captions under the occasion, by the pass
   /// `[occasions].name` turns on, and never overwritten while it stands.
   pub name: Option<String>,
 }
 
-/// What `sessions` should select. Three ways of narrowing one listing, so they
+/// What `occasions` should select. Three ways of narrowing one listing, so they
 /// travel together rather than as three positional arguments a caller can trade
 /// places.
 ///
-/// `Default` selects *nothing*: a `limit` of zero prints no sessions, so a caller
+/// `Default` selects *nothing*: a `limit` of zero prints no occasions, so a caller
 /// that means "the newest thirty" has to say so. `..Default::default()` is there to
 /// leave the two filters out, not to stand in for a page size.
 #[derive(Debug, Clone, Default)]
 pub struct Listing {
-  /// Keep sessions starting on or after this id prefix.
+  /// Keep occasions starting on or after this id prefix.
   pub since: Option<String>,
-  /// Keep exactly this session.
-  pub session: Option<String>,
+  /// Keep exactly this occasion.
+  pub occasion: Option<String>,
   /// How many to print, newest first.
   pub limit: usize,
 }
 
-/// A page of sessions, with the totals a footer needs: `grouped` under `placed`
+/// A page of occasions, with the totals a footer needs: `grouped` under `placed`
 /// is how an operator sees that half the library has timestamps that will not
-/// line up, and `sessions_total` is the whole behind the page — the difference
-/// between "there are 30 sessions" and "you are looking at 30 of 412".
+/// line up, and `occasions_total` is the whole behind the page — the difference
+/// between "there are 30 occasions" and "you are looking at 30 of 412".
 #[derive(Debug, Default)]
-pub struct SessionList {
-  pub sessions: Vec<Session>,
-  /// Sessions in the library, whatever `since` or `limit` did to the page.
-  pub sessions_total: i64,
+pub struct OccasionList {
+  pub occasions: Vec<Occasion>,
+  /// Occasions in the library, whatever `since` or `limit` did to the page.
+  pub occasions_total: i64,
   pub placed: i64,
   pub grouped: i64,
 }
@@ -410,12 +410,12 @@ pub struct CaptionCounts {
   pub landmarks: i64,
 }
 
-/// What a session's photos say about themselves, as the naming pass reads it.
+/// What an occasion's photos say about themselves, as the naming pass reads it.
 /// Every one of these is a captioner's sentence rather than a fact, which is
 /// exactly the material a label has to be made out of: the categories say what
 /// kind of afternoon it was and the captions say what was happening in it.
 #[derive(Debug, Default)]
-pub struct SessionText {
+pub struct OccasionText {
   /// In capture order. All of them, capped by whoever asks.
   pub captions: Vec<String>,
   /// Distinct claims, in the order they first appear. The ones to read
@@ -426,11 +426,11 @@ pub struct SessionText {
 
 /// How much of the library has been named. The denominator is what makes the
 /// number honest, in the same way [`CaptionCounts`]' is: "412 named" beside
-/// "480 sessions" is a progress report, and on its own it reads as a finished one.
+/// "480 occasions" is a progress report, and on its own it reads as a finished one.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NameCounts {
-  /// Sessions the grouping makes right now.
-  pub sessions: i64,
+  /// Occasions the grouping makes right now.
+  pub occasions: i64,
   /// How many of them carry a label.
   pub named: i64,
 }
@@ -455,12 +455,12 @@ pub struct Stats {
 /// The whole schema, run on every open.
 ///
 /// `occasion_names` is the one table beside `photos`, and the reason it is a
-/// table is drift: a label belongs to a session, and a session is four hundred
+/// table is drift: a label belongs to an occasion, and an occasion is four hundred
 /// rows. Kept as a column on `photos` it would repeat four hundred times and
 /// disagree with itself the first time one of them was edited. One row per
-/// session, keyed by the same human-readable id, is the whole problem.
+/// occasion, keyed by the same human-readable id, is the whole problem.
 ///
-/// `name` is a cache entry, and `photos` is the source of truth for what a session
+/// `name` is a cache entry, and `photos` is the source of truth for what an occasion
 /// *is*: [`Manifest::set_occasions`] writes the ids a regroup produced and drops
 /// the labels whose id it no longer makes, in one transaction, so a row here never
 /// outlives the afternoon it describes.
@@ -468,7 +468,7 @@ pub struct Stats {
 /// `NOT NULL` is load-bearing rather than tidiness. [`Manifest::unnamed`] finds the
 /// queue by the *absence of a row* and not by a null column, so a row holding nothing
 /// would hide its afternoon from every later pass while the listing printed it
-/// unnamed: a session nameless for good, and looking healthy.
+/// unnamed: an occasion nameless for good, and looking healthy.
 ///
 /// Two tables and a scratch pad. The `meta` table is what step 6 deleted and step 7
 /// put back, and the two are not in contradiction: step 6 removed the one value the
@@ -816,13 +816,13 @@ impl Manifest {
   ///
   /// `occasion_id` is in the list *as NULL*, which is what `INSERT OR REPLACE`
   /// did before and is still right: this statement just rewrote `taken_at`, the
-  /// one thing the session is derived from, so the id beside it describes a
+  /// one thing the occasion is derived from, so the id beside it describes a
   /// timestamp that may no longer exist. Clearing it is honest — "not grouped
   /// yet" — and the refresh at the end of the same run puts it back. A run that
   /// dies halfway therefore leaves a missing id rather than a wrong one.
   ///
   /// `alt` and `landmark` are absent from the list on purpose, and the
-  /// asymmetry is the reason this statement exists: a session id can be
+  /// asymmetry is the reason this statement exists: an occasion id can be
   /// recomputed from the row in milliseconds, and a caption cannot be recomputed
   /// at all short of paying for another generation. So a touched mtime, a re-ask
   /// over a question the row never answered, or a JPEG that went missing and was
@@ -998,7 +998,7 @@ impl Manifest {
   /// directory *should* have meant.
   ///
   /// Everything else on the row survives untouched: the hashes, the decision, the
-  /// probabilities, the caption, the output path, the session id (it is derived
+  /// probabilities, the caption, the output path, the occasion id (it is derived
   /// from a `taken_at` that has not moved). `size` and `mtime_ns` are the exception
   /// and the point: they are the cascade's cache key, and a row renamed without
   /// them would mismatch on the very next run and re-pay the pass the rename just
@@ -1422,7 +1422,7 @@ impl Manifest {
   }
 
   /// Everything the occasion grouper reads: `(src_path, taken_at, mtime_ns)` for
-  /// rows that are placed **or** already carry a session id, and whether each is
+  /// rows that are placed **or** already carry an occasion id, and whether each is
   /// still placed. The second half is what clears a photo that left the library
   /// — dragged into `exclude/`, retired as `gone`, reprocessed and not yet put
   /// back — instead of leaving it a member of an afternoon it has left. Those
@@ -1472,21 +1472,21 @@ impl Manifest {
     Ok(rows)
   }
 
-  /// Write the ids a regroup produced, and drop the labels whose session it no
+  /// Write the ids a regroup produced, and drop the labels whose occasion it no
   /// longer makes, in one transaction.
   ///
   /// Half a library grouped is worse than none grouped: the next pass derives its
   /// offset from whatever is there, so a refresh has to land whole or not at all.
   ///
-  /// The `DELETE` belongs in the same breath as the ids because a session id is a
-  /// *derived* key. A session that gains an earlier photo has a different id, and a
+  /// The `DELETE` belongs in the same breath as the ids because an occasion id is a
+  /// *derived* key. An occasion that gains an earlier photo has a different id, and a
   /// row left behind at the old one describes an afternoon nothing lists any more —
   /// while the afternoon itself, under its new id, has no label and will be named
   /// again. That is what a name is now: a cache entry keyed by a value the grouping
   /// hands out, so when the key goes the entry goes, and one regrouped afternoon
   /// costs one request rather than a table that only ever grows. Doing it here and
   /// not in a separate pass is what keeps `occasion_names` a list of the library's
-  /// sessions, which is the only reason [`Manifest::name_counts`] can count it
+  /// occasions, which is the only reason [`Manifest::name_counts`] can count it
   /// plainly.
   ///
   /// The count it gives back is how many labels that deleted, which a caller prints
@@ -1515,20 +1515,20 @@ impl Manifest {
     Ok(dropped)
   }
 
-  /// Which sessions to list, and how many.
+  /// Which occasions to list, and how many.
   ///
-  /// `since` is a prefix of a session id — `2024`, `202406`, `20240615` — and
+  /// `since` is a prefix of an occasion id — `2024`, `202406`, `20240615` — and
   /// ids are timestamps, so a plain string comparison is the date filter. A day
   /// at most: an id has a `-` in the ninth place and `-` sorts before any digit,
-  /// so a longer prefix would sort after every session on the day it names
+  /// so a longer prefix would sort after every occasion on the day it names
   /// (`occasion::since_filter` is what cuts the value). An unbound `since`
-  /// compares a session id against itself, which is true for every row and costs
+  /// compares an occasion id against itself, which is true for every row and costs
   /// nothing.
   ///
-  /// `session` is an exact id: one afternoon read in full.
+  /// `occasion` is an exact id: one afternoon read in full.
   ///
   /// The queries are on purpose: the aggregate picks and orders the page, and
-  /// only the sessions actually being printed pay for what they print — their
+  /// only the occasions actually being printed pay for what they print — their
   /// answers, and their label. Joined instead, the aggregate would have to
   /// group by `n.name` alongside the id, and `EXPLAIN QUERY PLAN` says what that
   /// costs: a `USE TEMP B-TREE FOR GROUP BY` and a second one for the ordering, so
@@ -1538,11 +1538,11 @@ impl Manifest {
   /// up here. [`Manifest::unnamed`] is the other half of the same rule: it filters
   /// on the label instead of reading it, which is what lets it run unpaginated over
   /// a library that has been named already for the cost of one indexed scan.
-  pub fn sessions(
+  pub fn occasions(
     &self,
     listing: &Listing,
     category_min: f64,
-  ) -> Result<SessionList> {
+  ) -> Result<OccasionList> {
     let conn = self.conn();
     let mut select = conn.prepare(
       "SELECT occasion_id, COUNT(*) FROM photos \
@@ -1553,26 +1553,30 @@ impl Manifest {
     )?;
     let heads: Vec<(String, i64)> = select
       .query_map(
-        params![listing.since, listing.session, listing.limit as i64],
+        params![
+          listing.since,
+          listing.occasion,
+          listing.limit as i64
+        ],
         |r| Ok((r.get(0)?, r.get(1)?)),
       )?
       .filter_map(|r| r.ok())
       .collect();
 
-    // One primary-key read per printed session, so at most `limit` of them —
+    // One primary-key read per printed occasion, so at most `limit` of them —
     // the join's other half, paid by the page that needed it instead of by
     // every grouped row in the library.
     let mut label = conn.prepare(
       "SELECT name FROM occasion_names WHERE occasion_id = ?1",
     )?;
 
-    let mut details = conn.prepare(SESSION_ROWS)?;
-    let mut sessions = Vec::with_capacity(heads.len());
+    let mut details = conn.prepare(OCCASION_ROWS)?;
+    let mut occasions = Vec::with_capacity(heads.len());
     for (head_id, head_photos) in heads {
       // No row is the ordinary case — most afternoons nobody has named — but
-      // any *other* failure has to surface rather than print a named session as
+      // any *other* failure has to surface rather than print a named occasion as
       // an unnamed one. A row that holds nothing is not a third case: `name` is
-      // `NOT NULL`, so the absence of a row is the only way a session reads
+      // `NOT NULL`, so the absence of a row is the only way an occasion reads
       // unnamed, here and in [`Manifest::unnamed`] alike.
       let name = match label
         .query_row(params![&head_id], |r| r.get::<_, String>(0))
@@ -1582,7 +1586,7 @@ impl Manifest {
         Err(e) => return Err(e.into()),
       };
       let rows = rows_of(&mut details, &head_id)?;
-      sessions.push(session_of(
+      occasions.push(occasion_of(
         head_id,
         head_photos,
         &rows,
@@ -1593,10 +1597,10 @@ impl Manifest {
 
     // `grouped` under `placed` is the honest half of the footer: a library whose
     // timestamps disagree about the timezone groups poorly, and that shows up
-    // only as photos belonging to no session at all. The session count is over
+    // only as photos belonging to no occasion at all. The occasion count is over
     // the whole library, not the page, because `--limit` hides the total and a
     // page of 30 out of 412 has to be able to say so.
-    let (placed, grouped, sessions_total) = conn.query_row(
+    let (placed, grouped, occasions_total) = conn.query_row(
       "SELECT COUNT(*), COUNT(occasion_id), \
              (SELECT COUNT(DISTINCT occasion_id) FROM photos \
               WHERE occasion_id IS NOT NULL) \
@@ -1604,35 +1608,35 @@ impl Manifest {
       params![Status::Placed.as_str()],
       |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    Ok(SessionList {
-      sessions,
-      sessions_total,
+    Ok(OccasionList {
+      occasions,
+      occasions_total,
       placed,
       grouped,
     })
   }
 
-  /// Every session with no label, oldest first: the naming pass's queue.
+  /// Every occasion with no label, oldest first: the naming pass's queue.
   ///
   /// Unpaginated, because there is nobody looking at a page — the pass runs at the
-  /// end of a run, over the library, and a session it skips because it was not in
-  /// the newest thirty is a session that stays nameless until someone thinks to ask.
+  /// end of a run, over the library, and an occasion it skips because it was not in
+  /// the newest thirty is an occasion that stays nameless until someone thinks to ask.
   /// That is affordable only because the missing label is the whole filter: an
   /// already-named library answers this with one scan of `photos_occasion` and a
-  /// primary-key probe per session, and returns nothing, so the pass prints nothing
+  /// primary-key probe per occasion, and returns nothing, so the pass prints nothing
   /// and no request is built.
   ///
   /// Oldest first for the same reason the caption queue is: a run that is killed
   /// leaves your history labelled rather than last weekend's photos.
   ///
   /// The predicate is on rows, not on groups, and that is sound only because
-  /// `occasion_names` holds at most one row per id and every row of a session
-  /// carries the same id — so excluding the rows of a labelled session excludes the
-  /// session, and cannot halve an unlabelled one. And `name` being that row's only
+  /// `occasion_names` holds at most one row per id and every row of an occasion
+  /// carries the same id — so excluding the rows of a labelled occasion excludes the
+  /// occasion, and cannot halve an unlabelled one. And `name` being that row's only
   /// column, and `NOT NULL`, is what lets this filter on *no row* instead of on a
   /// null column: there is no such thing as a row here that says nothing, and the
   /// schema says so rather than this query having to.
-  pub fn unnamed(&self, category_min: f64) -> Result<Vec<Session>> {
+  pub fn unnamed(&self, category_min: f64) -> Result<Vec<Occasion>> {
     let conn = self.conn();
     let mut select = conn.prepare(
       "SELECT occasion_id, COUNT(*) FROM photos p \
@@ -1645,36 +1649,36 @@ impl Manifest {
       .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
       .filter_map(|r| r.ok())
       .collect();
-    let mut details = conn.prepare(SESSION_ROWS)?;
+    let mut details = conn.prepare(OCCASION_ROWS)?;
     let mut out = Vec::with_capacity(heads.len());
     for (id, photos) in heads {
       let rows = rows_of(&mut details, &id)?;
-      out.push(session_of(id, photos, &rows, category_min, None));
+      out.push(occasion_of(id, photos, &rows, category_min, None));
     }
     Ok(out)
   }
 
-  /// What one session's keepers say about themselves, for the pass that names
+  /// What one occasion's keepers say about themselves, for the pass that names
   /// them: every caption in capture order, and the distinct landmark claims among
   /// them in the order they first appear.
   ///
   /// Everything rather than a sample, because how many to quote is the naming
   /// pass's decision (`occasion` takes an even spread) and because "the first
-  /// twelve" is the worst sample of a session there is: the cake, the cake, and
+  /// twelve" is the worst sample of an occasion there is: the cake, the cake, and
   /// the cake. A caption on a row that has since left `final/` is quoted too — it
-  /// was true of the photo when it was written, and the session, not the row, is
+  /// was true of the photo when it was written, and the occasion, not the row, is
   /// what is being described.
-  pub fn session_text(
+  pub fn occasion_text(
     &self,
     occasion_id: &str,
-  ) -> Result<SessionText> {
+  ) -> Result<OccasionText> {
     let conn = self.conn();
     let mut stmt = conn.prepare(
       "SELECT alt, landmark FROM photos \
              WHERE occasion_id = ?1 AND alt IS NOT NULL \
              ORDER BY COALESCE(taken_at, ''), src_path",
     )?;
-    let mut text = SessionText::default();
+    let mut text = OccasionText::default();
     let mut seen: HashSet<String> = HashSet::new();
     for (alt, landmark) in stmt
       .query_map(params![occasion_id], |r| {
@@ -1694,11 +1698,11 @@ impl Manifest {
     Ok(text)
   }
 
-  /// Write one session's label.
+  /// Write one occasion's label.
   ///
-  /// Called by [`crate::occasion::name`] for a session that has no label, and by
+  /// Called by [`crate::occasion::name`] for an occasion that has no label, and by
   /// nothing else — which is the whole of the hand's protection, and why there is no
-  /// `--name` any more: the queue the pass walks is *sessions with no row here*, so a
+  /// `--name` any more: the queue the pass walks is *occasions with no row here*, so a
   /// label that stands is never asked about again, whether a model wrote it last
   /// night or you wrote it with the `UPDATE` below. `upsert` leaves `alt` out of its
   /// `SET` list for the same shape of reason: a statement should not be able to say
@@ -1730,21 +1734,21 @@ impl Manifest {
 
   /// How much of the library has been named.
   ///
-  /// Both numbers are over the sessions the grouping makes, and the denominator is
+  /// Both numbers are over the occasions the grouping makes, and the denominator is
   /// the point: 400 of 412 is a library that has been named, and 400 of 4000 is a
   /// library where the pass has not run in a while. `named` needs no filter because
-  /// [`Manifest::set_occasions`] already dropped the labels whose session is gone —
-  /// every row in that table is a session someone can list.
+  /// [`Manifest::set_occasions`] already dropped the labels whose occasion is gone —
+  /// every row in that table is an occasion someone can list.
   pub fn name_counts(&self) -> Result<NameCounts> {
     let conn = self.conn();
-    let (sessions, named) = conn.query_row(
+    let (occasions, named) = conn.query_row(
       "SELECT (SELECT COUNT(DISTINCT occasion_id) FROM photos \
                     WHERE occasion_id IS NOT NULL), \
                     COUNT(*) FROM occasion_names",
       [],
       |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
     )?;
-    Ok(NameCounts { sessions, named })
+    Ok(NameCounts { occasions, named })
   }
 
   /// A library-wide value, or `None` when nothing has recorded one.
@@ -2095,9 +2099,9 @@ impl Manifest {
   }
 }
 
-/// One row of a session, as the listing reads it: enough to name the photo, to
+/// One row of an occasion, as the listing reads it: enough to name the photo, to
 /// tally what it is a photo *of*, and to tell which clock stamped it.
-struct SessionRow {
+struct OccasionPhoto {
   taken_at: Option<String>,
   mtime_ns: i64,
   out_path: Option<String>,
@@ -2105,22 +2109,22 @@ struct SessionRow {
 }
 
 /// The rows under one `occasion_id`, in capture order. One statement text for the
-/// two readers of a session's rows — the listing, and the naming queue — because
-/// "in capture order" is a claim about both, and a session whose captions come out
+/// two readers of an occasion's rows — the listing, and the naming queue — because
+/// "in capture order" is a claim about both, and an occasion whose captions come out
 /// in a different order than its filenames do is a bug neither reader would see.
-const SESSION_ROWS: &str =
+const OCCASION_ROWS: &str =
   "SELECT taken_at, mtime_ns, out_path, answers FROM photos \
         WHERE occasion_id = ?1 \
         ORDER BY COALESCE(taken_at, ''), src_path";
 
-/// Run [`SESSION_ROWS`] on a statement the caller prepared once, so a page of
-/// thirty sessions pays for one prepare rather than sixty.
+/// Run [`OCCASION_ROWS`] on a statement the caller prepared once, so a page of
+/// thirty occasions pays for one prepare rather than sixty.
 fn rows_of(
   details: &mut Statement<'_>,
   occasion_id: &str,
-) -> Result<Vec<SessionRow>> {
+) -> Result<Vec<OccasionPhoto>> {
   let rows = details.query_map(params![occasion_id], |r| {
-    Ok(SessionRow {
+    Ok(OccasionPhoto {
       taken_at: r.get(0)?,
       mtime_ns: r.get(1)?,
       out_path: r.get(2)?,
@@ -2130,21 +2134,21 @@ fn rows_of(
   Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
-/// What a session's rows say about it: filenames, span, category tally.
+/// What an occasion's rows say about it: filenames, span, category tally.
 ///
-/// Everything a `Session` knows except its label, which is a lookup on the id and
+/// Everything an `Occasion` knows except its label, which is a lookup on the id and
 /// not a fact about these rows — which is also why the naming queue, which is
 /// selected *by* having no label, can build one without reading that table again.
-fn session_of(
+fn occasion_of(
   id: String,
   photos: i64,
-  rows: &[SessionRow],
+  rows: &[OccasionPhoto],
   category_min: f64,
   name: Option<String>,
-) -> Session {
+) -> Occasion {
   let answers: Vec<String> =
     rows.iter().filter_map(|r| r.answers.clone()).collect();
-  // Filenames, not paths: one session came off one camera into one folder,
+  // Filenames, not paths: one occasion came off one camera into one folder,
   // so the folder is the part the id already says.
   let names = rows
     .iter()
@@ -2157,7 +2161,7 @@ fn session_of(
     })
     .collect();
   let last = span_end(&id, rows);
-  Session {
+  Occasion {
     id,
     photos,
     last,
@@ -2167,7 +2171,7 @@ fn session_of(
   }
 }
 
-/// The end of a session's span, measured on the clock the id is spelled on.
+/// The end of an occasion's span, measured on the clock the id is spelled on.
 ///
 /// `taken_at` mixes two clocks — EXIF stamps are local, the mtime fallback is
 /// UTC — so a plain `MAX(taken_at)` picks whichever family sits further right on
@@ -2176,12 +2180,12 @@ fn session_of(
 /// evening prints as a five-hour one. The id names one clock, so the span is
 /// taken over the rows that share it, using the same test the grouper votes on.
 ///
-/// This cannot stretch a session whose only photo on the id's clock is also its
-/// first: that session prints as an instant, which is the truth about that clock.
-/// The `or` covers a session with nothing at all on the id's clock — which a
+/// This cannot stretch an occasion whose only photo on the id's clock is also its
+/// first: that occasion prints as an instant, which is the truth about that clock.
+/// The `or` covers an occasion with nothing at all on the id's clock — which a
 /// refreshed library does not have, the id being one of these rows — where the
 /// answer across both is better than printing a hole.
-fn span_end(id: &str, rows: &[SessionRow]) -> Option<String> {
+fn span_end(id: &str, rows: &[OccasionPhoto]) -> Option<String> {
   let latest = |from_fallback: bool| {
     rows
       .iter()
@@ -2225,7 +2229,7 @@ fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<Record> {
     out_bytes: row.get(13)?,
     error: row.get(14)?,
     // `alt` and `ingested_at` are not in `SELECT_COLS`: the first is written by
-    // `set_caption` and read by `session_text`, never by a row fetch, and the second
+    // `set_caption` and read by `occasion_text`, never by a row fetch, and the second
     // is stamped by every write and read by nothing here — a column for whoever opens
     // the database with `sqlite3`. A `Record` read back from the database therefore
     // carries neither, which is what keeps a fetch from looking like it knows the
@@ -2455,7 +2459,7 @@ mod tests {
     assert_eq!(stats.by_decision, Vec::new());
     assert_eq!(stats.by_category, Vec::new());
 
-    // Not in an occasion. It is read — a row carrying a session id has to be,
+    // Not in an occasion. It is read — a row carrying an occasion id has to be,
     // so that the id can be cleared — but it is not groupable, and the refresh
     // takes the id away rather than deriving a new one from the timestamp.
     m.set_occasions(&[(
@@ -2747,10 +2751,10 @@ mod tests {
     );
   }
 
-  /// A caption costs a generation and a session id costs nothing, so a reprocess
+  /// A caption costs a generation and an occasion id costs nothing, so a reprocess
   /// treats the two differently: `alt` and `landmark` ride through the rewrite,
   /// `occasion_id` is cleared because the rewrite just changed the `taken_at` the
-  /// session is derived from.
+  /// occasion is derived from.
   #[test]
   fn a_reprocess_keeps_the_caption_and_drops_the_derived_id() {
     let m = mem();

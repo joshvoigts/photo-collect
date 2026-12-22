@@ -989,7 +989,7 @@ impl Report {
 /// thousand generations.
 ///
 /// `writer` is `[describe].url`, and it is only reached with `[occasions].name` on: a
-/// rebuilt library names its own sessions out of the categories and captions that came
+/// rebuilt library names its own occasions out of the categories and captions that came
 /// back with the rows, which is what makes a lost database cost a read pass rather than
 /// two things. `None` is normal — the key is off by default — and a write with the key
 /// on and no writer is refused below rather than left as a silently unnamed library.
@@ -1002,18 +1002,18 @@ pub fn run(
   // Checked here as well as in `ingest`, because this is the other command that
   // *writes*, and the two read the same keys to mean the same things: `row` turns a
   // packet's probabilities into a `decision` through `[model]`, `floor_note` re-says
-  // the size rule through `[output]`, and the refresh at the end regroups sessions
+  // the size rule through `[output]`, and the refresh at the end regroups occasions
   // through `[occasions]`. A recovery is the last place to discover a typo, because
   // its output is the library the next run trusts: an out-of-range `review_lo` makes
   // every rebuilt exclusion come back `decision = keep`, which is the one state the
   // reclassification guard protects, so a bad number stops being visible and starts
   // being load-bearing. `occasions --refresh` has refused these numbers for the same
-  // reason since it was a listing; a rebuild that names sessions can spend a
+  // reason since it was a listing; a rebuild that names occasions can spend a
   // generation per photo on one, so the same refusal belongs here.
   //
   // Before the folders are resolved and before any packet is read: this command is
   // reached for when something has already gone wrong, and the last thing it should
-  // do is discover a config problem four hundred sessions into naming.
+  // do is discover a config problem four hundred occasions into naming.
   cfg.validate()?;
   // Refused before a packet is read, because this command is what an operator runs
   // when something has already gone wrong, and a recovery that got three quarters of
@@ -1021,7 +1021,7 @@ pub fn run(
   // would be a recovery they have to trust twice.
   if cfg.occasions.name && !opts.dry_run && writer.is_none() {
     bail!(
-      "[occasions].name is on, so a rebuild names the sessions it writes, and \
+      "[occasions].name is on, so a rebuild names the occasions it writes, and \
        there is no writer to ask — set [describe].url"
     );
   }
@@ -1132,7 +1132,7 @@ pub fn run(
   // for `duplicates`: it writes no rows, so no row is waiting on anything.
   report.unnamed = manifest.pending_sources()?;
 
-  // Sessions are derived from `taken_at`, which every stamped file carries, so a
+  // Occasions are derived from `taken_at`, which every stamped file carries, so a
   // rebuilt library groups itself without waiting for some later ingest to notice.
   occasion::refresh(&manifest, &cfg.occasions)?;
   // …and names itself, from the categories and captions that came back with the rows.
@@ -2209,13 +2209,13 @@ mod tests {
     }
   }
 
-  /// `[occasions].name` on means a rebuild names the sessions it writes, so it needs
+  /// `[occasions].name` on means a rebuild names the occasions it writes, so it needs
   /// somebody to ask. Refused at the top, before a packet is read: this is the
-  /// command an operator reaches for when something has already gone wrong, and a  /// recovery that got four hundred sessions into a new database before discovering it
+  /// command an operator reaches for when something has already gone wrong, and a  /// recovery that got four hundred occasions into a new database before discovering it
   /// had nobody to ask is one they would have to trust twice.
   ///
   /// A `--dry-run` with the same config is not refused: it writes no rows, so it has
-  /// no sessions to name and nothing to require.
+  /// no occasions to name and nothing to require.
   #[test]
   fn a_rebuild_that_means_to_name_refuses_without_a_writer() {
     let fx = Fixture::new("naming-no-writer");

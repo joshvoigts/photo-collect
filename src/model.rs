@@ -82,7 +82,7 @@ pub struct Prompt {
   /// out of it for a pass revisiting a photo that already answered the rest
   /// ([`Prompt::asking_one`], [`crate::backfill`]).
   ///
-  /// Empty for the two prompts a *writer* answers: a caption and a session label
+  /// Empty for the two prompts a *writer* answers: a caption and an occasion label
   /// generate, they are not asked a question, and this field never reaches the
   /// body they are built into.
   asking: &'static [Question],
@@ -173,7 +173,7 @@ impl Prompt {
     self.image.as_deref()
   }
 
-  /// The words: the caption prompt, or a session's brief. Empty for a photo the
+  /// The words: the caption prompt, or an occasion's brief. Empty for a photo the
   /// decision model is asked about on its own.
   pub fn instruction(&self) -> &str {
     &self.instruction
@@ -241,12 +241,12 @@ impl Http {
   }
 
   /// The writing model's transport, shared by both passes that use it — captions
-  /// over the keepers and labels over the sessions.
+  /// over the keepers and labels over the occasions.
   ///
   /// Patient because everything this one does generates: a caption is hundreds of
   /// tokens once a thinking model's reasoning is counted, and with
   /// `[describe].workers` requests sharing one inference slot a request waits
-  /// behind its neighbours before it starts. A session label is a shorter
+  /// behind its neighbours before it starts. An occasion label is a shorter
   /// generation, and short requests still queue behind long ones on the same
   /// server, so it inherits the same patience rather than carrying its own.
   ///
@@ -339,7 +339,7 @@ impl Judge for Http {
 
 impl Writer for Http {
   /// One request, one generated answer back. The reply's text and nothing else:
-  /// what it *means* — a caption's two lines, a session's six words — belongs to
+  /// what it *means* — a caption's two lines, an occasion's six words — belongs to
   /// whoever asked, and parsing it is not this module's business.
   ///
   /// A completion with no words in it, and one cut off mid-sentence, are both
@@ -449,7 +449,7 @@ fn stopped_short(asked: &str, resp: &Value) -> String {
   }
   let why = if written > 0 {
     "it stopped at a ceiling rather than at the end of the sentence, so \
-     this photo or session keeps its NULL instead of storing half an answer \
+     this photo or occasion keeps its NULL instead of storing half an answer \
      — raise [describe].max_tokens if the model thinks that long, and turn \
      reasoning off on the server if it is looping"
   } else if !thought.trim().is_empty() {
@@ -510,7 +510,7 @@ fn systemone_body(model: &str, prompt: &Prompt) -> Result<Value> {
 ///
 /// One builder covers both asks that go to it. A caption is typed content parts
 /// with the image *before* the text that refers to it, which is llama.cpp's
-/// multimodal format; a session label is text and no image, and so a plain string.
+/// multimodal format; an occasion label is text and no image, and so a plain string.
 ///
 /// `max_tokens` arrives from `[describe]` rather than being settled here, because
 /// the right ceiling is a fact about the server this request is aimed at — see
@@ -574,7 +574,7 @@ fn chat_body(model: &str, prompt: &Prompt, max_tokens: u32) -> Value {
 ///
 /// `read` is the caller's parser and it returns the sentence, because it is the
 /// only thing that knows which rule was broken: a caption runs on at forty words
-/// and a session label at sixty characters, and neither number means anything to a
+/// and an occasion label at sixty characters, and neither number means anything to a
 /// transport. Telling a model "too long" with no transcript is asking it to guess
 /// which answer is being discussed — and both writer passes are greedy, so a retry
 /// that repeats the first request byte for byte would earn the first answer back
@@ -768,7 +768,7 @@ fn post_json(
 /// The two fakes every test in this crate speaks to instead of a server.
 ///
 /// A closure each, because what makes a test worth reading is the script in it —
-/// this photo is a blur, this session is called `birthday party` — and the
+/// this photo is a blur, this occasion is called `birthday party` — and the
 /// bookkeeping a scenario needs is the scenario's own. The traits are the point:
 /// the pipeline cannot tell a fake from `Http`, so what a test drives is the code
 /// that ships, not a shim written for the test.
@@ -790,7 +790,7 @@ impl<F: Fn(&[u8]) -> Result<Answers> + Send + Sync> Judge
 ///
 /// This one numbers the asks, because the naming pass's interesting failure is
 /// *which* request went wrong: a dead endpoint is eight refusals in a row with
-/// nothing written between them, and one bad session among nineteen is not.
+/// nothing written between them, and one bad occasion among nineteen is not.
 #[cfg(test)]
 pub(crate) struct FakeWriter<F> {
   /// `(which call, what it was shown) -> the reply`.
@@ -809,7 +809,7 @@ impl<F: Fn(usize, &Prompt) -> Result<String> + Send + Sync>
     }
   }
 
-  /// How many asks came through. This is how a test proves a photo or a session
+  /// How many asks came through. This is how a test proves a photo or an occasion
   /// never reached a model at all.
   pub(crate) fn asked(&self) -> usize {
     self.asked.load(Ordering::Relaxed)
@@ -1005,7 +1005,7 @@ mod tests {
     );
   }
 
-  /// A session label is the same endpoint with no image, which is the whole
+  /// An occasion label is the same endpoint with no image, which is the whole
   /// reason naming a library costs a sentence rather than three hundred
   /// photographs: the frames were looked at by the pass that wrote the captions
   /// the brief quotes.

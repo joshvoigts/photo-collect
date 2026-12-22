@@ -1,11 +1,11 @@
 //! Occasions: the runs of photos that came off one camera in one afternoon.
 //!
 //! Derived from `taken_at`, never asked: the pass rewrites `occasion_id` from
-//! scratch every run, so nothing goes stale. A session is metadata on a row that
+//! scratch every run, so nothing goes stale. An occasion is metadata on a row that
 //! is already placed — no photo changes folder or decision because of what it
 //! landed next to.
 //!
-//! Its label is derived too, out of the categories and captions the session's own
+//! Its label is derived too, out of the categories and captions the occasion's own
 //! photos already carry, which is what lets a lost database lose the names with it:
 //! [`name`] fills in whatever is missing at the end of a run and asks about nothing
 //! that already has a label.
@@ -15,7 +15,7 @@
 
 use crate::config::Occasions;
 use crate::describe;
-use crate::manifest::{Manifest, Session, SessionText};
+use crate::manifest::{Manifest, Occasion, OccasionText};
 use crate::model::{ask, Prompt, Writer};
 use crate::naming;
 use crate::progress::clock;
@@ -27,7 +27,7 @@ use std::time::Instant;
 /// including which clock the timestamp came from, so no column has to record it.
 ///
 /// Borrows rather than owns: a refresh touches every placed row, and a path
-/// copied into the points, again into its session, and a third time into the
+/// copied into the points, again into its occasion, and a third time into the
 /// change list is what turns a few tens of megabytes into a few hundred.
 struct Point<'a> {
   src_path: &'a str,
@@ -70,11 +70,11 @@ impl<'a> Point<'a> {
   }
 }
 
-/// Split into sessions: photos no further apart than `gap_hours`, in runs of at
+/// Split into occasions: photos no further apart than `gap_hours`, in runs of at
 /// least `min_photos`.
 ///
 /// Returns `(id, src_paths)` sorted by id. The id is the earliest member's
-/// `taken_at`, spelled exactly as the JPEGs were named, so a session id and the
+/// `taken_at`, spelled exactly as the JPEGs were named, so an occasion id and the
 /// filenames under it read the same and the id can be reproduced from the data
 /// by anyone with a shell.
 fn group<'a>(
@@ -88,26 +88,26 @@ fn group<'a>(
     .filter_map(|p| p.at(offset).map(|t| (t, p)))
     .collect();
   // `src_path` breaks a tie so two photos taken in the same second cannot trade
-  // places between runs and change a session id.
+  // places between runs and change an occasion id.
   moments.sort_unstable_by(|a, b| {
     a.0.cmp(&b.0).then_with(|| a.1.src_path.cmp(b.1.src_path))
   });
 
-  let mut sessions: HashMap<&str, Vec<&str>> = HashMap::new();
+  let mut occasions: HashMap<&str, Vec<&str>> = HashMap::new();
   let mut run: Vec<(i64, &Point)> = Vec::new();
   for entry in moments {
     // A gap of exactly `gap_hours` still belongs to the run; only a longer one
     // says the afternoon ended.
     if !run.is_empty() && entry.0 - run[run.len() - 1].0 > gap {
-      close(&run, cfg, &mut sessions);
+      close(&run, cfg, &mut occasions);
       run.clear();
     }
     run.push(entry);
   }
-  close(&run, cfg, &mut sessions);
+  close(&run, cfg, &mut occasions);
 
   let mut out: Vec<(&str, Vec<&str>)> =
-    sessions.into_iter().collect();
+    occasions.into_iter().collect();
   for (_, srcs) in &mut out {
     srcs.sort();
   }
@@ -119,7 +119,7 @@ fn group<'a>(
 fn close<'a>(
   run: &[(i64, &Point<'a>)],
   cfg: &Occasions,
-  sessions: &mut HashMap<&'a str, Vec<&'a str>>,
+  occasions: &mut HashMap<&'a str, Vec<&'a str>>,
 ) {
   let Some((_, first)) = run.first() else {
     return;
@@ -129,8 +129,8 @@ fn close<'a>(
   }
   // Two runs that start in the same second are the same moment however they got
   // separated, so they share an id and merge on the way out rather than
-  // producing two sessions a `GROUP BY` cannot tell apart.
-  sessions
+  // producing two occasions a `GROUP BY` cannot tell apart.
+  occasions
     .entry(first.taken_at)
     .or_default()
     .extend(run.iter().map(|(_, p)| p.src_path));
@@ -139,14 +139,14 @@ fn close<'a>(
 /// What a refresh did.
 #[derive(Debug)]
 pub struct Refresh {
-  pub sessions: usize,
+  pub occasions: usize,
   pub photos: usize,
   /// Rows whose `occasion_id` actually changed. Zero means the library already
   /// looked like this, which is worth knowing before a run claims to have done
   /// something.
   pub changed: usize,
-  /// Labels that went because the id they were stored at stopped existing: a
-  /// session that gains an earlier photo is the same afternoon under a new key, and
+  /// Labels that went because the id they were stored at stopped existing: an
+  /// occasion that gains an earlier photo is the same afternoon under a new key, and
   /// one that drops under `min_photos` is no afternoon at all.
   ///
   /// This is the one number on the line that can report a *loss* rather than a
@@ -171,7 +171,7 @@ pub fn refresh(
 ) -> Result<Refresh> {
   let rows = manifest.occasion_rows()?;
   // Only photos still in the library are grouped. A row that left keeps its
-  // timestamp, and a timestamp is not a reason to stay in the session.
+  // timestamp, and a timestamp is not a reason to stay in the occasion.
   let points: Vec<Point<'_>> = rows
     .iter()
     .filter(|r| r.placed)
@@ -179,10 +179,10 @@ pub fn refresh(
     .collect();
   let (offset, agreed) =
     naming::offset(points.iter().map(|p| (p.taken_at, p.mtime_ns)));
-  let sessions = group(&points, offset, cfg);
+  let occasions = group(&points, offset, cfg);
 
   let mut owner: HashMap<&str, &str> = HashMap::new();
-  for (id, srcs) in &sessions {
+  for (id, srcs) in &occasions {
     for src in srcs {
       owner.insert(src, id);
     }
@@ -200,7 +200,7 @@ pub fn refresh(
   }
   let dropped_labels = manifest.set_occasions(&changes)?;
   Ok(Refresh {
-    sessions: sessions.len(),
+    occasions: occasions.len(),
     photos: owner.len(),
     changed: changes.len(),
     dropped_labels,
@@ -241,7 +241,7 @@ pub fn label_note(dropped: usize, naming: bool) -> String {
   }
   let plural = dropped != 1;
   format!(
-    " · {} session{} lost {} label{} — {}",
+    " · {} occasion{} lost {} label{} — {}",
     dropped,
     if plural { "s" } else { "" },
     if plural { "their" } else { "its" },
@@ -264,7 +264,7 @@ pub fn fmt_gap(hours: f64) -> String {
   }
 }
 
-/// Turn a `--since` value into the prefix that compares against a session id.
+/// Turn a `--since` value into the prefix that compares against an occasion id.
 ///
 /// Ids are `YYYYMMDD-HHMMSS`, so a prefix filter does the right thing on its
 /// own: `2024` takes the year, `2024-06-15` takes from that day on. Accepted
@@ -274,7 +274,7 @@ pub fn fmt_gap(hours: f64) -> String {
 /// would be silently wrong rather than merely ignored, because an id has a `-`
 /// in the ninth place and `-` sorts before every digit — `20240615-180000 >=
 /// 202406151430` is false for every photo ever taken, so a time of day would
-/// drop the whole day it names. A session is a day-scale thing; ask it for a
+/// drop the whole day it names. An occasion is a day-scale thing; ask it for a
 /// Tuesday and it answers about that Tuesday.
 pub fn since_filter(raw: &str) -> Result<String> {
   let stripped: String = raw
@@ -294,17 +294,17 @@ pub fn since_filter(raw: &str) -> Result<String> {
   Ok(stripped[..stripped.len().min(8)].to_string())
 }
 
-/// Turn a `--session` value into a session id.
+/// Turn a `--occasion` value into an occasion id.
 ///
 /// Tolerant of the punctuation a human types from memory in the one case where
-/// it cannot be wrong: a session is an exact id, not a range, so `2024-06-15
+/// it cannot be wrong: an occasion is an exact id, not a range, so `2024-06-15
 /// 18:00`, `20240615_180000` and `20240615-180000` are all safe to spell alike.
 /// `--since` has to *cut* its punctuation because a longer prefix sorts wrong;
 /// nothing here can sort wrong, so nothing here discards a minute.
 ///
 /// Anything that is not fourteen digits comes back trimmed and unchanged, so the
-/// "no session" error still quotes what was typed rather than a mangling of it.
-pub fn session_filter(raw: &str) -> String {
+/// "no occasion" error still quotes what was typed rather than a mangling of it.
+pub fn occasion_filter(raw: &str) -> String {
   let stripped: String = raw
     .chars()
     .filter(|c| {
@@ -320,7 +320,7 @@ pub fn session_filter(raw: &str) -> String {
   raw.trim().to_string()
 }
 
-/// The prompt a session's label is asked for with.
+/// The prompt an occasion's label is asked for with.
 ///
 /// A `const` for the same reason [`crate::describe::PROMPT`] is one: two runs over
 /// the same library have to say the same thing, and a change of wording belongs in
@@ -367,7 +367,7 @@ fn not_a_label() -> String {
   refused("That is not a label.")
 }
 
-/// How many of a session's captions go into one prompt.
+/// How many of an occasion's captions go into one prompt.
 ///
 /// Twelve is a few hundred words, which is a comfortable share of a small model's
 /// context — and twelve is plenty in the only way that matters: a label needs a
@@ -392,13 +392,13 @@ const MAX_LABEL_CHARS: usize = 60;
 #[derive(Debug, Default)]
 pub struct Names {
   pub named: usize,
-  /// Sessions asked about that produced nothing usable. Their rows are untouched,
+  /// Occasions asked about that produced nothing usable. Their rows are untouched,
   /// so the next run asks again — the same reason a failed caption is a retry
   /// rather than a dead end.
   pub failed: usize,
-  /// Labels made for a session with no captions at all, so the name is a guess off
+  /// Labels made for an occasion with no captions at all, so the name is a guess off
   /// two category names and nothing else. Counted because it predicts which labels
-  /// to distrust, and said out loud because on those sessions a thin label is the
+  /// to distrust, and said out loud because on those occasions a thin label is the
   /// most the library had to offer rather than the model's doing.
   pub bare: usize,
   /// The pass stopped early because nothing was working (`describe::give_up`).
@@ -418,7 +418,7 @@ impl Names {
   }
 
   /// The line a naming pass prints. `bare` is in it because a thin label is not
-  /// the model's fault on those sessions, and `stopped` because a pass that bailed
+  /// the model's fault on those occasions, and `stopped` because a pass that bailed
   /// after eight failures wrote one name and did not cover the library.
   pub fn line(&self) -> String {
     let mut parts = vec![format!("names: {} derived", self.named)];
@@ -454,12 +454,12 @@ impl Names {
 ///
 /// Sequential on purpose. `[describe].workers` exists because a caption backfill
 /// is tens of thousands of requests sharing one inference box; a library's
-/// sessions number in the hundreds, and one by one keeps the requests arriving in
+/// occasions number in the hundreds, and one by one keeps the requests arriving in
 /// the order the queue is in and makes the giving-up rule a loop counter rather
 /// than two atomics.
 fn ask_each(
   manifest: &Manifest,
-  queue: &[Session],
+  queue: &[Occasion],
   writer: &dyn Writer,
 ) -> Result<Names> {
   let mut out = Names::default();
@@ -469,8 +469,8 @@ fn ask_each(
   let started = Instant::now();
   for (n, s) in queue.iter().enumerate() {
     let n = n + 1;
-    let text = manifest.session_text(&s.id)?;
-    // A session with no captions is a label guessed off two category names, which
+    let text = manifest.occasion_text(&s.id)?;
+    // An occasion with no captions is a label guessed off two category names, which
     // is the one to distrust — but only once there is a label to distrust, so this
     // is remembered here and counted where the write happens.
     let bare = text.captions.is_empty();
@@ -482,7 +482,7 @@ fn ask_each(
           out.bare += 1;
         }
       }
-      // Nothing is written, so the session still has no row in `occasion_names`
+      // Nothing is written, so the occasion still has no row in `occasion_names`
       // and the next run asks it again: a failure is provisional here in the same
       // way a failed caption is, and never a verdict about the afternoon.
       Err(e) => {
@@ -511,7 +511,7 @@ fn ask_each(
 ///
 /// A reply that says nothing is a failure rather than an empty label, and it is
 /// one here rather than in the transport because *this* is where six words are
-/// what was asked for. A stored nothing would retire the session from every later
+/// what was asked for. A stored nothing would retire the occasion from every later
 /// pass, since having a name is what the queue asks about.
 fn label_of(writer: &dyn Writer, brief: &str) -> Result<String> {
   ask(writer, "label", &Prompt::text(brief), read_label)
@@ -527,7 +527,7 @@ fn read_label(reply: &str) -> Result<String, String> {
   Ok(label)
 }
 
-/// Name the sessions the library has no label for, and leave the ones it has.
+/// Name the occasions the library has no label for, and leave the ones it has.
 ///
 /// This is `[occasions].name`, run at the end of every `ingest` and every
 /// `rebuild` that writes. It is a cache-miss handler, not a ceremony: the queue is
@@ -542,7 +542,7 @@ fn read_label(reply: &str) -> Result<String, String> {
 /// pass walk past it. `upsert` leaving `alt` alone is the same shape.
 ///
 /// `category_min` is the model's, not the occasions' — the same floor that decides
-/// whether a photo *has* a category is the one that decides whether a session's
+/// whether a photo *has* a category is the one that decides whether an occasion's
 /// brief mentions it, so a brief and `stats` cannot disagree about what a photo was
 /// called.
 pub fn name(
@@ -556,12 +556,12 @@ pub fn name(
   }
   // Said up front because this is the pass that costs a generation each time, and
   // because nobody asked for it by name this run: `[occasions].name` was already on.
-  // One session is not worth a line of its own — the pass prints what it did when it
+  // One occasion is not worth a line of its own — the pass prints what it did when it
   // is done — but a library meeting itself for the first time is about to make four
   // hundred requests, and that number wants to be on the screen before they happen.
   if queue.len() > 1 {
     println!(
-      "names: {} sessions queued · one request each",
+      "names: {} occasions queued · one request each",
       queue.len()
     );
   }
@@ -569,7 +569,7 @@ pub fn name(
 }
 
 /// The text a label is made of: the prompt, and what the library already
-/// knows about one session.
+/// knows about one occasion.
 ///
 /// The order is the order of trustworthiness. Categories first, because they are
 /// always there and they say what kind of afternoon it was. Captions next, because
@@ -578,10 +578,10 @@ pub fn name(
 /// same model that wrote the captions and a brief that presents them as facts gets
 /// them back as answers.
 ///
-/// A session nobody has described still gets a label — a thin one, counted in
+/// An occasion nobody has described still gets a label — a thin one, counted in
 /// [`Names::bare`] rather than skipped, because "portrait, child" is still more
 /// than a timestamp and the operator can see why it is thin.
-fn brief(s: &Session, text: &SessionText) -> String {
+fn brief(s: &Occasion, text: &OccasionText) -> String {
   let mut out = String::from(NAME_PROMPT);
   out.push_str("\n\n");
   out.push_str(&format!(
@@ -632,7 +632,7 @@ fn brief(s: &Session, text: &SessionText) -> String {
   out
 }
 
-/// An even spread across a session, capped at `max`, first and last included.
+/// An even spread across an occasion, capped at `max`, first and last included.
 ///
 /// The captions of a wedding, in capture order, are the cake, the cake, and the
 /// cake: "the first twelve" describes the first ten minutes of the day. Taking
@@ -652,7 +652,7 @@ fn spread(items: &[String], max: usize) -> Vec<&str> {
   if n <= max {
     return items.iter().map(String::as_str).collect();
   }
-  // One is not a spread, it is a pick: the first photo stands for the session.
+  // One is not a spread, it is a pick: the first photo stands for the occasion.
   if max == 1 {
     return vec![items[0].as_str()];
   }
@@ -707,7 +707,7 @@ fn name_field(line: &str) -> Option<&str> {
 /// followed the format and wrote nothing: `Sure!\nNAME:` would otherwise save
 /// `Sure!` as the afternoon's name. That is worse than the failure it avoids,
 /// because a name is what the queue filters on — a saved `Sure!` retires the
-/// session from every later pass and prints as the library's own word for the day.
+/// occasion from every later pass and prints as the library's own word for the day.
 /// So once a labelled line is seen, the unlabelled lines stop being candidates.
 ///
 /// A decline is not a label either. `describe::no_claim` is the caption step's list
@@ -720,11 +720,11 @@ fn name_field(line: &str) -> Option<&str> {
 ///
 /// This used to cut at the last word boundary that fit and keep `a birthday party
 /// in the…`, on the theory that an over-long label is edited by hand either way.
-/// That underestimated what a stored label *is*: having one is what takes a
-/// session off the naming queue, so the truncation was the one outcome no later
+/// That underestimated what a stored label *is*: having one is what takes an
+/// occasion off the naming queue, so the truncation was the one outcome no later
 /// run would revisit, while a refusal is precisely what a later run fixes — and a
 /// refusal now costs the model one more ask with its own reply in front of it
-/// (`crate::model::ask`) before it costs the session anything.
+/// (`crate::model::ask`) before it costs the occasion anything.
 fn parse_label(reply: &str) -> Option<String> {
   let mut labelled = None;
   let mut first = None;
@@ -756,11 +756,11 @@ fn parse_label(reply: &str) -> Option<String> {
   (!label.is_empty() && !describe::no_claim(&label)).then_some(label)
 }
 
-/// A session's time spelled the way a person reads it: `2024-06-15, 18:00 to
+/// An occasion's time spelled the way a person reads it: `2024-06-15, 18:00 to
 /// 21:10`.
 ///
 /// Not the compact id: the model needs the season as well as the hour, and
-/// `20240615-180000` is a filename to it. A session that ran past midnight prints
+/// `20240615-180000` is a filename to it. An occasion that ran past midnight prints
 /// its end with that end's own date, because "18:00 to 02:10" reads as three hours
 /// rather than eight.
 fn spoken(id: &str, last: Option<&str>) -> String {
@@ -801,19 +801,19 @@ fn date_and_clock(stamp: &str) -> Option<(String, String)> {
 }
 
 // The listing `photo-collect occasions` prints. The rows come out of the manifest
-// already formatted; what lives here is the only spelling a human ever sees of a
-// session — which is also the id a label is stored against, so a person correcting
+// already formatted; what lives here is the only spelling a human ever sees of an
+// occasion — which is also the id a label is stored against, so a person correcting
 // one with `sqlite3` is typing the string on their screen.
 
-/// One session as a line: id, how many, when it ran, what anyone has called it,
+/// One occasion as a line: id, how many, when it ran, what anyone has called it,
 /// what the photos in it are of, and the filenames inside the folder.
 ///
-/// The span starts at the id because the id *is* the start — the session's first
+/// The span starts at the id because the id *is* the start — the occasion's first
 /// photo, spelled as its file was named. `MIN(taken_at)` would be the other
-/// choice, and in a session that mixes EXIF stamps with mtime stamps it names a
-/// time on the wrong clock, sometimes before the session began.
-pub fn session_line(
-  s: &Session,
+/// choice, and in an occasion that mixes EXIF stamps with mtime stamps it names a
+/// time on the wrong clock, sometimes before the occasion began.
+pub fn occasion_line(
+  s: &Occasion,
   label: &str,
   label_width: usize,
   categories: &str,
@@ -841,7 +841,7 @@ pub fn session_line(
   )
 }
 
-/// The session's label as the listing prints it: the derived label, or nothing
+/// The occasion's label as the listing prints it: the derived label, or nothing
 /// where there is none.
 ///
 /// There is no marker in front of it, and that is the point of step 5. A `?` used to
@@ -850,12 +850,12 @@ pub fn session_line(
 /// both there is nothing left to distinguish, and a marker would have to mean
 /// "guessed" about every row on the page — which is true of all of them and therefore
 /// worth saying once, in the docs, rather than repeating down a column.
-pub fn label(s: &Session) -> String {
+pub fn label(s: &Occasion) -> String {
   s.name.clone().unwrap_or_default()
 }
 
-/// `14:30` for a photo on the day its session id names, `06-16 02:10` for one
-/// after midnight: a session that ran into the next day should say so rather
+/// `14:30` for a photo on the day its occasion id names, `06-16 02:10` for one
+/// after midnight: an occasion that ran into the next day should say so rather
 /// than look like it happened twice.
 pub fn when(id: &str, taken_at: Option<&str>) -> String {
   let Some((date, time)) = taken_at.and_then(|t| t.split_once('-'))
@@ -874,7 +874,7 @@ pub fn when(id: &str, taken_at: Option<&str>) -> String {
   }
 }
 
-/// The session's categories, strongest first, cut where the line stops being
+/// The occasion's categories, strongest first, cut where the line stops being
 /// readable and the remainder counted rather than dropped.
 pub fn dominant(categories: &[(String, i64)], max: usize) -> String {
   let head: Vec<&str> = categories
@@ -977,7 +977,7 @@ mod tests {
       .and_then(|r| r.occasion_id)
   }
 
-  /// The newest 30 sessions: what `occasions` prints when nothing narrows it.
+  /// The newest 30 occasions: what `occasions` prints when nothing narrows it.
   fn page() -> Listing {
     Listing {
       limit: 30,
@@ -995,10 +995,10 @@ mod tests {
     }
   }
 
-  /// One session by id, which is also what a write is aimed at.
+  /// One occasion by id, which is also what a write is aimed at.
   fn one(id: &str) -> Listing {
     Listing {
-      session: Some(id.to_string()),
+      occasion: Some(id.to_string()),
       limit: 30,
       ..Default::default()
     }
@@ -1028,7 +1028,7 @@ mod tests {
     assert_eq!(grouped[0].0, "20240615-130000");
     assert!(
       grouped[0].1.iter().any(|s| *s == "/p/09.jpg"),
-      "the far end of the afternoon is the same session"
+      "the far end of the afternoon is the same occasion"
     );
 
     // One second past the limit and the afternoon is over.
@@ -1068,7 +1068,7 @@ mod tests {
   }
 
   #[test]
-  fn a_session_that_ran_past_midnight_says_so() {
+  fn a_occasion_that_ran_past_midnight_says_so() {
     assert_eq!(
       when("20240615-230000", Some("20240615-234000")),
       "23:40"
@@ -1084,7 +1084,7 @@ mod tests {
     assert_eq!(when("20240615-230000", Some("20240615")), "?");
     assert_eq!(when("20240615-230000", Some("20240615-1")), "--:--");
     // The id reads as the start of its own span, which is what the line uses it
-    // for: it is the session's first photo, not a value aggregated over rows.
+    // for: it is the occasion's first photo, not a value aggregated over rows.
     assert_eq!(
       when("20240615-230000", Some("20240615-230000")),
       "23:00"
@@ -1092,10 +1092,10 @@ mod tests {
   }
 
   /// The span starts at the id, and the filenames start in the same column
-  /// whatever a session's categories or label happen to be.
+  /// whatever an occasion's categories or label happen to be.
   #[test]
   fn a_line_starts_at_its_id_and_lines_up_with_the_next() {
-    let session = |categories: &[&str]| Session {
+    let occasion = |categories: &[&str]| Occasion {
       id: "20240615-180000".into(),
       photos: 5,
       last: Some("20240615-184000".into()),
@@ -1112,11 +1112,11 @@ mod tests {
       ],
       name: None,
     };
-    let short = session(&["portrait"]);
+    let short = occasion(&["portrait"]);
     // `golden_hour` is in here on purpose: it is the longest id in the set now that
     // `architecture` is gone, and the width this test is about is the width the
     // longest category forces.
-    let long = session(&[
+    let long = occasion(&[
       "portrait",
       "occasion",
       "food",
@@ -1128,10 +1128,10 @@ mod tests {
       dominant(&long.categories, 4),
     );
     let width = a.chars().count().max(b.chars().count());
-    let line_a = session_line(&short, "", 0, &a, width);
-    let line_b = session_line(&long, "", 0, &b, width);
+    let line_a = occasion_line(&short, "", 0, &a, width);
+    let line_b = occasion_line(&long, "", 0, &b, width);
     // 18:00, the id's own clock — not 13:45, which is where the scanned print in
-    // the same session sits and which would read as a session starting before it
+    // the same occasion sits and which would read as an occasion starting before it
     // began.
     assert!(line_a.contains("18:00→18:40"), "{line_a}");
     assert_eq!(
@@ -1145,13 +1145,13 @@ mod tests {
     );
   }
 
-  /// A derived label prints plain, and a session nobody has named prints the
+  /// A derived label prints plain, and an occasion nobody has named prints the
   /// same number of columns with the label column empty: the filenames are what
   /// a reader lines up, and they have to land in one column whether or not the
   /// model had anything to say about the afternoon.
   #[test]
   fn a_label_prints_plain_and_pads_like_any_other() {
-    let named = Session {
+    let named = Occasion {
       id: "20240615-180000".into(),
       photos: 312,
       last: Some("20240615-211000".into()),
@@ -1160,7 +1160,7 @@ mod tests {
       name: Some("Sample wedding".into()),
     };
     assert_eq!(label(&named), "Sample wedding");
-    let untitled = Session {
+    let untitled = Occasion {
       name: None,
       ..named.clone()
     };
@@ -1170,8 +1170,8 @@ mod tests {
     // label as derived, because every label in the library is derived and a
     // column of markers would say nothing — see [`label`].
     let wide = "Sample wedding, 2024";
-    let named_line = session_line(&named, wide, 22, "occasion", 12);
-    let plain_line = session_line(&untitled, "", 22, "occasion", 12);
+    let named_line = occasion_line(&named, wide, 22, "occasion", 12);
+    let plain_line = occasion_line(&untitled, "", 22, "occasion", 12);
     assert_eq!(
       named_line.find("20240615-180000_a1b2c3d4"),
       plain_line.find("20240615-180000_a1b2c3d4"),
@@ -1302,14 +1302,14 @@ mod tests {
       .any(|s| *s == "/p/copied-plain.jpg"));
   }
 
-  /// `upsert` clears `occasion_id` — it just rewrote the `taken_at` the session is
+  /// `upsert` clears `occasion_id` — it just rewrote the `taken_at` the occasion is
   /// derived from — so a reprocessed photo loses its id and gets it back from the
   /// refresh at the end of the same run. Losing it is the point: the one thing
-  /// that must never happen is a row keeping the session of a timestamp it no
+  /// that must never happen is a row keeping the occasion of a timestamp it no
   /// longer has. A caption, which nothing can recompute, survives the same
   /// rewrite; see `upsert`.
   #[test]
-  fn a_reprocessed_photo_loses_its_session_and_wins_it_back() {
+  fn a_reprocessed_photo_loses_its_occasion_and_wins_it_back() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
     let cfg = Occasions::default();
     let b = base();
@@ -1322,7 +1322,7 @@ mod tests {
       id_of(&m, "/p/2.jpg").expect("grouped")
     };
 
-    // What a re-ask does: the whole row is written fresh, so the session id is
+    // What a re-ask does: the whole row is written fresh, so the occasion id is
     // not on it.
     let (s, t, ns) = shot("/p/2.jpg", b + 1200);
     m.upsert(&Record {
@@ -1336,7 +1336,7 @@ mod tests {
     assert_eq!(
       id_of(&m, "/p/2.jpg"),
       None,
-      "a fresh row cannot claim a session it was never grouped into"
+      "a fresh row cannot claim an occasion it was never grouped into"
     );
     assert_eq!(refresh(&m, &cfg).unwrap().changed, 1);
     assert_eq!(
@@ -1357,7 +1357,7 @@ mod tests {
     }
     let first = refresh(&m, &cfg).unwrap();
     assert_eq!(
-      (first.sessions, first.photos, first.changed),
+      (first.occasions, first.photos, first.changed),
       (1, 5, 5)
     );
     assert_eq!(first.offset, 5 * HOUR);
@@ -1370,7 +1370,7 @@ mod tests {
     // this runs at the end of every ingest.
     let second = refresh(&m, &cfg).unwrap();
     assert_eq!(
-      (second.sessions, second.photos, second.changed),
+      (second.occasions, second.photos, second.changed),
       (1, 5, 0)
     );
   }
@@ -1380,7 +1380,7 @@ mod tests {
   /// `min_photos` on the way, because a run only earns the threshold with the
   /// photos that are still in the library.
   #[test]
-  fn a_photo_dragged_out_of_the_library_leaves_its_session() {
+  fn a_photo_dragged_out_of_the_library_leaves_its_occasion() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
     let cfg = Occasions {
       gap_hours: 4.0,
@@ -1393,7 +1393,7 @@ mod tests {
       place(&m, &s, &t, ns, None);
     }
     let first = refresh(&m, &cfg).unwrap();
-    assert_eq!((first.sessions, first.photos), (1, 6));
+    assert_eq!((first.occasions, first.photos), (1, 6));
     let shared = id_of(&m, "/p/0.jpg");
     assert!(shared.is_some());
 
@@ -1405,11 +1405,11 @@ mod tests {
     )
     .unwrap();
     let after = refresh(&m, &cfg).unwrap();
-    assert_eq!((after.sessions, after.photos), (1, 5));
+    assert_eq!((after.occasions, after.photos), (1, 5));
     assert_eq!(
       id_of(&m, "/p/2.jpg"),
       None,
-      "a vetoed photo is not in anybody's session"
+      "a vetoed photo is not in anybody's occasion"
     );
     assert_eq!(id_of(&m, "/p/4.jpg"), shared);
 
@@ -1425,7 +1425,7 @@ mod tests {
       .unwrap();
     }
     let after = refresh(&m, &cfg).unwrap();
-    assert_eq!((after.sessions, after.photos), (0, 0));
+    assert_eq!((after.occasions, after.photos), (0, 0));
     assert_eq!(id_of(&m, "/p/0.jpg"), None);
   }
 
@@ -1454,7 +1454,7 @@ mod tests {
     })
     .unwrap();
     let r = refresh(&m, &cfg).unwrap();
-    assert_eq!((r.sessions, r.photos, r.changed), (0, 0, 0));
+    assert_eq!((r.occasions, r.photos, r.changed), (0, 0, 0));
     // The undated row is never read at all; the one whose `taken_at` is not a
     // timestamp is read and then set aside, id still NULL.
     let rows = m.occasion_rows().unwrap();
@@ -1464,7 +1464,7 @@ mod tests {
   }
 
   #[test]
-  fn a_listed_session_shows_its_span_categories_and_files() {
+  fn a_listed_occasion_shows_its_span_categories_and_files() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
     let cfg = Occasions::default();
     // A party that ran past midnight: 23:00 to 00:40.
@@ -1481,16 +1481,16 @@ mod tests {
     }
     refresh(&m, &cfg).unwrap();
 
-    let list = m.sessions(&page(), 0.5).unwrap();
-    assert_eq!(list.sessions.len(), 1);
-    let s = &list.sessions[0];
+    let list = m.occasions(&page(), 0.5).unwrap();
+    assert_eq!(list.occasions.len(), 1);
+    let s = &list.occasions[0];
     assert_eq!((s.id.as_str(), s.photos), ("20240615-230000", 5));
     assert_eq!(
       s.last.as_deref(),
       Some("20240616-002000"),
       "the span crosses midnight and says so, against an id on the day before"
     );
-    // The tally `stats` reads out of the answers, over this session's rows:
+    // The tally `stats` reads out of the answers, over this occasion's rows:
     // strongest first, ties broken by name so the line is stable, and `food` —
     // asked, and under the floor — absent.
     assert_eq!(
@@ -1510,35 +1510,38 @@ mod tests {
       Some("20240616-002000.jpg")
     );
     assert_eq!(
-      (list.placed, list.grouped, list.sessions_total),
+      (list.placed, list.grouped, list.occasions_total),
       (5, 5, 1)
     );
 
-    // `--since` filters sessions by the date their id names, and only the
+    // `--since` filters occasions by the date their id names, and only the
     // listing: the footer still describes the whole library, so a page that
     // filters everything out does not look like an empty library.
     assert_eq!(
-      m.sessions(&since("2024"), 0.5).unwrap().sessions.len(),
+      m.occasions(&since("2024"), 0.5).unwrap().occasions.len(),
       1
     );
     assert_eq!(
-      m.sessions(&since("20240615"), 0.5).unwrap().sessions.len(),
+      m.occasions(&since("20240615"), 0.5)
+        .unwrap()
+        .occasions
+        .len(),
       1
     );
-    let next_day = m.sessions(&since("20240616"), 0.5).unwrap();
-    assert!(next_day.sessions.is_empty());
+    let next_day = m.occasions(&since("20240616"), 0.5).unwrap();
+    assert!(next_day.occasions.is_empty());
     assert_eq!(
-      (next_day.placed, next_day.grouped, next_day.sessions_total),
+      (next_day.placed, next_day.grouped, next_day.occasions_total),
       (5, 5, 1)
     );
   }
 
   /// The span is measured on the clock the id is spelled on. `taken_at` mixes
   /// two clocks, and with the library's offset to the west the mtime family sits
-  /// *ahead* of the camera's, so a maximum taken across the whole session printed
+  /// *ahead* of the camera's, so a maximum taken across the whole occasion printed
   /// a forty-minute evening as a five-hour one.
   #[test]
-  fn a_mixed_clock_session_prints_the_span_of_its_own_clock() {
+  fn a_mixed_clock_occasion_prints_the_span_of_its_own_clock() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
     // 18:00–18:40 UTC off a camera five hours behind UTC, so the faces read
     // 13:00 to 13:40, plus one scanned print at 18:05 UTC whose only clock is
@@ -1555,8 +1558,8 @@ mod tests {
     let refresh = refresh(&m, &Occasions::default()).unwrap();
     assert_eq!(refresh.offset, -5 * HOUR);
 
-    let list = m.sessions(&page(), 0.5).unwrap();
-    let s = &list.sessions[0];
+    let list = m.occasions(&page(), 0.5).unwrap();
+    let s = &list.occasions[0];
     assert_eq!((s.id.as_str(), s.photos), ("20240615-130000", 6));
     assert_eq!(
       s.last.as_deref(),
@@ -1565,18 +1568,18 @@ mod tests {
        print's UTC name: {:?}",
       s.last
     );
-    // The print is still in the session and still named. It is only the span
+    // The print is still in the occasion and still named. It is only the span
     // that refuses to be measured across two clocks, never who belongs.
     assert!(s.names.iter().any(|n| n == "20240615-180500.jpg"));
   }
 
-  /// `since_filter` and `sessions` have to agree about the spelling of a date:
+  /// `since_filter` and `occasions` have to agree about the spelling of a date:
   /// the filter strips the punctuation a human types, the comparison runs against
   /// an id that keeps its `-`, and a value longer than the day used to sort after
-  /// every session on the day it named — matching nothing while looking like a
+  /// every occasion on the day it named — matching nothing while looking like a
   /// perfectly reasonable `--since`.
   #[test]
-  fn a_since_reaches_the_sessions_it_names() {
+  fn a_since_reaches_the_occasions_it_names() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
     let b = base();
     for i in 0..5 {
@@ -1595,7 +1598,7 @@ mod tests {
     ] {
       let filter = since_filter(raw).unwrap();
       assert_eq!(
-        m.sessions(&since(&filter), 0.5).unwrap().sessions.len(),
+        m.occasions(&since(&filter), 0.5).unwrap().occasions.len(),
         1,
         "{raw} names the afternoon of the 15th"
       );
@@ -1603,9 +1606,9 @@ mod tests {
     // The other side of the same comparison: the next day really is later.
     let filter = since_filter("2024-06-16").unwrap();
     assert!(m
-      .sessions(&since(&filter), 0.5)
+      .occasions(&since(&filter), 0.5)
       .unwrap()
-      .sessions
+      .occasions
       .is_empty());
   }
 
@@ -1615,7 +1618,7 @@ mod tests {
       ("2024", "2024"),
       ("202406", "202406"),
       ("2024-06-15", "20240615"),
-      // A time of day is dropped rather than turned into a prefix no session id
+      // A time of day is dropped rather than turned into a prefix no occasion id
       // can match: an id has a `-` in the ninth place, and `-` sorts before every
       // digit, so `20240615-180000 >= 202406151430` is false for every photo
       // ever taken.
@@ -1658,9 +1661,9 @@ mod tests {
 
   // --- naming ----------------------------------------------------------
 
-  /// A session of `photos` placed photos, named by its first, with `described`
-  /// of its captions written. Returns the session id.
-  fn session(
+  /// An occasion of `photos` placed photos, named by its first, with `described`
+  /// of its captions written. Returns the occasion id.
+  fn occasion(
     m: &Manifest,
     cfg: &Occasions,
     start: i64,
@@ -1683,7 +1686,7 @@ mod tests {
       if i < described {
         m.set_caption(
           &src,
-          &format!("Caption number {i} of this session."),
+          &format!("Caption number {i} of this occasion."),
           (i == 0).then_some("the old lighthouse"),
         )
         .unwrap();
@@ -1695,16 +1698,16 @@ mod tests {
       .iter()
       .find(|r| r.src_path == format!("/p/{start}-0.jpg"))
       .and_then(|r| r.occasion_id.clone())
-      .expect("the run is long enough to be a session")
+      .expect("the run is long enough to be an occasion")
   }
 
-  /// A session is in one of two states — it has a label, or it has not been named
+  /// An occasion is in one of two states — it has a label, or it has not been named
   /// yet — and the listing shows the first while the naming queue *is* the second.
-  /// They have to be read together: a session the listing prints with no label and
-  /// that the queue also leaves out is a session that stays nameless forever, and
+  /// They have to be read together: an occasion the listing prints with no label and
+  /// that the queue also leaves out is an occasion that stays nameless forever, and
   /// nothing else in the library would notice.
   #[test]
-  fn a_session_is_either_labelled_or_on_the_queue() {
+  fn a_occasion_is_either_labelled_or_on_the_queue() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
     let cfg = Occasions {
       gap_hours: 4.0,
@@ -1712,17 +1715,17 @@ mod tests {
       ..Default::default()
     };
     let b = base();
-    let named = session(&m, &cfg, b, 3, 3);
-    let middle = session(&m, &cfg, b + 10 * HOUR, 3, 3);
-    let bare = session(&m, &cfg, b + 20 * HOUR, 3, 0);
+    let named = occasion(&m, &cfg, b, 3, 3);
+    let middle = occasion(&m, &cfg, b + 10 * HOUR, 3, 3);
+    let bare = occasion(&m, &cfg, b + 20 * HOUR, 3, 0);
 
     m.set_name(&named, "Sample wedding").unwrap();
 
-    let list = m.sessions(&page(), 0.5).unwrap();
-    assert_eq!(list.sessions.len(), 3);
+    let list = m.occasions(&page(), 0.5).unwrap();
+    assert_eq!(list.occasions.len(), 3);
     let row = |id: &str| {
       list
-        .sessions
+        .occasions
         .iter()
         .find(|s| s.id == id)
         .expect("on the page")
@@ -1739,7 +1742,7 @@ mod tests {
       vec![middle.as_str(), bare.as_str()],
       "the afternoon that has a label is not on it"
     );
-    // And what a queued session already knows about itself, so the brief needs no
+    // And what a queued occasion already knows about itself, so the brief needs no
     // second read: the tally comes off the rows' answers and the count off the
     // rows themselves, exactly as the listing prints them.
     let first = queue.first().expect("the queue is not empty");
@@ -1750,16 +1753,16 @@ mod tests {
       "the categories ride along with the queue"
     );
 
-    // `--session` narrows the listing to one id. An id nothing has is simply no
+    // `--occasion` narrows the listing to one id. An id nothing has is simply no
     // rows, and the totals still describe the library.
-    let only = m.sessions(&one(&middle), 0.5).unwrap();
-    assert_eq!(only.sessions.len(), 1);
-    assert_eq!(only.sessions[0].id, middle);
-    assert_eq!(only.sessions_total, 3);
+    let only = m.occasions(&one(&middle), 0.5).unwrap();
+    assert_eq!(only.occasions.len(), 1);
+    assert_eq!(only.occasions[0].id, middle);
+    assert_eq!(only.occasions_total, 3);
     assert!(m
-      .sessions(&one("20010101-000000"), 0.5)
+      .occasions(&one("20010101-000000"), 0.5)
       .unwrap()
-      .sessions
+      .occasions
       .is_empty());
   }
 
@@ -1768,7 +1771,7 @@ mod tests {
   /// named; 400 of 4900 is a year of imports nobody has asked about yet, which is
   /// the difference an operator can act on.
   #[test]
-  fn counts_count_named_sessions_over_sessions() {
+  fn counts_count_named_occasions_over_occasions() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
     let cfg = Occasions {
       gap_hours: 4.0,
@@ -1776,16 +1779,16 @@ mod tests {
       ..Default::default()
     };
     let b = base();
-    let a = session(&m, &cfg, b, 3, 0);
-    let c = session(&m, &cfg, b + 10 * HOUR, 3, 0);
-    session(&m, &cfg, b + 20 * HOUR, 3, 0);
+    let a = occasion(&m, &cfg, b, 3, 0);
+    let c = occasion(&m, &cfg, b + 10 * HOUR, 3, 0);
+    occasion(&m, &cfg, b + 20 * HOUR, 3, 0);
     assert_eq!(
       (
         m.name_counts().unwrap().named,
-        m.name_counts().unwrap().sessions
+        m.name_counts().unwrap().occasions
       ),
       (0, 3),
-      "a library nobody has named still has three sessions to name"
+      "a library nobody has named still has three occasions to name"
     );
 
     m.set_name(&a, "birthday, indoors").unwrap();
@@ -1793,7 +1796,7 @@ mod tests {
     assert_eq!(
       (
         m.name_counts().unwrap().named,
-        m.name_counts().unwrap().sessions
+        m.name_counts().unwrap().occasions
       ),
       (2, 3)
     );
@@ -1803,7 +1806,7 @@ mod tests {
   /// making an id the label goes with it — and the afternoon, under whatever id it
   /// has now, goes back on the queue to be named again.
   ///
-  /// This is the case the old design kept an orphan row for: a session that gains an
+  /// This is the case the old design kept an orphan row for: an occasion that gains an
   /// earlier photo has a new id, and its label was the one value in this database
   /// nothing could recompute. That is what changed, so the answer flips — and what
   /// this test has to be right about is the *renaming* rather than the deleting. An
@@ -1811,7 +1814,7 @@ mod tests {
   /// comes back missing, or that keeps a name it can no longer be listed under, is
   /// not.
   #[test]
-  fn a_session_that_moves_its_id_moves_its_label_out_with_it() {
+  fn a_occasion_that_moves_its_id_moves_its_label_out_with_it() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
     let cfg = Occasions {
       gap_hours: 4.0,
@@ -1819,12 +1822,12 @@ mod tests {
       ..Default::default()
     };
     let b = base();
-    let id = session(&m, &cfg, b, 3, 0);
+    let id = occasion(&m, &cfg, b, 3, 0);
     m.set_name(&id, "coffee, before the walk").unwrap();
     assert_eq!(m.name_counts().unwrap().named, 1);
 
     // An earlier photo turns up an hour ahead of the first one — well inside
-    // `gap_hours`, so it is the same stretch of day with a new start, and a session
+    // `gap_hours`, so it is the same stretch of day with a new start, and an occasion
     // id *is* its first photo.
     let (s, t, ns) = shot("/p/earlier.jpg", b - HOUR);
     place(&m, &s, &t, ns, None);
@@ -1835,16 +1838,16 @@ mod tests {
        command that ran it can say so on the line it prints"
     );
 
-    let list = m.sessions(&page(), 0.5).unwrap();
-    assert_eq!(list.sessions.len(), 1, "one afternoon, not two");
-    let now = &list.sessions[0];
+    let list = m.occasions(&page(), 0.5).unwrap();
+    assert_eq!(list.occasions.len(), 1, "one afternoon, not two");
+    let now = &list.occasions[0];
     assert_eq!(now.id, t, "the id is the photo that starts it now");
     assert_eq!(now.photos, 4);
     assert_eq!(now.name, None);
     assert_eq!(
       m.name_counts().unwrap().named,
       0,
-      "the label at the old id went with it, so nothing counts a session no \
+      "the label at the old id went with it, so nothing counts an occasion no \
        listing can show"
     );
     // Which is exactly what puts the afternoon back in front of the pass: renamed
@@ -1879,17 +1882,17 @@ mod tests {
     assert_eq!(label_note(0, false), "");
     assert_eq!(
       label_note(1, true),
-      " · 1 session lost its label — a run with [occasions].name on re-derives them"
+      " · 1 occasion lost its label — a run with [occasions].name on re-derives them"
     );
     assert_eq!(
       label_note(3, false),
-      " · 3 sessions lost their labels — [occasions].name is off, so nothing re-derives them"
+      " · 3 occasions lost their labels — [occasions].name is off, so nothing re-derives them"
     );
   }
 
-  /// The pass fills gaps and nothing else. Two things can put a label on a session
+  /// The pass fills gaps and nothing else. Two things can put a label on an occasion
   /// — this pass, and a person with the `UPDATE` the design doc points at — and the
-  /// one rule that makes both safe is that a session with a label is not on the
+  /// one rule that makes both safe is that an occasion with a label is not on the
   /// queue. So an interrupted sweep resumes by itself, an ordinary run asks about
   /// nothing, and a word you typed outlasts every pass that follows.
   #[test]
@@ -1901,8 +1904,8 @@ mod tests {
       ..Default::default()
     };
     let b = base();
-    let a = session(&m, &cfg, b, 3, 3);
-    let c = session(&m, &cfg, b + 10 * HOUR, 3, 3);
+    let a = occasion(&m, &cfg, b, 3, 3);
+    let c = occasion(&m, &cfg, b + 10 * HOUR, 3, 3);
 
     let first = name(
       &m,
@@ -1916,11 +1919,11 @@ mod tests {
     );
     // Oldest first, so the name a test expects is the one the position earns.
     let row = |id: &str| {
-      m.sessions(&one(id), 0.5)
+      m.occasions(&one(id), 0.5)
         .unwrap()
-        .sessions
+        .occasions
         .first()
-        .expect("the session is listed")
+        .expect("the occasion is listed")
         .name
         .clone()
     };
@@ -1944,7 +1947,7 @@ mod tests {
       &m,
       &FakeWriter::new(|_, _| {
         unreachable!(
-          "a session with a label is not asked about again"
+          "an occasion with a label is not asked about again"
         )
       }),
       0.5,
@@ -1952,16 +1955,16 @@ mod tests {
     .unwrap();
     assert!(again.is_quiet());
     assert_eq!(
-      (m.name_counts().unwrap().named, m.name_counts().unwrap().sessions),
+      (m.name_counts().unwrap().named, m.name_counts().unwrap().occasions),
       (2, 2),
-      "two sessions, two labels, nothing added by the pass that asked nothing"
+      "two occasions, two labels, nothing added by the pass that asked nothing"
     );
     assert_eq!(row(&a).as_deref(), Some("Sample wedding"));
     assert_eq!(row(&c).as_deref(), Some("afternoon 1"));
   }
 
-  /// The whole pass, driven without a server: which session reaches the model, what
-  /// its brief is made of, and what a session that already has a label is left with.
+  /// The whole pass, driven without a server: which occasion reaches the model, what
+  /// its brief is made of, and what an occasion that already has a label is left with.
   #[test]
   fn a_label_is_built_from_the_photos_under_it() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
@@ -1971,13 +1974,13 @@ mod tests {
       ..Default::default()
     };
     let b = base();
-    let a = session(&m, &cfg, b, 3, 3);
-    let c = session(&m, &cfg, b + 10 * HOUR, 3, 0);
+    let a = occasion(&m, &cfg, b, 3, 3);
+    let c = occasion(&m, &cfg, b + 10 * HOUR, 3, 0);
     m.set_name(&c, "Sample family!").unwrap();
 
     let writer = FakeWriter::new(|_, prompt| {
       // The brief is the interesting input, so assert on it from in here: the
-      // categories, and the captions the session actually has.
+      // categories, and the captions the occasion actually has.
       let brief = prompt.instruction();
       assert!(brief.contains("occasion 3"), "{brief}");
       assert!(brief.contains("Caption number 0"), "{brief}");
@@ -1992,12 +1995,12 @@ mod tests {
     assert_eq!(
       writer.asked(),
       1,
-      "the session with a label never reached the model"
+      "the occasion with a label never reached the model"
     );
 
-    let after = m.sessions(&page(), 0.5).unwrap();
+    let after = m.occasions(&page(), 0.5).unwrap();
     let row =
-      |id: &str| after.sessions.iter().find(|s| s.id == id).unwrap();
+      |id: &str| after.occasions.iter().find(|s| s.id == id).unwrap();
     assert_eq!(
       row(&a).name.as_deref(),
       Some("birthday party, backyard")
@@ -2005,21 +2008,21 @@ mod tests {
     assert_eq!(
       row(&c).name.as_deref(),
       Some("Sample family!"),
-      "the session the pass skipped is exactly as it was left"
+      "the occasion the pass skipped is exactly as it was left"
     );
   }
 
-  /// A session nobody has described is still worth a guess, and the pass has to
+  /// An occasion nobody has described is still worth a guess, and the pass has to
   /// say that it made one out of nothing but categories.
   #[test]
-  fn a_session_with_no_captions_is_counted_as_a_thin_label() {
+  fn a_occasion_with_no_captions_is_counted_as_a_thin_label() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
     let cfg = Occasions {
       gap_hours: 4.0,
       min_photos: 3,
       ..Default::default()
     };
-    let bare = session(&m, &cfg, base(), 3, 0);
+    let bare = occasion(&m, &cfg, base(), 3, 0);
 
     let said = Mutex::new(Vec::<String>::new());
     let pass = name(
@@ -2033,11 +2036,11 @@ mod tests {
     .unwrap();
     assert_eq!((pass.named, pass.bare), (1, 1));
     assert_eq!(
-      m.sessions(&one(&bare), 0.5)
+      m.occasions(&one(&bare), 0.5)
         .unwrap()
-        .sessions
+        .occasions
         .first()
-        .expect("the session is listed")
+        .expect("the occasion is listed")
         .name
         .as_deref(),
       Some("family, indoors"),
@@ -2061,7 +2064,7 @@ mod tests {
 
   /// Eight failures and no successes is a dead endpoint, not eight bad afternoons
   /// — and the naming pass inherits that guard rather than grinding through a
-  /// library's worth of sessions one request at a time.
+  /// library's worth of occasions one request at a time.
   #[test]
   fn a_naming_pass_gives_up_when_nothing_works() {
     let m = Manifest::open(Path::new(":memory:")).unwrap();
@@ -2071,12 +2074,12 @@ mod tests {
       ..Default::default()
     };
     for day in 0..20 {
-      session(&m, &cfg, base() + day * 30 * HOUR, 3, 0);
+      occasion(&m, &cfg, base() + day * 30 * HOUR, 3, 0);
     }
     assert_eq!(
       m.unnamed(0.5).unwrap().len(),
       20,
-      "a library nobody has named is twenty sessions of work"
+      "a library nobody has named is twenty occasions of work"
     );
 
     let dead =
@@ -2107,7 +2110,7 @@ mod tests {
     );
 
     // The conjunction is what makes the guard safe: one failure among many
-    // successes is a session the model could not label, and the rest still get
+    // successes is an occasion the model could not label, and the rest still get
     // their names. And the queue is the same twenty, because a pass that wrote
     // nothing retired nothing.
     let pass = name(
@@ -2130,7 +2133,7 @@ mod tests {
     assert_eq!(
       m.name_counts().unwrap().named,
       19,
-      "and the next run has one session left, not twenty"
+      "and the next run has one occasion left, not twenty"
     );
   }
 
@@ -2160,7 +2163,7 @@ mod tests {
       Some("a beach day, ~10 people")
     );
     // Over the ceiling: refused, not trimmed. A stored label is kept — having one
-    // is what takes a session off the naming queue — so a cut like `a birthday
+    // is what takes an occasion off the naming queue — so a cut like `a birthday
     // party in the…` is a label no later run would ever revisit, while a refusal
     // is exactly what a later run fixes. `read_label` sends it back to the model
     // first, and `label_of` asks twice before it gets here.
@@ -2186,7 +2189,7 @@ mod tests {
       read_label("a birthday party, backyard, ~20 people").as_deref(),
       Ok("a birthday party, backyard, ~20 people")
     );
-    // Nothing usable, so the session keeps its NULL and the next run asks again.
+    // Nothing usable, so the occasion keeps its NULL and the next run asks again.
     assert_eq!(parse_label(""), None);
     assert_eq!(parse_label("   \n\n  "), None);
     let why = read_label("Sure!\nNAME:").unwrap_err();
@@ -2198,7 +2201,7 @@ mod tests {
   /// first line" exists for a model that ignored the format, and letting it also
   /// fire when the format was followed and answered nothing would save a preamble
   /// as an afternoon's name — which, because a label is what the queue filters on,
-  /// would retire the session from every later pass on top of mislabelling it.
+  /// would retire the occasion from every later pass on top of mislabelling it.
   #[test]
   fn an_empty_label_is_a_failure_rather_than_a_preamble() {
     assert_eq!(parse_label("Sure!\nNAME:"), None);
@@ -2228,11 +2231,11 @@ mod tests {
     assert_eq!(parse_label("NAME: no party, just dinner"), None);
   }
 
-  /// A session id typed from memory arrives with the punctuation of a date, and
+  /// An occasion id typed from memory arrives with the punctuation of a date, and
   /// an exact match has to be tolerant of it — `--since` accepts `2024-06-15`, so
-  /// `--session 2024-06-15 18:00` is the next thing anyone types.
+  /// `--occasion 2024-06-15 18:00` is the next thing anyone types.
   #[test]
-  fn a_session_id_is_spelled_the_way_the_grouper_spells_it() {
+  fn a_occasion_id_is_spelled_the_way_the_grouper_spells_it() {
     for typed in [
       "20240615-180000",
       "2024-06-15-180000",
@@ -2240,14 +2243,18 @@ mod tests {
       "20240615T180000",
       "  20240615_180000  ",
     ] {
-      assert_eq!(session_filter(typed), "20240615-180000", "{typed}");
+      assert_eq!(
+        occasion_filter(typed),
+        "20240615-180000",
+        "{typed}"
+      );
     }
-    // Not a stamp at all: quoted back as typed, so a "no session" error shows
+    // Not a stamp at all: quoted back as typed, so a "no occasion" error shows
     // the operator their own typo rather than a mangling of it.
-    assert_eq!(session_filter("last tuesday"), "last tuesday");
-    // A day with no time is not a session id either — it matches nothing, and
+    assert_eq!(occasion_filter("last tuesday"), "last tuesday");
+    // A day with no time is not an occasion id either — it matches nothing, and
     // the error should say so about the string that was typed.
-    assert_eq!(session_filter("2024-06-15"), "2024-06-15");
+    assert_eq!(occasion_filter("2024-06-15"), "2024-06-15");
   }
 
   /// The brief is the whole of what the model gets to work with, so it is worth
@@ -2255,11 +2262,11 @@ mod tests {
   /// an even sweep of the captions, and the landmark claims labelled as guesses.
   #[test]
   fn the_brief_says_when_how_many_and_what_was_seen() {
-    let text = SessionText {
+    let text = OccasionText {
       captions: (0..40).map(|i| format!("caption {i}")).collect(),
       landmarks: vec!["the old lighthouse".into(), "a pier".into()],
     };
-    let s = Session {
+    let s = Occasion {
       id: "20240615-180000".into(),
       photos: 312,
       last: Some("20240615-211000".into()),
@@ -2301,7 +2308,7 @@ mod tests {
     );
   }
 
-  /// A session that ran past midnight, spelled the way a person reads a time
+  /// An occasion that ran past midnight, spelled the way a person reads a time
   /// rather than the way a filename does.
   #[test]
   fn a_time_a_model_can_read_includes_the_day_it_ended_on() {
@@ -2354,9 +2361,9 @@ mod tests {
       .unwrap();
     m.set_caption("/l/2.jpg", "note 2", Some("a pier")).unwrap();
     refresh(&m, &cfg).unwrap();
-    let id = id_of(&m, "/l/0.jpg").expect("a session");
+    let id = id_of(&m, "/l/0.jpg").expect("an occasion");
 
-    let text = m.session_text(&id).unwrap();
+    let text = m.occasion_text(&id).unwrap();
     assert_eq!(text.captions.len(), 3);
     assert_eq!(
       text.landmarks,
@@ -2367,7 +2374,7 @@ mod tests {
 
   /// The sample has to cover the afternoon rather than its first ten minutes.
   #[test]
-  fn a_spread_covers_the_whole_session_and_never_repeats() {
+  fn a_spread_covers_the_whole_occasion_and_never_repeats() {
     let items: Vec<String> =
       (0..100).map(|i| i.to_string()).collect();
     let got = spread(&items, 12);

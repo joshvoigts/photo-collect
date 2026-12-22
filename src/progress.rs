@@ -51,7 +51,7 @@ pub(crate) fn elapsed(d: Duration) -> String {
 ///
 /// Owned by this module rather than spelled at each call site for the same reason the
 /// durations are: the two generation passes count different things — keepers,
-/// sessions — and a forecast they disagreed about would be read as one of them being
+/// occasions — and a forecast they disagreed about would be read as one of them being
 /// wrong.
 ///
 /// Both numbers come out of one mean over the work already done, which is why the

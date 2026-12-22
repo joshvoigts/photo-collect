@@ -107,7 +107,7 @@ Carried unchanged, including its reasoning, from the two-doors plan. Second `Rec
 
 ## Step 8 — `pipeline.rs` becomes what it already is, and the docs
 
-- **The split.** `reclassify`, `describe_keepers`, `name_sessions`, `settle_occasions`, `stamp_clusters` and the caption policy leave `pipeline.rs`; each already has its own little struct and its own argument about ordering. Keep `ingest(cfg, opts, judge, writer)` as the seam the tests and `rebuild` build libraries through, and keep the ordering argument — it is the content of the file and it belongs in a comment above the calls, not spread across six `///` blocks.
+- **The split.** `reclassify`, `describe_keepers`, `name_occasions`, `settle_occasions`, `stamp_clusters` and the caption policy leave `pipeline.rs`; each already has its own little struct and its own argument about ordering. Keep `ingest(cfg, opts, judge, writer)` as the seam the tests and `rebuild` build libraries through, and keep the ordering argument — it is the content of the file and it belongs in a comment above the calls, not spread across six `///` blocks.
 - **The formatters.** `Summary` has eight of them and `main.rs` is 735 lines of presentation. One `kv` helper, one formatter per report, and the in-progress line reads off the same table.
 - **The docs.** `plan-v1` … `plan-v5` describe states the code no longer has and sit beside `design.md`, which already is the decision record. They go to history. `design.md` gains the two tables above and loses the prose they replace; README's flag-by-flag explanations lose the second paragraph each.
 
