@@ -4,6 +4,8 @@ Retired records of each phase the tool has been through. They are not specs and 
 
 They are kept rather than deleted because they are where a decision's *history* lives — the argument that was had, the option that was rejected, the thing that was tried and undone. `design.md` carries the current justification; these carry how we got it. Some of them are partly superseded and the table says which parts, so a stale suggestion in a record is not read as an open idea.
 
+Current occasion storage is in the SQLite manifest: `photos.occasion_id` holds each photo's group, and `occasion_names(occasion_id, name)` holds its optional label. References to `occasions.tsv` in the retired plans describe earlier storage, not the current schema.
+
 ## The number is a citation, not a version
 
 `v1` … `v6` are the citation namespace this crate's comments use. About fifteen of them read `v3 step 6` or `v4 step 3` — the "cite by name, not line number" rule working — so the numbers stay, and this table is what resolves them.
