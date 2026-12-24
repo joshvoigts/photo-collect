@@ -1,25 +1,6 @@
-//! v4 step 3: the library in a box.
+//! End-to-end scenario: ingest, correct the folders, and rebuild the manifest.
 //!
-//! The plan these five steps come from is `docs/archive/plan-v4.md`, now retired; a bare
-//! "step N" anywhere in this file is one of that plan's five, not a v3 one.
-//!
-//! Every other test in this crate changes one thing and asks what moved. These drive
-//! a whole library the way an operator does — ingest a mixed tree, correct the tool
-//! three times in a file manager, ingest again, report, lose the manifest,
-//! `rebuild` — and ask whether the library that comes back is the library that was
-//! lost.
-//!
-//! It is the net step 4 falls into. That step moves 2.1k lines out of `pipeline.rs`
-//! on the promise that nothing a run does changes, and the only proof of a promise
-//! like that is a test which does not care how the work is organised: this one
-//! touches the source tree, the two output folders and the manifest file, and judges
-//! a run by what ends up where.
-//!
-//! Two seams carry it, both from step 1: a fake judge whose verdicts come from a
-//! table keyed by filename, and a fake writer whose caption names the photo it was
-//! shown. So a scenario here reads as a list of photos and what happened to them, and
-//! the claim that matters most — *nothing was asked that did not need asking* — is a
-//! count rather than an absence of evidence.
+//! The fake judge and writer keep this test independent of a model server.
 
 use super::*;
 use crate::model::FakeWriter;
@@ -32,18 +13,7 @@ const FLOOR: u32 = 64;
 /// A web-sized copy: the thing the floor exists to throw out.
 const THUMB: u32 = 40;
 
-/// Every photo in the box.
-///
-/// One list rather than ten assertions scattered through the scenario, because the
-/// same roster answers three different questions: where each photo landed, which of
-/// them a rebuild brought back, and how many of them any run ever asked about.
-///
-/// The names of the two copies are load-bearing. A worker takes its next file with
-/// `Vec::pop`, so a run works through the walk *backwards* and the first photo of a
-/// cluster to be processed is the one that becomes its keeper — so `portrait.jpg` has
-/// to sort after both of them (`-` is below `.`) to be the one standing in `final/`.
-/// Asserted by `shelves` below rather than trusted, because the ordering rule is an
-/// accident of the queue's type rather than anything a reader would predict.
+/// Fixture roster; `portrait.jpg` sorts last so queue reversal makes it the keeper.
 const PHOTOS: [&str; 10] = [
   "blur.jpg",
   "dodgy.jpg",
@@ -57,34 +27,7 @@ const PHOTOS: [&str; 10] = [
   "wobbly.jpg",
 ];
 
-/// The library: one photo of every kind a source tree actually holds.
-///
-/// Each member is here for a rule the box has to survive:
-///
-/// - `sunset.jpg`, `portrait.jpg` — keepers, and the two the caption pass describes.
-/// - `wobbly.jpg` — inside the band, so out on a wobble rather than on an objection,
-///   and the reason `exclude/` holds two kinds of no. The rescue a hand makes.
-/// - `blur.jpg`, `receipt.jpg` — the model's exclusions, one of which a hand
-///   rescues: the pair a moved criteria has to tell apart and get right.
-/// - `thumb.jpg` — under the size floor, so excluded by rule before a request for it
-///   is ever built.
-/// - `portrait-copy.jpg` — byte-identical to a keeper: what the content hash answers
-///   for, and the cheap half of dedup.
-/// - `portrait-reexport.jpg` — the same picture in a different file, so only the
-///   perceptual hash can answer for it. `dup_near`, and the reason a keeper carries a
-///   list of names inside its own JPEG: a photo with no file of its own is remembered
-///   entirely by the keeper standing in for it.
-/// - `scan.cr2` — a RAW in a build without the `raw` feature, which is the
-///   default build. It is refused before its bytes are read and recorded
-///   `unsupported`, which makes it the one row in the box that is a claim about
-///   *this binary* rather than about the photo. Like `dodgy.jpg` it owns no file, so
-///   a rebuild has nothing to read it back from and the row is simply gone — and like
-///   `dodgy.jpg` the next `ingest` makes it again, off one `stat` here rather than a
-///   model call there. Compile `raw` in and the same fixture is an ordinary `error`,
-///   so every expectation below reads the feature instead of assuming either answer.
-/// - `dodgy.jpg` — refused by the model, so it is in neither folder and owns no
-///   file at all. Its row is the only thing that says it was ever looked at, which
-///   is what the `errors/` folder used to be for.
+/// End-to-end fixture covering keepers, hand moves, duplicates, RAW, and size-floor cases.
 struct Library {
   sc: Scenario,
   cfg: Config,
@@ -106,29 +49,14 @@ impl Library {
 
     let mut cfg = sc.config();
     cfg.output.min_long_side = FLOOR;
-    // The box needs an occasion to exist for the naming test at the end, and an
-    // occasion needs two placed photos, which the default threshold of five forbids
-    // in a fixture this size.
+    // Allow the two-keeper fixture to form an occasion.
     cfg.occasions.min_photos = 2;
-    // One source that is not mounted, because that is the ordinary state of a
-    // library on a machine that also has a NAS: it costs a run a warning and a
-    // count, and it must cost it nothing else — including the rebuild below,
-    // which reads the two folders and no third thing.
+    // Include an unavailable source to verify it does not block reconciliation.
     cfg.paths.sources.push(sc.fx.s.with_file_name("asleep"));
     Self { sc, cfg }
   }
 
-  /// A caption naming the photo it was shown, off that photo's own pixels.
-  ///
-  /// Naming it is the point: a caption pass that mixed two files up would still leave
-  /// a plausible sentence somewhere, and only a caption that says which photo it
-  /// describes proves the merge went into the right packet. Two files holding the same
-  /// photo get the same sentence, because that is the only answer a writer with no
-  /// provenance to read can honestly give.
-  ///
-  /// One keeper claims a recognisable place, so the one column a rebuild cannot
-  /// recover has a value to lose; the rest answer with the prompt's `none`, which is a
-  /// decline and so never reaches that column.
+  /// Return a writer whose captions identify the source photo and one landmark claim.
   fn caption(
     &self,
   ) -> FakeWriter<
@@ -160,15 +88,7 @@ impl Library {
     self.sc.judged(&self.cfg, opts, writer)
   }
 
-  /// One run with the caption pass on.
-  ///
-  /// That is a config key and not a flag, so the key is set for the run and taken
-  /// back after it: every other run in the box has no writer in the room, and
-  /// `[describe].enabled` with nobody to ask is refused — correctly, since the
-  /// alternative is a run that stored no captions and said nothing about it. The box
-  /// is a script of an operator's evening, and an operator does not leave a
-  /// thirty-thousand-photo generation pass on for a run that only meant to settle
-  /// three folder drags.
+  /// Run once with captioning enabled, then restore the fixture config.
   fn captioned(
     &mut self,
     writer: Option<&dyn Writer>,
@@ -189,8 +109,6 @@ impl Library {
         dry_run: true,
         ..Default::default()
       },
-      // A report names nothing: it writes no rows, so it has no occasions to label
-      // and nobody to ask about them.
       None,
     )
     .unwrap()
@@ -427,57 +345,19 @@ impl Library {
   }
 }
 
-/// The columns that are facts about a *source file* rather than about a photo.
-///
-/// A row with no JPEG of its own is recovered from exactly one thing: the `dup=` line
-/// on the keeper that stands for it, which names a content hash and a distance and
-/// nothing else. So the four facts about the source itself — its size, its mtime, the
-/// format it was read as, and the perceptual hash, which is measured off pixels and so
-/// lives in a file or nowhere — are gone with it. That is the list `drift` forgives,
-/// and `a_library_survives_losing_its_manifest` pays the whole of it back on the run
-/// after the rebuild rather than leaving the leniency resting on a sentence in the
-/// README.
+/// Source-only facts unavailable to file-less duplicate rows.
 const FILE_FACTS: [&str; 4] = ["size", "mtime", "phash", "format"];
 
-/// Every column that came back different, one line each as
-/// `photo · column · was → is`.
+/// Return unexplained column changes as `photo · column · was → is`.
 ///
-/// Written out as text rather than compared row-by-row so the expectation reads as
-/// the list of things a rebuild does not recover — which is the claim this test is
-/// really making, and the one README states in prose. A drift the format does not
-/// predict fails by printing itself.
-///
-/// **A row with a JPEG of its own has to come back exactly**, and that is most of the
-/// library: the packet in the file carries its hashes, its capture time, the size and
-/// mtime of the source it came out of, and the sentence somebody paid for. A row like
-/// that coming back different is a bug — in the pass that rewrote the file without
-/// saying so, or in the reader that recovered it.
-///
-/// **A row with no JPEG of its own comes back with only what spoke for it**: the
-/// keeper standing in for a duplicate. A `dup=` line has never read the source it
-/// names, so the four facts about a source in [`FILE_FACTS`] are gone with it. The
-/// loss is a read rather than a judgement — the next ingest re-meets the source,
-/// re-derives all four for the cost of one decode, and files the photo against the row
-/// already waiting for it — and it is only ever forgiven in that direction: a missing
-/// value where a file had one. A rebuild that *changed* one of them, or lost one its
-/// own JPEG claimed, prints here like any other bug.
-///
-/// **A row that owns no file at all is allowed to be gone entirely, and two are.**
-/// `unsupported` is a claim about this binary — what it cannot decode — and `error` is
-/// a claim that nobody answered, and neither ever wrote a JPEG for a recovery to read.
-/// Nothing is lost with them, because both re-derive by running again: the next
-/// `ingest` writes an `unsupported` row off one `stat`, and re-asks about a photo that
-/// failed, which *is* the free retry. `a_library_survives_losing_its_manifest` asserts
-/// both gaps exist, then shows the run that fills them.
+/// File-backed rows must round-trip exactly. File-less duplicates may lose
+/// [`FILE_FACTS`]; error and unsupported rows may disappear for later ingest retries.
 fn drift(
   before: &[(String, Option<Vec<(&'static str, String)>>)],
   after: &[(String, Option<Vec<(&'static str, String)>>)],
 ) -> Vec<String> {
   let mut out = Vec::new();
   for (name, was) in before {
-    // `before` is the library as it stood, so every photo in it has a row. One
-    // without is the fixture's problem rather than the rebuild's, and blaming
-    // the rebuild for it would send a reader to the wrong half of the test.
     let Some(was) = was else {
       panic!("{name} had no row to begin with, so nothing here can be drift");
     };
@@ -485,14 +365,7 @@ fn drift(
       after.iter().find(|(n, _)| n == name).unwrap_or_else(|| {
         panic!("{name} is not in the listing at all")
       });
-    // Two rows are allowed to be gone, and both for the same reason: a status that
-    // names no folder owns no JPEG, so nothing in the library describes it and a
-    // recovery reading only JPEGs has nothing to read. `error` is the photo the model
-    // refused; `unsupported` is a claim about the *binary*, and only in the builds
-    // that cannot decode the file. Neither is a decision anybody made, and the next
-    // `ingest` of a mounted tree makes the row again — for an `unsupported`, off one
-    // `stat`; for an `error`, by asking again, which is the free retry. Any other row
-    // that comes back missing is the loss this test exists to catch, and says so here.
+    // Only file-less error and unsupported rows may disappear; ingest retries them.
     let Some(now) = now else {
       let missing = cell(was, "status", name);
       assert!(
@@ -768,23 +641,13 @@ fn a_library_survives_losing_its_manifest() {
     Some("exclude")
   );
 
-  // An occasion name: the one value in this database that used to be unrecoverable,
-  // and the one a rebuild therefore used to lose. It is a cache entry now — derived
-  // from the categories and the captions, both of which come back out of the JPEGs —
-  // so `[occasions].name` goes on here, between the run and the loss, and the
-  // recovery is expected to name the library with no manifest to have held a label
-  // and nobody in the loop to type one.
+  // Enable naming so recovery can be checked for a derived occasion label.
   lib.cfg.occasions.name = true;
   let occasion = lib.only_occasion();
 
   // ── The read: folders, rows and packets in agreement. ───────────────────
   //
-  // And this is the same read step 4 made one: `rebuild --dry-run` reports what the
-  // cheap pass and the packets say, and an ordinary `ingest` reconciles the same way
-  // before it queues a photo. `a_dry_run_and_a_run_report_the_same_drift` is the run
-  // twice over; what is asserted here is that after a run settled the three drags
-  // there is nothing left to report, and that the sweep read the files rather than
-  // skipping past them.
+  // A settled run should leave no folder or packet drift.
   let report = lib.report();
   assert!(
     report.is_settled(),
@@ -810,27 +673,12 @@ fn a_library_survives_losing_its_manifest() {
       rebuilt.unresolved().len(),
       rebuilt.unnamed
     ),
-    // Three keepers because the veto moved `portrait.jpg` out of `final/`. No
-    // failure count at all: a rebuild reads the two folders, and a failure owns no
-    // file, so the photo the model refused is simply not in what comes back — which
-    // is the free retry, not a hole. The RAW is the same story in exactly the builds
-    // that cannot decode one; with the feature it is an ordinary error row too.
-    //
-    // And nothing left to fix, which is a different claim from the six orphan findings
-    // this pass *started* from: with the manifest gone, every file in the library was a
-    // photo no row stood behind, and a recovery that reported each one as a finding
-    // after writing its row would print six lines to say it had done its job.
+    // File-less failures and unsupported rows are not recovered.
     (3, 3, 2, 0, 0),
     "{}",
     rebuilt.line()
   );
-  // Two claims, and only a test that asks them apart can hold both: the afternoon
-  // comes back, because an occasion is a function of `taken_at` and every stamped file
-  // carries one; and it comes back *named*, because a label is derived from the
-  // categories and the caption under it, both of which travelled inside the same
-  // JPEGs. Asking for the name alone cannot tell a lost grouping from an unnamed one
-  // — which is how a rebuild that lost the grouping entirely used to pass a test
-  // about losing a label.
+  // Recovery must restore both the occasion grouping and its derived label.
   let grouped = lib.occasion(&occasion).expect(
     "the rebuild re-grouped the afternoon out of the capture times in its own files",
   );
@@ -850,10 +698,7 @@ fn a_library_survives_losing_its_manifest() {
     "one afternoon in the library, one request about it, and nobody asked to type it"
   );
 
-  // The whole claim, column by column. The one rule that decides what may differ
-  // lives in `drift` — a row with a JPEG of its own comes back exactly — so what is
-  // left to assert here is nothing at all, and any difference the format cannot
-  // account for has to print itself.
+  // Compare every recovered column through the drift rules.
   let after = lib.columns();
   assert_eq!(
     drift(&before, &after),
@@ -861,9 +706,7 @@ fn a_library_survives_losing_its_manifest() {
     "the rebuilt library is the library that was lost"
   );
 
-  // …and the things `drift` forgave were really forgivable, or the claim above
-  // is vacuous. These two rows have no JPEG of their own: they speak for their
-  // keeper's list, and neither the list nor the keeper ever read a source file.
+  // Verify the allowed source-fact loss on file-less duplicates.
   for name in ["portrait-copy.jpg", "portrait-reexport.jpg"] {
     let r = lib.sc.row(name);
     assert_eq!(
@@ -873,12 +716,7 @@ fn a_library_survives_losing_its_manifest() {
        the run below exists to pay for"
     );
   }
-  // …and two rows are not merely ignorant but gone: the refused photo, and the RAW
-  // in exactly the builds that could not read it. That is the absence `drift` was
-  // told to allow, and the one thing a rebuild may lose outright — neither owns a
-  // file, so nothing in the library describes either one, and both are claims that
-  // re-derive by running again rather than decisions anybody made. Compile `raw` in
-  // and the RAW is an error like any other, so the same rule reaches it.
+  // File-less failures and unsupported rows stay absent until ingest retries them.
   let gone_after_rebuild = |name: &str| -> bool {
     let path = lib.sc.fx.s.join(name).to_string_lossy().into_owned();
     Manifest::open(&lib.sc.fx.db)
@@ -967,13 +805,7 @@ fn a_library_survives_losing_its_manifest() {
      pay twice for the same label"
   );
 
-  // The landmark is the loss README names and `Record` cannot show: it is not a
-  // column a row fetch returns, so it is asserted where the count lives.
-  //
-  // One described keeper rather than three, which is the fixture and not a loss: of
-  // the three photos `final/` holds now only `sunset.jpg` was ever captioned, and
-  // `wobbly.jpg` and `receipt.jpg` — rescued by hand two minutes ago — are what the
-  // next run with `[describe].enabled` writes.
+  // Only the captioned keeper retains alt text; the landmark was never recoverable.
   assert_eq!(
     lib.captions(),
     (3, 1, 0),
@@ -981,12 +813,7 @@ fn a_library_survives_losing_its_manifest() {
      place a claim went down with the database it only ever lived in"
   );
 
-  // And the one reason no decision column spells: the size floor's. It used to come
-  // back out of `decisions.tsv`, by matching this row's key to a line beside the
-  // folder. Now the JPEG's own packet says what was measured, and the recovery re-says
-  // the sentence the run wrote. `every_identity_form_keys_one_photo_the_same_two_ways`
-  // in `rebuild.rs` is the case where the two numbers provably differ — a source
-  // resized on the way out — and this is the ordinary one.
+  // Packet dimensions preserve the size-floor reason through recovery.
   assert_eq!(
     lib.sc.row("thumb.jpg").error.as_deref(),
     Some("too small: 40x40"),
@@ -1142,11 +969,7 @@ fn a_wobble_is_an_answer_and_nobody_asks_again() {
     "and the row can still prove it: re-running the stored probabilities is now \
      the only way anything reads which answer put a photo out"
   );
-  // …and so does the JPEG. Step 1's claim is that an unsure photo carries its own
-  // record, and `exclude/` is the appeal path: the file a person is holding has to
-  // be able to say why it is out, or the drag back into `final/` is a guess. The
-  // keeper-side half of this is `a_placed_jpeg_carries_the_provenance_the_row_claims`;
-  // this is the half where losing it actually costs something.
+  // Stored probabilities must also be embedded in the exclusion JPEG.
   assert_eq!(
     packet(&lib, "wobbly.jpg").answers.as_deref(),
     row.answers.as_deref(),
@@ -1207,14 +1030,7 @@ fn a_third_frame_moves_the_size_the_keeper_quotes() {
   );
 }
 
-/// Every row that claims a JPEG whose `out_bytes` is not the size of that file.
-///
-/// The rule in one line, and the reason four statements exist to keep it: the encoder
-/// writes `out_bytes`, and the cluster names, the caption and the retitle after a source
-/// moved each go on rewriting the finished file. It is asserted against the disk rather
-/// than across a rebuild because those passes share a file — the caption sizes whatever
-/// it just rewrote, so it repairs a number the cluster left behind, and a before/after
-/// comparison alone never notices the pass that ran first.
+/// List rows whose recorded output size differs from disk; missing files are ignored.
 fn stale_sizes(db: &Path) -> Vec<String> {
   let m = Manifest::open(db).unwrap();
   m.outputs()
@@ -1296,17 +1112,7 @@ fn a_renamed_source_retitles_its_keeper_and_its_size() {
   );
 }
 
-/// Two keepers that trade places on the source drive — the one move the cascade
-/// used to be unable to prove, because rule 2 believes a move only when the path the
-/// row left is *gone*, and here each old path is holding the other photo. Filing
-/// either as the duplicate of the other deletes both JPEGs and leaves `final/` empty
-/// above two terminal rows no later run ever looks at, which is what this scenario
-/// measured before the pair move existed.
-///
-/// Now the pair is proved and taken: both rows follow their own bytes, both JPEGs
-/// stay exactly where they are, and nothing is asked. That is the answer this tool
-/// owes a source tree it never touches — the repair happens in the manifest, and a
-/// person who moved those two files on purpose is not then asked to move them back.
+/// Exchanged sources keep their rows and outputs without model requests.
 #[test]
 fn two_sources_that_trade_places_follow_their_own_bytes() {
   let mut sc = Scenario::tagged("swap");
@@ -1623,38 +1429,13 @@ fn a_row_outside_the_scanned_roots_is_not_traded_in() {
     .is_some_and(|p| Path::new(p).exists()));
 }
 
-/// Step 4: one reader of the library, at two costs, reporting the same thing.
-///
-/// `rebuild --dry-run` opens every JPEG and reports; `ingest` stats the rows, opens
-/// only the files whose name no row claims, and applies. Two costs, not two opinions —
-/// and "three readings of the same packet block with three vocabularies for what
-/// disagreed" is the thing this step deletes, so it is asserted rather than trusted:
-///
-/// - Every finding the report makes that is not about a packet's contents is one the
-///   run sees too. A report naming a gesture no run will act on sends somebody to a
-///   file manager for nothing.
-/// - Every finding the run has is one the report made. A run quietly settling what the
-///   report never mentioned is a report that hides a gesture — and after it, a hide
-///   nobody can explain.
-/// - What the report has and the run does not is exactly the half a packet has to
-///   answer for itself: a file that disagrees with its row, a file with no packet, a
-///   file that would not open. The cheap pass does not read the files its rows already
-///   account for, so it has no opinion about them — a price, not a disagreement.
-///
-/// The drift is the whole set a folder can produce, chosen so no bullet here is
-/// vacuous: three drags, a hide that renumbers the name, a JPEG gone, a foreign photo
-/// put in by hand, and one photo whose packet lies about its bytes while its name goes
-/// on matching its row — the one claim a filename cannot make, and so the one finding
-/// the cheap pass cannot see at all.
+/// Ingest and rebuild report the same folder findings with different read costs.
 #[test]
 fn one_reader_reports_the_same_drift_at_both_costs() {
   let lib = Library::new();
   lib.run(OFF, None).unwrap();
 
-  // One photo whose packet claims bytes that are not its own: the one claim a name can
-  // never make, and the only finding here the cheap pass cannot see at all, because
-  // its file goes on standing under exactly the name its row claims. Rewritten first,
-  // since the drag below is what moves it out from under the path the row names.
+  // Give one kept-name packet a contradictory source hash.
   let lied = PathBuf::from(
     lib.sc.row("receipt.jpg").out_path.expect("a JPEG"),
   );
@@ -1673,9 +1454,7 @@ fn one_reader_reports_the_same_drift_at_both_costs() {
     lib.sc.row("blur.jpg").out_path.expect("a JPEG"),
   )
   .unwrap();
-  // Somebody else's photo, under a name of ours: a file the folders hold and no row
-  // stands behind, with nothing inside it saying otherwise. The one drift here a
-  // cheap pass has to open a packet for — which is why it sees it too.
+  // Add an output JPEG with no manifest row.
   make_jpeg(
     &lib
       .cfg

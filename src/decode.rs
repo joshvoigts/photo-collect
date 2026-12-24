@@ -1,6 +1,6 @@
-// `anyhow!` itself is only used by the two optional decoders, so it is imported
-// inside each of them rather than here: a build with neither feature would
-// otherwise fail on an unused import.
+//! Decode photos, apply orientation, and resize them.
+//!
+//! See [the decoder notes](../docs/internals.md#decode).
 use anyhow::{bail, Context, Result};
 use image::{
   imageops::{self, FilterType},
@@ -23,15 +23,7 @@ pub enum Format {
 }
 
 impl Format {
-  /// Every format, in the order the type declares them.
-  ///
-  /// The one list [`as_str`] and [`parse`] read, on the model of
-  /// [`crate::manifest::Status::ALL`]: the two are one table seen from either
-  /// side, and a name spelled twice is a name that quietly stops round-tripping
-  /// the day a sixth format joins one arm and not the other.
-  ///
-  /// [`as_str`]: Format::as_str
-  /// [`parse`]: Format::parse
+  /// All known formats.
   pub const ALL: [Format; 5] = [
     Format::Jpeg,
     Format::Png,
@@ -50,28 +42,12 @@ impl Format {
     }
   }
 
-  /// The inverse of [`Format::as_str`], for reading a row's `format` column
-  /// back. A name this build has no variant for is simply `None`, which is
-  /// what the caller wants to be told.
-  ///
-  /// An inherent `-> Option` rather than the [`std::str::FromStr`] `Status`
-  /// carries, and the difference is what a stranger does with it: an unreadable
-  /// `status` is a finding the tool reports and refuses to guess past, and a
-  /// `format` this build has no name for is only a question with no answer.
-  /// `Format::ALL` makes the two agree without making them the same shape.
+  /// Parse a stored format name.
   pub fn parse(text: &str) -> Option<Format> {
     Format::ALL.into_iter().find(|f| f.as_str() == text)
   }
 
-  /// The cargo feature that compiles this format's decoder in, and `None` for
-  /// the formats that are always in.
-  ///
-  /// Read together with [`Format::supported`], which is the same fact from the
-  /// other end and one direction only: `None` means always decodable, `Some`
-  /// means the decoder *can* be left out — and whether this build left it out is
-  /// what `supported()` answers. What must not happen is a format that names no
-  /// feature ever being the one a build is missing, because that is the case
-  /// [`decode`]'s catch-all has no honest message for, and it asserts this holds.
+  /// Optional feature required by this format, if any.
   pub fn feature(self) -> Option<&'static str> {
     match self {
       Format::Heic => Some("heic"),
@@ -80,16 +56,7 @@ impl Format {
     }
   }
 
-  /// Whether *this binary* can decode this format.
-  ///
-  /// A fact about the build rather than about a photo, and the one place the
-  /// two optional decoders are asked. [`decode`] refuses exactly what this
-  /// refuses; the queue asks it before reading a file it is about to skip and
-  /// records the photo as `unsupported`; and a later run retries such a row
-  /// when this answers yes — which is the only way that answer ever changes,
-  /// since it is the binary that moved, not the library. The two `cfg!`s here
-  /// are the two gated arms of [`decode`], which is what lets that match treat
-  /// its own leftover case as unreachable.
+  /// Whether this build includes the decoder.
   pub fn supported(self) -> bool {
     match self {
       Format::Jpeg | Format::Png | Format::Tiff => true,
@@ -113,11 +80,7 @@ pub fn format_for_ext(path: &Path) -> Option<Format> {
     "png" => Some(Format::Png),
     "tif" | "tiff" => Some(Format::Tiff),
     "heic" | "heif" => Some(Format::Heic),
-    // Every RAW extension the optional decoder reads, from the camera makers
-    // whose bodies people actually point at a photo library with. Long on
-    // purpose: a photo this build cannot decode is still a photo, recorded
-    // `unsupported`, which beats the walk calling it junk and nobody ever
-    // saying so.
+    // Recognize RAW files even when this build cannot decode them.
     "cr2" | "cr3" | "crw" | "nef" | "nrw" | "dng" | "arw" | "arq"
     | "srf" | "sr2" | "raf" | "orf" | "rw2" | "pef" | "dcr"
     | "kdc" | "mos" | "mef" | "mrw" | "srw" | "iiq" | "erf"
@@ -126,13 +89,12 @@ pub fn format_for_ext(path: &Path) -> Option<Format> {
   }
 }
 
-/// A decoded, oriented, resized image plus whatever EXIF date we found.
+/// Decoded image and available capture metadata.
 pub struct Decoded {
   pub image: RgbImage,
-  /// The original's dimensions, after orientation and before the resize, so a
-  /// size floor judges the photo that was taken rather than the copy we make.
+  /// Original dimensions after orientation, before resizing.
   pub size: (u32, u32),
-  /// Raw EXIF `DateTimeOriginal`/`DateTime` value, e.g. "2024:07:14 14:30:22".
+  /// Raw EXIF capture date, if present.
   pub exif_date: Option<String>,
 }
 
@@ -143,9 +105,7 @@ pub fn decode(
   bytes: &[u8],
   long_side: u32,
 ) -> Result<Decoded> {
-  // An empty file is not a photo whatever its extension says — the shape an
-  // interrupted copy or a lost write leaves behind — and saying so beats letting
-  // the decoder answer "the image format could not be determined" about zero bytes.
+  // Report empty or interrupted copies directly.
   if bytes.is_empty() {
     bail!("empty file (0 bytes)");
   }
@@ -159,22 +119,7 @@ pub fn decode(
     Format::Heic => decode_heic(bytes)?,
     #[cfg(feature = "raw")]
     Format::Raw => decode_raw(bytes)?,
-    // The formats whose decoder is not in this build. `Format::supported`
-    // asks the same two `cfg!`s and the queue asks it before it reads a file,
-    // so this is the answer for a caller that did not bother to ask.
-    //
-    // The allow is for the one build where nothing reaches it — both optional
-    // decoders compiled in — and it is kept rather than replaced by a second
-    // `cfg` on this arm so that the arm exists in every build at all. A build
-    // that grows a third gated decoder needs no new case here, only the new
-    // `cfg` above and the matching line in `supported`.
-    //
-    // What that trades away is exhaustiveness: a format that needs no feature
-    // and joins without its own arm lands here and is told to rebuild with
-    // something that does not exist. `expect` is the check, because `feature()`
-    // is `None` exactly where that has gone wrong — and a panic in a build that
-    // can never reach the arm costs nothing, while the wrong advice costs a
-    // rebuild.
+    // Report formats whose decoder was not compiled in.
     #[allow(unreachable_patterns)]
     f => bail!(
       "{f} support is not compiled in; rebuild with --features {}",
@@ -191,13 +136,7 @@ pub fn decode(
   })
 }
 
-/// Resize so the long side is at most `long_side` pixels, keeping the source's
-/// aspect ratio and never upscaling.
-///
-/// `pub(crate)` because the thumbnail is fitted by this function and not by a second
-/// one: "resized to fit, source shape kept, nothing padded out to a square" is the
-/// rule a tile and the photo it grows into have to agree about, and two
-/// implementations of it are two chances to disagree. See [`crate::thumbs`].
+/// Fit within `long_side` without cropping, padding, or upscaling.
 pub(crate) fn fit(img: RgbImage, long_side: u32) -> RgbImage {
   let (w, h) = (img.width(), img.height());
   let long = w.max(h);
@@ -231,7 +170,7 @@ fn decode_raster(
     Format::Tiff => ImageFormat::Tiff,
     _ => unreachable!("raster formats only"),
   };
-  // Trust the extension, but fall back to content sniffing for mislabeled files.
+  // Fall back to content detection for mislabeled files.
   let dyn_img = image::load_from_memory_with_format(bytes, hinted)
     .or_else(|_| image::load_from_memory(bytes))
     .with_context(|| format!("decoding {}", path.display()))?;
@@ -241,13 +180,12 @@ fn decode_raster(
   Ok((rgb, date))
 }
 
-/// Read orientation and date from EXIF. Works for JPEG (APP1), TIFF-based
-/// containers (RAW files), and HEIF; returns None for anything else.
+/// Read orientation and date from EXIF when present.
 fn read_exif(bytes: &[u8]) -> Option<(u16, Option<String>)> {
   use exif::{In, Reader, Tag, Value};
   let mut cursor = Cursor::new(bytes);
   let exif = Reader::new().read_from_container(&mut cursor).ok()?;
-  // Orientation may be stored as BYTE, SHORT, or LONG; get_uint accepts all.
+  // Accept BYTE, SHORT, and LONG orientation values.
   let orientation = exif
     .get_field(Tag::Orientation, In::PRIMARY)
     .and_then(|f| f.value.get_uint(0))
@@ -276,9 +214,7 @@ fn decode_heic(bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
   use zune_heic::zune_core::options::DecoderOptions;
   use zune_heic::HeifDecoder;
 
-  // Force the software decoder: output is bit-identical to libheif and
-  // deterministic across platforms. (VideoToolbox is faster on macOS, but
-  // its YCbCr->RGB conversion differs, so hashes would not match.)
+  // Use deterministic software decoding so hashes match across platforms.
   let options =
     DecoderOptions::default().hvec_set_use_videotoolbox(false);
   let mut decoder =
@@ -290,8 +226,7 @@ fn decode_heic(bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
   let height = decoder.height().context("heic: missing height")?;
   let colorspace =
     decoder.colorspace().context("heic: missing colorspace")?;
-  // The decoder already applies the file's cropping (clap), rotation (irot)
-  // and mirroring (imir); do NOT apply EXIF orientation on top of that.
+  // The decoder already applies crop, rotation, and mirroring.
   let pixels = decoder
     .decode()
     .map_err(|e| anyhow!("heic decode: {e:?}"))?;
@@ -303,15 +238,12 @@ fn decode_heic(bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
     other => bail!("unsupported heic colorspace: {other:?}"),
   };
   let rgb = heic_to_rgb(width, height, channels, has_alpha, &pixels)?;
-  // Rotation was applied by the decoder; only the EXIF date is still useful.
+  // Only the EXIF date remains to be read.
   let (_, date) = read_exif(bytes).unwrap_or((1, None));
   Ok((rgb, date))
 }
 
-/// Convert interleaved HEIC samples to an 8-bit RGB image. `channels` is the
-/// number of colour channels (1 greyscale, 3 colour); `has_alpha` means a
-/// trailing alpha plane is flattened onto white. Kept free of decoder types so
-/// the conversion can be unit-tested on synthetic buffers.
+/// Convert decoder samples to RGB, flattening alpha onto white.
 #[cfg(feature = "heic")]
 fn heic_to_rgb(
   width: usize,
@@ -366,8 +298,7 @@ fn decode_raw(bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
   let rawimage = decoder
     .raw_image(&source, &params, false)
     .map_err(|e| anyhow!("raw decode failed: {e:?}"))?;
-  // Default develop pipeline: demosaic + white balance + camera->sRGB matrix
-  // + sRGB gamma, yielding 16-bit sRGB. `to_dynamic_image` narrows to that.
+  // Develop to 16-bit sRGB before converting to RGB8.
   let intermediate = RawDevelop::default()
     .develop_intermediate(&rawimage)
     .map_err(|e| anyhow!("raw develop failed: {e:?}"))?;
@@ -375,20 +306,13 @@ fn decode_raw(bytes: &[u8]) -> Result<(RgbImage, Option<String>)> {
     .to_dynamic_image()
     .context("raw develop produced no image")?;
   let mut img = dyn_img.to_rgb8();
-  // RAW files are TIFF-based, so we read orientation and date from EXIF here.
-  // NOTE: if a RAW ever comes out double-rotated, rawler is already applying
-  // orientation and the call below should be removed.
+  // RAW is TIFF-based; check for double orientation if rawler changes.
   let (orientation, date) = read_exif(bytes).unwrap_or((1, None));
   apply_orientation(&mut img, orientation);
   Ok((img, date))
 }
 
-/// Apply an EXIF orientation value (1-8) so pixels come out upright.
-/// The operations are, in order:
-///   2: flip horizontal          5: rotate 90 CW, then flip horizontal
-///   3: rotate 180               6: rotate 90 CW
-///   4: flip vertical            7: rotate 90 CW, then flip vertical
-///                               8: rotate 270 CW
+/// Apply an EXIF orientation value (1–8) to make pixels upright.
 pub fn apply_orientation(img: &mut RgbImage, orientation: u16) {
   match orientation {
     1 => {}
@@ -417,7 +341,6 @@ fn rotate_cw(img: &mut RgbImage) {
   let (w, h) = (img.width() as usize, img.height() as usize);
   let src = img.as_raw().clone();
   let mut out = vec![0u8; w * h * 3];
-  // out[r][c] = src[h - 1 - c][r]; result is h wide and w tall.
   for r in 0..w {
     for c in 0..h {
       let si = ((h - 1 - c) * w + r) * 3;
@@ -465,7 +388,7 @@ mod tests {
   use super::*;
   use image::codecs::jpeg::JpegEncoder;
 
-  /// 2x2 image: a b / c d  (a = top-left, read left-to-right, top-to-bottom)
+  /// Two-by-two image with distinct corner pixels.
   fn two_by_two() -> RgbImage {
     RgbImage::from_raw(
       2,
@@ -493,8 +416,7 @@ mod tests {
     );
   }
 
-  /// All eight `Orientation` values, over an image whose four pixels *are* its four
-  /// corners.
+  /// Check all eight EXIF orientation values.
   ///
   /// That is what makes this a table rather than a smoke test: an assertion about where
   /// the red pixel lands is an assertion about the frame, and it is the only kind that

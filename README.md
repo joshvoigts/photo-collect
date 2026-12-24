@@ -7,14 +7,14 @@ Model-assisted decisions, captions, and occasion names use an HTTP inference API
 ## Requirements
 
 - A Rust toolchain.
-- For `ingest` and `backfill`, an inference API configured with `[model].url` and `[model].name`. llama-server is one possible backend, not a requirement; dry runs do not need an API.
+- For model-assisted decisions and `backfill`, an inference API configured with `[model].url` and `[model].name`. llama-server is one possible backend, not a requirement. Without a decision API, a real `ingest` keeps photos and logs that it is skipping model-based exclusions; dry runs do not need an API.
 - For captions and generated occasion names, an OpenAI-compatible vision-language API configured with `[describe].url`.
 
 SQLite is bundled, so no separate database server is required.
 
 ## Model API
 
-Backends are selected by URL and model name, not by a required server binary. Caption requests use the OpenAI-compatible `/v1/chat/completions` endpoint. The current decision client calls `/v1/systemone`, a llama-server extension, so fully provider-neutral decisioning requires that endpoint or an adapter.
+There are two related API shapes. Captions use the OpenAI-compatible `/v1/chat/completions` endpoint. Decisions use the System One shape: named, typed questions (`noul`, `choice`, and `score`) with probabilities in the response. [llama-server](https://github.com/ggml-org/llama.cpp) exposes that shape at `/v1/systemone`; [OpenRouter](https://openrouter.ai/docs/guides/features/decisions) exposes a Decisions API at `/api/v1/decisions` with its own authentication and request conventions. The current client implements the llama-server form, so OpenRouter and other gateways need an adapter or additional client support.
 
 ## Quick start
 
@@ -43,7 +43,7 @@ name = "d1-2B" # example; use the identifier expected by your API
 
 The default config is `$XDG_CONFIG_HOME/photo-collect/config.toml` (normally `~/.config/photo-collect/config.toml`). Use the global `--config PATH` option to choose another file. The manifest is stored at `$XDG_STATE_HOME/photo-collect/db.sqlite3` (normally `~/.local/state/photo-collect/db.sqlite3`).
 
-An actual ingest needs `[model].url`, or the `--server` override; `--model` can override the model identifier. `ingest --dry-run` reports the work without asking the API or writing files.
+Set `[model].url` (or `--server`) to enable model-assisted decisions; `--model` can override the model identifier. If it is unset, a real `ingest` keeps photos without model-based exclusions and prints a notice. Existing folder decisions and size/deduplication rules are preserved. Configuring a model later lets a subsequent ingest re-decide those fallback rows. `ingest --dry-run` reports the work without asking the API or writing files.
 
 ## Triage and output
 

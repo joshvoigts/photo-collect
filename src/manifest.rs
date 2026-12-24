@@ -1,3 +1,7 @@
+//! Manifest schema, rows, and persistent photo metadata.
+//!
+//! See [the manifest notes](../docs/internals.md#manifest).
+
 use crate::decide::Decision;
 use crate::naming;
 use crate::provenance::{PENDING, SWAP};
@@ -13,64 +17,28 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
-/// What a row says about where its photo is, and what a later run may still do
-/// about it.
-///
-/// The `status` column is TEXT and these are its values, spelled the same way:
-/// nothing migrates, and a `sqlite3` query a reader has bookmarked keeps working.
-/// The type is only the boundary — bind [`Status::as_str`], parse in
-/// [`row_to_record`] — so what it changes is what the code can *fail* to ask.
-/// Everything README says about terminality is a rule this makes the compiler
-/// and [`crate::pipeline::cause`] answer for.
-///
-/// One value a database *could* hold is spelled none of these ways: `rejected`,
-/// the name `excluded` carried in an earlier design, when only a human could reach
-/// that folder. Nothing this build writes spells it, and there is no migration for
-/// it — `Manifest::open` runs this build's schema and nothing else — so a library
-/// holding it, or holding any other word outside these seven, is a `rebuild`
-/// finding rather than a row to repair in place. [`Manifest::unreadable_rows`] is
-/// that report, and `Status::ALL` is the vocabulary it checks against, so the list
-/// here cannot fall behind the type.
+/// Manifest state for one photo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Status {
-  /// In the library: its file is standing in `final/`. The only status that
-  /// counts as a photo: it is what `stats` weighs, what `occasions` groups and
-  /// what the description pass captions.
+  /// Photo is in `final/`.
   Placed,
   /// The same bytes as another source, decided without asking a model.
   DupExact,
-  /// Close enough to another source to be the same moment, per
-  /// `[dedup].near_threshold`.
+  /// Near-duplicate of another source.
   DupNear,
-  /// Source format this build cannot decode: HEIC without `heic`, any RAW
-  /// without `raw`. Worth another attempt once the feature is compiled in,
-  /// which makes it the one status whose meaning is about the *binary* — and
-  /// the reason its row writes `format`, since "which decoder was missing" is
-  /// the question a later run has to ask to answer that at all.
+  /// Decoder unavailable in this build.
   Unsupported,
-  /// A failure, with its text in `error`. The default, because it is the status
-  /// that claims least: no folder, no placement, no judgement a later run has to
-  /// honour, and no file of its own — a failed request is not an answer about the
-  /// photo, so it gets none. Every writer sets a status explicitly; nothing relies
-  /// on this.
+  /// Processing failed; retry on a later run.
   #[default]
   Error,
-  /// The source is no longer under a root this run searched. A claim about the
-  /// *source* and nothing else — which is why [`Manifest::relocate`] may retire
-  /// it on its own, and why a photo that comes back is not a new photo.
+  /// Source is outside the scanned roots.
   Gone,
-  /// The photo is out of the library, whether the model excluded it or a human
-  /// vetoed it — `decision` says which. It keeps a JPEG in `exclude/`, which is
-  /// what makes the folder the record of what is out; the original surviving or
-  /// not is a separate question.
+  /// Photo is in `exclude/`; `decision` records who excluded it.
   Excluded,
 }
 
 impl Status {
-  /// Every status, in the order the type declares them.
-  ///
-  /// The one list the SQL membership tests are built from, so a query that
-  /// tests `status IN (…)` cannot be holding an older set than the type does.
+  /// All statuses in declaration order.
   pub const ALL: [Status; 7] = [
     Status::Placed,
     Status::DupExact,
@@ -93,23 +61,7 @@ impl Status {
     }
   }
 
-  /// Whether the row already holds the whole answer, so that an ordinary run
-  /// leaves the photo alone.
-  ///
-  /// Both duplicate statuses because a duplicate was decided by its bytes and
-  /// needs no model. `placed` and `excluded` are settled in the same sense: the
-  /// row carries the probabilities, the word and the folder, and anything that
-  /// can put the photo back on a queue is outside the status — the JPEG left the
-  /// folder it names (both), the question set grew past the stored answers
-  /// (`placed`), a hand moved the file (both). None of those is the status
-  /// changing its mind, which is why [`crate::pipeline::cause`] answers every one
-  /// of them out of the row instead of out of a model. `error`, `unsupported` and
-  /// `gone` are open in a way none of those are: each is a row that has not
-  /// answered at all, and every one of them is owed another attempt on sight.
-  ///
-  /// This is one side of an invariant; the other is the queue's own transition
-  /// table, and [`crate::pipeline`] names the test that makes them argue rather
-  /// than drift.
+  /// Whether the row holds a settled answer.
   pub fn is_terminal(self) -> bool {
     matches!(
       self,
@@ -120,19 +72,12 @@ impl Status {
     )
   }
 
-  /// Whether a photo with this status belongs to an occasion. Only keepers do: a
-  /// party is made of the photos kept from it, and one that went to `exclude/` or
-  /// was never decoded does not help reach `[occasions].min_photos`.
+  /// Whether this status participates in occasions.
   pub fn is_groupable(self) -> bool {
     matches!(self, Status::Placed)
   }
 
-  /// `?, ?, …` — one placeholder per status — with the values to bind.
-  ///
-  /// So that a `WHERE status IN (…)` is built from the type instead of written
-  /// out. A `WHERE` that spells seven strings is one nobody updates when an
-  /// eighth status arrives, and it fails quietly: the new one is simply
-  /// included, or simply excluded, and no test notices.
+  /// Build SQL placeholders and values for statuses.
   fn placeholders(
     statuses: &[Status],
   ) -> (String, Vec<&'static str>) {
@@ -142,18 +87,7 @@ impl Status {
     )
   }
 
-  /// The statuses whose rows still describe a photo the library holds a live
-  /// claim about: all seven except a `gone` row, whose whole claim is that it
-  /// holds none, and an exclusion, which left the library by decision and
-  /// outlives the original.
-  ///
-  /// The one list two rules read off, because they ask the same question twice:
-  /// "is this row still one of the library's photos?" is what decides whether a
-  /// vanished source may retire it *and* whether what the row says about its own
-  /// contents counts as a fact about the library. An eighth status meaning
-  /// "still here" joins both at once; one meaning "no longer here" leaves both.
-  /// Written as a filter rather than a literal list so that deciding it is a
-  /// fact about the new status, not a hunt for the two places that care.
+  /// Statuses that still represent a library photo.
   fn in_library() -> Vec<Status> {
     Status::ALL
       .into_iter()
@@ -171,10 +105,7 @@ impl Display for Status {
 impl FromStr for Status {
   type Err = UnknownStatus;
 
-  /// Parse a `status` column. There is no fallback and no unknown variant on
-  /// purpose: a value this build has no name for is a finding about the
-  /// database, and reading it as any of the seven is how one bad row becomes a
-  /// library-wide reclassification nobody notices.
+  /// Parse a status without guessing unknown values.
   fn from_str(text: &str) -> Result<Self, Self::Err> {
     Status::ALL
       .into_iter()
@@ -190,8 +121,7 @@ impl FromStr for Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownStatus {
   value: String,
-  /// The row holding it, when there was a row to ask: [`FromStr`] has none, and
-  /// [`status_column`] fills this in from the one it is standing at.
+  /// Source row associated with the unknown status.
   src_path: Option<String>,
 }
 
@@ -217,10 +147,7 @@ impl Display for UnknownStatus {
 
 impl StdError for UnknownStatus {}
 
-/// A photo a run could not decide, and the text the run said why.
-///
-/// A failure gets no folder — a refused connection is not an answer about the
-/// photo — so the row is the only record it has, and this is how it is read out.
+/// A failed photo and its recorded reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
   pub src_path: String,
@@ -228,12 +155,7 @@ pub struct Failure {
   pub reason: String,
 }
 
-/// A row this build cannot read, and what its `status` column actually says.
-///
-/// Reported rather than defaulted: the same instinct that keeps the report from
-/// calling an unreadable file an unstamped one. Such a row is left out of every
-/// listing and every write, and is not retired by `mark_gone` either — the only
-/// thing that happens to it is this finding.
+/// A row whose status this build cannot parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadableRow {
   pub src_path: String,
@@ -254,87 +176,47 @@ pub struct Record {
   pub taken_at: Option<String>,
   pub status: Status,
   pub decision: Option<String>,
-  /// P(true) for each question, as JSON: `{"portrait":0.91,"blur":0.02,...}`.
-  /// Written and read by `decide::Answers`, so what a question means lives in
-  /// one file. `None` on a row nothing ever decided.
+  /// Question probabilities as JSON.
   pub answers: Option<String>,
-  /// Source path this photo duplicates (exact or near); for near-duplicates,
-  /// `near_dist` is the Hamming distance to it.
+  /// Duplicate source and, for near matches, distance.
   pub near_of: Option<String>,
   pub near_dist: Option<i64>,
   pub out_path: Option<String>,
   /// Byte size of the JPEG this ingest wrote (0 when nothing was written).
   pub out_bytes: i64,
   pub error: Option<String>,
-  /// The caption, read from a keeper's own packet by [`crate::rebuild`] and written
-  /// back through [`Manifest::set_caption`] rather than by [`Manifest::upsert`].
-  ///
-  /// It is on `Record` because the row is the thing a rebuild builds, and there is
-  /// no second row-shaped type for "a row that also knows its caption"; it is *not*
-  /// in `upsert`'s `SET` list because a re-encode must never be the reason a caption
-  /// disappears. The asymmetry is the same one that column list exists to express.
+  /// Caption stored on the row; rebuilt from the JPEG packet.
   pub alt: Option<String>,
 }
 
-/// A photo's occasion is deliberately not mirrored on `Record`. It is derived
-/// from `taken_at` by `occasion::refresh` at the end of every run, and `upsert`
-/// clears the column — a row carrying an id through a re-ingest would be claiming
-/// the occasion of a timestamp it no longer has. Read it back with
-/// `occasion_rows`, write it with `set_occasions`.
+/// Input for deriving occasion ids from timestamps.
 #[derive(Debug, Clone)]
 pub struct OccasionRow {
   pub src_path: String,
   pub taken_at: String,
   pub mtime_ns: i64,
   pub occasion_id: Option<String>,
-  /// Whether the photo is still in the library. Only placed photos are grouped;
-  /// rows that left are read for the sake of clearing the id they still carry.
+  /// Whether the photo is still placed.
   pub placed: bool,
 }
 
-/// One occasion, as `photo-collect occasions` prints it: the aggregate over the
-/// rows that share an `occasion_id`, plus what those rows say.
+/// Aggregate information for one occasion.
 #[derive(Debug, Clone)]
 pub struct Occasion {
-  /// The occasion's start: the earliest photo's own `taken_at`, on the axis the
-  /// grouping ran on. It is spelled exactly like the JPEGs, which is why the
-  /// printed span starts here rather than at `MIN(taken_at)` — in an occasion that
-  /// mixes EXIF stamps with mtime stamps, the minimum is read off a different
-  /// clock and can name a time before the occasion began.
+  /// Occasion start on the grouping clock.
   pub id: String,
   pub photos: i64,
-  /// The last photo of the occasion *on the clock the id is spelled in*; a
-  /// different date from the id's means it ran past midnight.
-  ///
-  /// One clock and not the whole occasion on purpose: `taken_at` mixes EXIF local
-  /// with mtime UTC, and a maximum taken across both prints a length that never
-  /// happened. What it cannot fix is an occasion whose only photo on the id's clock
-  /// is also its first, which prints as an instant — honest about that clock,
-  /// since it has one data point.
+  /// Last photo on the occasion's grouping clock.
   pub last: Option<String>,
-  /// Dominant categories over the occasion's rows, strongest first — the same
-  /// tally `stats` reads out of the answers, over fewer rows.
+  /// Dominant categories, strongest first.
   pub categories: Vec<(String, i64)>,
-  /// Output filenames, sorted the way the filenames sort. Leaving the library
-  /// clears a row's id, so nothing here is `gone` or vetoed — which is what makes
-  /// one name per row a fair claim after a refresh.
+  /// Output filenames in sorted order.
   pub names: Vec<String>,
-  /// What this occasion is called, if anything has called it yet. `None` is the
-  /// common case and it is not a gap to fill: most afternoons are not worth a
-  /// name. What a name *is* is in
-  /// [design.md](../docs/design.md#why-a-name-is-asked-of-the-library-not-the-photographs):
-  /// derived from the categories and captions under the occasion, by the pass
-  /// `[occasions].name` turns on, and never overwritten while it stands.
+  /// Derived occasion label, if one exists.
   pub name: Option<String>,
 }
 
-/// What `occasions` should select. Three ways of narrowing one listing, so they
-/// travel together rather than as three positional arguments a caller can trade
-/// places.
-///
-/// `Default` selects *nothing*: a `limit` of zero prints no occasions, so a caller
-/// that means "the newest thirty" has to say so. `..Default::default()` is there to
-/// leave the two filters out, not to stand in for a page size.
+/// Filters for one occasions listing.
 #[derive(Debug, Clone, Default)]
 pub struct Listing {
   /// Keep occasions starting on or after this id prefix.
@@ -345,10 +227,7 @@ pub struct Listing {
   pub limit: usize,
 }
 
-/// A page of occasions, with the totals a footer needs: `grouped` under `placed`
-/// is how an operator sees that half the library has timestamps that will not
-/// line up, and `occasions_total` is the whole behind the page — the difference
-/// between "there are 30 occasions" and "you are looking at 30 of 412".
+/// One page of occasions and its totals.
 #[derive(Debug, Default)]
 pub struct OccasionList {
   pub occasions: Vec<Occasion>,
@@ -358,10 +237,7 @@ pub struct OccasionList {
   pub grouped: i64,
 }
 
-/// A keeper waiting for a caption, plus the JPEG to describe. Like
-/// [`OccasionRow`], this is deliberately not mirrored on `Record`: the caption
-/// columns are not the ingest's to write, and a struct built for the pass says
-/// so in one place.
+/// A keeper waiting for a caption and its output JPEG.
 #[derive(Debug, Clone)]
 pub struct CaptionTarget {
   pub src_path: String,
@@ -372,24 +248,17 @@ pub struct CaptionTarget {
   pub out_path: String,
 }
 
-/// A keeper one question has never been asked about, plus the JPEG to ask it of.
-///
-/// The same shape as [`CaptionTarget`] for the same reason: it is a queue for a
-/// pass, not a view of a row, and the answers it carries are the *merge target*
-/// rather than something the ingest owns.
+/// A keeper awaiting one backfill question and its output JPEG.
 #[derive(Debug, Clone)]
 pub struct BackfillTarget {
   pub src_path: String,
   /// The JPEG we wrote, not the original — see [`CaptionTarget::out_path`].
   pub out_path: String,
-  /// What the row says today, so the new number is added to the stored ones
-  /// instead of replacing them. `None` is a keeper the model never answered (the
-  /// size floor and a rebuilt packet that ran out of room are the two ways), and it
-  /// merges into an object holding only what this pass brings.
+  /// Existing answers to merge with the new one.
   pub answers: Option<String>,
 }
 
-/// One stored caption, as the keyword scan returns it.
+/// One caption search result.
 #[derive(Debug, Clone)]
 pub struct CaptionHit {
   pub out_path: String,
@@ -397,36 +266,25 @@ pub struct CaptionHit {
   pub landmark: Option<String>,
 }
 
-/// How far the description pass has reached, over keepers only. The denominator
-/// is what makes the number honest: "312 described" beside "8900 keepers" is a
-/// progress report, and on its own it is a boast.
+/// Caption progress over keepers.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CaptionCounts {
   pub keepers: i64,
   pub described: i64,
-  /// Captions that claimed a recognisable place. The smallest of the three, and
-  /// the one to read sceptically: a place name is a small model's guess that a
-  /// human can see and correct.
+  /// Captions with a landmark claim.
   pub landmarks: i64,
 }
 
-/// What an occasion's photos say about themselves, as the naming pass reads it.
-/// Every one of these is a captioner's sentence rather than a fact, which is
-/// exactly the material a label has to be made out of: the categories say what
-/// kind of afternoon it was and the captions say what was happening in it.
+/// Caption and category material used to name an occasion.
 #[derive(Debug, Default)]
 pub struct OccasionText {
-  /// In capture order. All of them, capped by whoever asks.
+  /// Captions in capture order.
   pub captions: Vec<String>,
-  /// Distinct claims, in the order they first appear. The ones to read
-  /// sceptically — a landmark is a small model naming a place it thinks it
-  /// recognises — and the ones that turn "a party" into "a graduation".
+  /// Distinct landmark claims in first-seen order.
   pub landmarks: Vec<String>,
 }
 
-/// How much of the library has been named. The denominator is what makes the
-/// number honest, in the same way [`CaptionCounts`]' is: "412 named" beside
-/// "480 occasions" is a progress report, and on its own it reads as a finished one.
+/// Occasion naming progress.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NameCounts {
   /// Occasions the grouping makes right now.
@@ -435,6 +293,7 @@ pub struct NameCounts {
   pub named: i64,
 }
 
+/// Library counts by status, decision, and category.
 pub struct Stats {
   pub by_status: Vec<(String, i64)>,
   pub by_decision: Vec<(String, i64)>,
@@ -445,61 +304,11 @@ pub struct Stats {
   /// Bytes actually written to the output folders.
   pub placed_out_bytes: i64,
   pub near_flagged: i64,
-  /// Retired rows that still name a JPEG. A `gone` row claims only that its
-  /// *source* is away, so its keeper can go on standing in `final/` — the one
-  /// number here a person can contradict with `ls`, and the reason `placed:`,
-  /// `occasions` and `grep` come up short beside a file that is plainly there.
+  /// Retired rows that still have an output JPEG.
   pub gone_with_output: i64,
 }
 
-/// The whole schema, run on every open.
-///
-/// `occasion_names` is the one table beside `photos`, and the reason it is a
-/// table is drift: a label belongs to an occasion, and an occasion is four hundred
-/// rows. Kept as a column on `photos` it would repeat four hundred times and
-/// disagree with itself the first time one of them was edited. One row per
-/// occasion, keyed by the same human-readable id, is the whole problem.
-///
-/// `name` is a cache entry, and `photos` is the source of truth for what an occasion
-/// *is*: [`Manifest::set_occasions`] writes the ids a regroup produced and drops
-/// the labels whose id it no longer makes, in one transaction, so a row here never
-/// outlives the afternoon it describes.
-///
-/// `NOT NULL` is load-bearing rather than tidiness. [`Manifest::unnamed`] finds the
-/// queue by the *absence of a row* and not by a null column, so a row holding nothing
-/// would hide its afternoon from every later pass while the listing printed it
-/// unnamed: an occasion nameless for good, and looking healthy.
-///
-/// Two tables and a scratch pad. The `meta` table is what step 6 deleted and step 7
-/// put back, and the two are not in contradiction: step 6 removed the one value the
-/// photos could not be made to carry — a salt only the operator could produce — and
-/// what goes in here now is the opposite kind of value. Both rows record what the
-/// library was *told*, not what it is: the criteria its stored answers were read
-/// under, and the caption prompt its stored sentences were written under. Neither is
-/// a fact worth recovering, and both are why no flag is needed to reopen old work —
-/// see [`Manifest::meta`] and [`crate::pipeline`]'s reclassification pass.
-///
-/// So README's last sentence needs its exact form again rather than the sweeping
-/// one: a lost database costs a read pass plus the labels plus, until the next run
-/// records them again, the two `meta` rows. Losing them costs re-running arithmetic
-/// that had already been done — reclassifying rows from the answers in the JPEGs, and
-/// re-reading captions the files already carry. It costs no judgement, because every
-/// judgement still travels inside the photo it is about. That is the whole
-/// distinction step 6 was drawing, and these two rows sit on the right side of it.
-///
-/// Four of the five indexes serve a listing, and two serve a run. `photos_sha` is
-/// [`Manifest::rows_for_sha`], which the cascade asks once for every file whose cache
-/// key moved — so a `touch` over a seventy-five thousand photo tree asks it
-/// seventy-five thousand times, and without the index every one of those is a scan of
-/// all seventy-five thousand rows. `photos_out` is [`Manifest::output_claimed`], asked
-/// before the tool deletes a JPEG: a lookup by output name, which no listing ever did
-/// before the run grew a rule about which files are its own to remove.
-///
-/// Both are held to their plans by tests — `a_sha_lookup_is_not_a_full_scan` and
-/// `an_output_claim_is_not_a_full_scan` — because an index no test asks for is an
-/// index a later schema edit drops quietly, and the two queries whose plans are checked
-/// are named in [`ROWS_FOR_SHA_SQL`] and [`OUTPUT_CLAIMED_SQL`] so the tests hold *the
-/// statements the code runs* rather than a hand-retyped copy.
+/// Schema applied whenever the manifest is opened.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS photos (
   id          INTEGER PRIMARY KEY,
@@ -538,19 +347,15 @@ CREATE INDEX IF NOT EXISTS photos_sha ON photos(sha256);
 CREATE INDEX IF NOT EXISTS photos_out ON photos(out_path);
 "#;
 
-/// The `meta` key holding [`crate::decide::Criteria::fingerprint`]: the criteria the
-/// rows' stored answers were last read under.
+/// Meta key for the criteria fingerprint.
 pub const CRITERIA: &str = "criteria";
-/// The `meta` key holding [`crate::describe::PROMPT`]: the prompt the rows' stored
-/// captions were last written under.
+/// Meta key for the caption prompt.
 pub const CAPTION_PROMPT: &str = "caption_prompt";
 
 const SELECT_COLS: &str = "src_path, size, mtime_ns, sha256, phash, format, taken_at, status, \
                            decision, answers, near_of, near_dist, out_path, out_bytes, error";
 
-/// The whole of [`Manifest::rows_for_sha`], named so the test that holds it to the
-/// `photos_sha` index asks about *this* statement rather than a copy of it. A plan
-/// test over a hand-retyped query passes happily while the real query degrades.
+/// Query used by `rows_for_sha`, shared with its index-plan test.
 static ROWS_FOR_SHA_SQL: LazyLock<String> = LazyLock::new(|| {
   format!(
     "SELECT {SELECT_COLS} FROM photos \
@@ -559,10 +364,7 @@ static ROWS_FOR_SHA_SQL: LazyLock<String> = LazyLock::new(|| {
   )
 });
 
-/// The whole of [`Manifest::output_claimed`], for the same reason
-/// [`ROWS_FOR_SHA_SQL`] exists: this is a lookup by output name, which no listing in
-/// this tool ever did before a run grew a rule about deleting files, so nothing else
-/// in the schema would notice the index go.
+/// Query used by `output_claimed`, shared with its index-plan test.
 static OUTPUT_CLAIMED_SQL: LazyLock<String> = LazyLock::new(|| {
   "SELECT EXISTS(SELECT 1 FROM photos WHERE out_path = ?1 \
      AND src_path != ?2)"
@@ -573,36 +375,14 @@ static OUTPUT_CLAIMED_SQL: LazyLock<String> = LazyLock::new(|| {
 /// already been ingested.
 #[derive(Default)]
 pub struct HashIndex {
-  /// `(phash, src_path)`, scanned brute force — one Hamming distance per entry per
-  /// photo — while holding the index's one mutex.
-  ///
-  /// No size is quoted for this because nobody has measured one: the honest statement
-  /// is the shape, which is O(library) per photo read, plus two more O(library) `retain`
-  /// passes when a photo fails and gives its claim back. What would make it the run's
-  /// bottleneck is a library where the `[n/total]` cadence falls slower than the server
-  /// answers — the queue draining at the lock's speed rather than the model's — and
-  /// that has not been observed. The fix when it is is not a fancier index but two
-  /// indexes: the one loaded at startup, immutable for the run and so needing no lock at
-  /// all, and the handful of hashes this run adds, with a claim released by key instead
-  /// of by scan. Until someone measures it, that is carried work, not this comment's.
+  /// Perceptual hashes and their source paths.
   pub near: Vec<(u64, String)>,
   /// sha256 -> src_path.
   pub sha: HashMap<String, String>,
 }
 
 impl HashIndex {
-  /// Re-point everything the index knows about a row at the path it just moved to.
-  ///
-  /// Called by the cascade after a rename, because the index is the reason a second
-  /// copy of one photo is filed against the first: left naming the path the row no
-  /// longer has, the next copy of those bytes in the same run would be filed
-  /// `dup_exact` of a row that stopped existing mid-run — the same defect v3 step 6
-  /// exists to remove, reproduced inside the run that fixes it.
-  ///
-  /// Both halves are handed in rather than looked up. `phash` is dropped from the
-  /// index whatever it holds, and a row can move without one (an undersized photo
-  /// stores no hash on purpose), so a lookup that could fail would leave a stale
-  /// entry behind with nothing left to argue for removing it.
+  /// Update index entries after a source path changes.
   pub fn repoint(
     &mut self,
     old: &str,
@@ -617,22 +397,7 @@ impl HashIndex {
     }
   }
 
-  /// Trade the two paths the index knows about, after [`Manifest::exchange`]
-  /// traded the rows behind them.
-  ///
-  /// The pair version of [`HashIndex::repoint`], and it cannot be two of those:
-  /// `repoint` drops the moved row's perceptual entry whatever it holds, which is
-  /// right for a single row that may legitimately have none, and wrong for an
-  /// exchange — applying the second half would erase the first. Both rows here keep
-  /// their own hashes, so both are dropped and then both re-put. `sha_a` and
-  /// `phash_a` belong to the row that left `a` for `b`.
-  ///
-  /// Re-put means *entered if nobody took it first*, exactly as [`HashIndex::repoint`]
-  /// and the rest of the index do. Both `retain` calls above clear only the entries
-  /// that named `a` or `b`, so a hash still claimed by a third source survived — and
-  /// overwriting that would hand a third photo's bytes to one of these two, filing
-  /// every later copy of it a duplicate of the wrong photo. A pair move is allowed to
-  /// move its own two claims and nothing else.
+  /// Swap two source paths without disturbing other claims.
   pub fn swap_paths(
     &mut self,
     a: &str,
@@ -661,25 +426,16 @@ impl HashIndex {
   }
 }
 
-/// One row as the cluster pass needs it: the two links that make a duplicate, the
-/// hash a name is built out of, and whatever file the row claims.
-///
-/// Its own struct rather than [`Record`], for the same reason [`OccasionRow`] is:
-/// a pass that reads four columns and writes none of them should not be handed a
-/// row-shaped thing that looks writable.
+/// Read-only row data needed by the cluster pass.
 #[derive(Debug)]
 pub struct ClusterRow {
   pub src_path: String,
   pub status: Status,
-  /// The source's own content hash, which is the half of a `dup=` line that still
-  /// matches after the source has been renamed, moved, or copied without its
-  /// timestamps.
+  /// Source content hash used in duplicate names.
   pub sha256: Option<String>,
-  /// The row this one was filed as a duplicate of — the link a cluster is made of,
-  /// and not the keeper. See [`crate::cluster`].
+  /// Row this photo was filed as a duplicate of.
   pub near_of: Option<String>,
-  /// Set on a near-duplicate and NULL on an exact one, which is why one pair of
-  /// columns carries both what a duplicate was and how far off it was.
+  /// Hamming distance for near-duplicates.
   pub near_dist: Option<i64>,
   pub out_path: Option<String>,
 }
@@ -689,11 +445,7 @@ pub struct Manifest {
 }
 
 impl Manifest {
-  /// Open (creating if needed) the manifest database. `:memory:` works for tests.
-  ///
-  /// The schema is this build's and there are no migrations: `SCHEMA` is the whole
-  /// of it. A database this build cannot read is a finding for `rebuild` and a job
-  /// for `rebuild`, not something to guess column by column.
+  /// Open or create the manifest database.
   pub fn open(path: &Path) -> Result<Self> {
     if let Some(parent) = path.parent() {
       std::fs::create_dir_all(parent)
@@ -725,18 +477,7 @@ impl Manifest {
     Ok(rows.next().transpose()?)
   }
 
-  /// Record where a photo's file is now, and what that means. A human who
-  /// moves a JPEG between the output folders has said something the model
-  /// could not, so this overwrites `decision` — the probabilities stay put,
-  /// which is what makes the disagreement visible later.
-  ///
-  /// `ingested_at` moves too, because it means "when the manifest last wrote
-  /// this row" and this is such a write: a photo dragged into `exclude/` today
-  /// that still carried the timestamp of the ingest that placed it would date the
-  /// hand's gesture to the wrong day, and that column is the only date a hand's
-  /// move has. Only reached on a real change: the
-  /// read that calls this has already compared status, decision and path and
-  /// left rows that agree alone.
+  /// Record a folder or decision change while preserving probabilities.
   pub fn set_state(
     &self,
     src_path: &str,
@@ -752,13 +493,7 @@ impl Manifest {
     Ok(())
   }
 
-  /// Write a `status` the type has no name for.
-  ///
-  /// Test-only on purpose: every writer here takes a [`Status`], so there is no way
-  /// left to *put* such a value in through the API at all — which is the point, and
-  /// leaves the test that asks what happens to one with no way to make one. It stands
-  /// in for the three ways a library really acquires it: a row written by a build
-  /// since retired, a hand in `sqlite3`, and a column that has rotted.
+  /// Write an unknown status for a test.
   #[cfg(test)]
   pub(crate) fn set_raw_status(&self, src_path: &str, status: &str) {
     let conn = self.conn();
@@ -770,8 +505,7 @@ impl Manifest {
       .unwrap();
   }
 
-  /// Every row that claims an output file, with the path it claims. Used to
-  /// check the manifest against the folders.
+  /// Rows that claim output files.
   pub fn outputs(&self) -> Result<Vec<Record>> {
     let conn = self.conn();
     let mut stmt = conn.prepare(&format!(
@@ -784,20 +518,7 @@ impl Manifest {
     Ok(rows)
   }
 
-  /// How many rows are keyed by a [`crate::provenance`] placeholder rather than by a
-  /// path: how much of this library is waiting for an ingest to meet its source again
-  /// by content hash.
-  ///
-  /// Asked of the finished database rather than added up while writing it, because
-  /// two passes write rows and either can write a placeholder — the keepers read out
-  /// of the folders, and the duplicates named on a keeper's list. A caller that
-  /// counts in one of them reports what it remembered instead of what the library
-  /// holds, which is the difference between a `none` library's count and a number
-  /// that happens to be short by every duplicate in it.
-  ///
-  /// The pattern comes from [`PENDING`] rather than the SQL's own text, so this and
-  /// [`crate::provenance::is_pending`] are one rule asked of one row and of all of
-  /// them.
+  /// Count sources awaiting re-encounter by content hash.
   pub fn pending_sources(&self) -> Result<usize> {
     let conn = self.conn();
     let n = conn.query_row(
@@ -808,26 +529,7 @@ impl Manifest {
     Ok(n as usize)
   }
 
-  /// Insert a row, or update every column the ingest owns on the existing one.
-  ///
-  /// `ON CONFLICT DO UPDATE` rather than `INSERT OR REPLACE`, and the list in the
-  /// `SET` is the whole point: it is the set of columns a re-encode is allowed to
-  /// overwrite, and everything else on the row survives being reprocessed.
-  ///
-  /// `occasion_id` is in the list *as NULL*, which is what `INSERT OR REPLACE`
-  /// did before and is still right: this statement just rewrote `taken_at`, the
-  /// one thing the occasion is derived from, so the id beside it describes a
-  /// timestamp that may no longer exist. Clearing it is honest — "not grouped
-  /// yet" — and the refresh at the end of the same run puts it back. A run that
-  /// dies halfway therefore leaves a missing id rather than a wrong one.
-  ///
-  /// `alt` and `landmark` are absent from the list on purpose, and the
-  /// asymmetry is the reason this statement exists: an occasion id can be
-  /// recomputed from the row in milliseconds, and a caption cannot be recomputed
-  /// at all short of paying for another generation. So a touched mtime, a re-ask
-  /// over a question the row never answered, or a JPEG that went missing and was
-  /// re-created must not throw away the sentence the description pass spent real
-  /// time writing.
+  /// Insert or update ingest-owned fields, preserving captions.
   pub fn upsert(&self, r: &Record) -> Result<()> {
     let conn = self.conn();
     conn.execute(
@@ -853,13 +555,7 @@ impl Manifest {
     Ok(())
   }
 
-  /// Record a failure for `src_path` while keeping whatever an earlier successful
-  /// run learned — hashes, probabilities, and the output path with them, so a
-  /// photo that had a JPEG keeps the row's claim to it and a later success clears
-  /// the file rather than orphaning it.
-  ///
-  /// A failure writes no file of its own, so there is no new `out_path` to take
-  /// over: the two columns a failure could move are `status` and `error`.
+  /// Record a failure without discarding earlier learned data.
   pub fn mark_error(&self, r: &Record) -> Result<()> {
     let conn = self.conn();
     let updated = conn.execute(
@@ -882,16 +578,7 @@ impl Manifest {
     Ok(())
   }
 
-  /// Record the size of a JPEG a later pass rewrote.
-  ///
-  /// `out_bytes` is written when the photo is encoded, and three passes go on to
-  /// rewrite a finished file after that: the cluster names, the caption, and the
-  /// retitle that follows a renamed source. A row that keeps quoting the encoder's
-  /// number while the file on disk is bigger is not merely untidy — `rebuild` reads
-  /// the file, so a library recovered from its files comes back with a different
-  /// `out_bytes` than the library it replaced. One statement, so the rule "the row's
-  /// `out_bytes` is the size of the JPEG it points at" survives every pass that
-  /// changes one.
+  /// Record the current size of a rewritten JPEG.
   pub fn set_out_bytes(
     &self,
     src_path: &str,
@@ -905,18 +592,7 @@ impl Manifest {
     Ok(())
   }
 
-  /// Everything the dedup index needs: all known perceptual hashes (for
-  /// near-duplicate comparison) and all known content hashes.
-  ///
-  /// Several rows can carry one sha — a keeper and the copies folded into it — and
-  /// which of them answers decides what happens to a source that turns up with
-  /// those bytes again. Ordered `out_path IS NULL` with first-write-wins, the
-  /// answer is *the row that has a file*, which is the only answer worth having:
-  /// keyed by whichever row happened to come last, a keeper whose JPEG had been
-  /// deleted by hand came back filed `dup_exact` of one of its own copies, two rows
-  /// pointing at each other and nobody standing behind the photo. Step 6's cascade
-  /// resolves by sha for the same reason and needs the same preference; this is the
-  /// one place it is expressed.
+  /// Load content and perceptual hashes for deduplication.
   pub fn load_hashes(&self) -> Result<HashIndex> {
     let conn = self.conn();
     let mut index = HashIndex::default();
@@ -947,18 +623,7 @@ impl Manifest {
     Ok(index)
   }
 
-  /// Every row that claims these bytes, the ones with something to show first.
-  ///
-  /// A sha is rarely unique: a keeper and the copies folded into it carry the same
-  /// content hash, so a source that turns up with those bytes again has to choose
-  /// between them, and the choice belongs here rather than in whichever row a table
-  /// happened to store last. `ORDER BY (out_path IS NULL)` puts the rows that name a
-  /// JPEG first and `src_path` breaks the rest, so two runs over the same library
-  /// pick the same row — a cascade that chose differently between runs would rename
-  /// a folder back and forth forever.
-  ///
-  /// Rows with no hash at all are not in the table for this question, and a caller
-  /// that wanted them wanted `get`.
+  /// Find rows for a content hash, preferring rows with output files.
   pub fn rows_for_sha(&self, sha: &str) -> Result<Vec<Record>> {
     let conn = self.conn();
     let mut stmt = conn.prepare(&ROWS_FOR_SHA_SQL)?;
@@ -966,20 +631,7 @@ impl Manifest {
     Ok(rows.filter_map(|r| r.ok()).collect())
   }
 
-  /// Whether any row besides `except` names `out_path` as its output.
-  ///
-  /// Asked before a run deletes the JPEG an earlier run wrote for a photo it is
-  /// redoing. "We replaced it" is only a reason to delete when the file is still
-  /// *ours* — and a row can hand one over mid-run: two sources that trade places
-  /// move a row, and with it its claim, onto the path another worker is working
-  /// from. Deleting what another row still points at is the one way this tool
-  /// takes a keeper out of `final/` without a verdict behind it.
-  ///
-  /// The manifest is a cache of what has been done to the photos, and this is the
-  /// one question it is asked about a file rather than about a source: the rows are
-  /// the register of which JPEGs are still spoken for, and an outstanding claim
-  /// settles whether the folder is allowed to shrink. A file nobody claims is
-  /// nobody's loss; a file somebody claims is theirs to keep.
+  /// Check whether another row still claims an output path.
   pub fn output_claimed(
     &self,
     out_path: &str,
@@ -994,32 +646,7 @@ impl Manifest {
     Ok(claimed)
   }
 
-  /// Move a row to a new source path — the whole of what a renamed parent
-  /// directory *should* have meant.
-  ///
-  /// Everything else on the row survives untouched: the hashes, the decision, the
-  /// probabilities, the caption, the output path, the occasion id (it is derived
-  /// from a `taken_at` that has not moved). `size` and `mtime_ns` are the exception
-  /// and the point: they are the cascade's cache key, and a row renamed without
-  /// them would mismatch on the very next run and re-pay the pass the rename just
-  /// avoided. `ingested_at` moves because it means "when the manifest last wrote
-  /// this row", the same reading `set_state` gives it.
-  ///
-  /// A `gone` row comes back as `placed`, which is the one status this write owns:
-  /// `gone` is a claim about the *source* — that it is not here — and the move has
-  /// just demonstrated that it is. A row retired by an earlier run and renamed by
-  /// this one is the same photo, and leaving it `gone` would keep it invisible to
-  /// `stats`, `occasions` and `grep` for a rename nobody undone. Nothing else about
-  /// the row is invented.
-  ///
-  /// The duplicates that name the old path in `near_of` are re-pointed in the same
-  /// statement pair, or the cluster pass would follow a link into nothing and report
-  /// a keeper that has never moved an inch as an ownerless cluster.
-  ///
-  /// `false` when the old path no longer has a row: two copies of one moved photo
-  /// can both ask, and only the first rename means anything. The other file is left
-  /// for rule 3, where the dedup index — read after this ran — files it as the
-  /// duplicate it is.
+  /// Move a row to a new source path, preserving its learned data.
   pub fn relocate(
     &self,
     old: &str,
@@ -1028,12 +655,7 @@ impl Manifest {
     mtime_ns: i64,
   ) -> Result<bool> {
     let conn = self.conn();
-    // A path is a primary key, and two sources can arrive at one in the same run —
-    // the bytes of a renamed photo plus a *changed* file already sitting at the
-    // destination. Refuse rather than let the `UPDATE` fail over it: the second file
-    // is then processed normally, and a row that owns a JPEG refuses the duplicate
-    // verdict that would have taken it — which is the honest answer about two files
-    // that disagree about one name. See `not_my_bytes` in `pipeline::process_one`.
+    // Refuse a destination key already owned by another row.
     if old != new {
       let taken: i64 = conn.query_row(
         "SELECT COUNT(*) FROM photos WHERE src_path = ?1",
@@ -1067,42 +689,7 @@ impl Manifest {
     Ok(moved > 0)
   }
 
-  /// Trade two rows' source paths, and the JPEG claims and cache keys that come
-  /// with them: the pair move two sources that swapped places needs, and the one
-  /// write that cannot be two [`Manifest::relocate`] calls.
-  ///
-  /// `at` and `with` are the two paths; `*_file` is the `(size, mtime_ns)` of the
-  /// file *now* standing at each of them, and `*_sha` the `sha256` the row currently
-  /// keyed by that path records. Each row follows the bytes it owns to the other
-  /// path, so each takes the cache key of the file it lands on: the row at `at`
-  /// leaves for `with` carrying `with_file`, and the row at `with` arrives at `at`
-  /// carrying `at_file`. Everything else travels untouched, which is the whole point
-  /// — a caption, a decision and a JPEG survive the exchange; only the answer to
-  /// "which file are you" changes. Both of the follow-ups `relocate` owes come
-  /// along: a `gone` row is proved placed by a source standing at either path, and
-  /// the `near_of` links that name one of them are re-pointed in the same
-  /// transaction.
-  ///
-  /// `false` unless the pair is still exactly as described, which is the whole of the
-  /// safety here. Half a swap would leave two rows each recording the other's photo
-  /// as its own — the state this exists to repair, written down as fact — and so is a
-  /// *whole* swap of two rows that no longer hold the bytes the caller proved, which
-  /// is what a second worker on the same pair does to a swap the first one already
-  /// took: it trades the two rows straight back, and leaves the library with rows and
-  /// packets pointing at each other's sources. So the guard is the two content hashes
-  /// as well as the two paths.
-  ///
-  /// That is also why the caller needs no lock of its own. The proof is read some time
-  /// before this runs — it costs a file read the single-row rename never does — and
-  /// between the two the other worker may already have moved both rows. Re-checking
-  /// the hashes here, inside the one transaction, on this connection's one mutex,
-  /// makes the write validate the state it was proved against instead of trusting that
-  /// nothing happened since. A `false` answer therefore means either "no such pair"
-  /// or "already settled": the caller tells those apart by reading the row, which is
-  /// the same reading it started from.
-  ///
-  /// This method reads no source file, so the hashes it is handed are the entire
-  /// difference between a rename and a guess.
+  /// Swap two source paths in one transaction, validating their hashes.
   pub fn exchange(
     &self,
     at: &str,
@@ -1124,12 +711,7 @@ impl Manifest {
     if both != 2 {
       return Ok(false);
     }
-    // A unique key cannot be traded in one statement: whichever row moves first
-    // lands on the other's, so a single `UPDATE` fails on its own second half.
-    // The scratch prefix is the third name neither path has, and the transaction
-    // is what keeps it invisible — an abort leaves both paths where they were.
-    // It starts with [`PENDING`] for the sake of the argument that nothing can
-    // leak here: a row caught mid-exchange would claim nothing, not somewhere.
+    // Use a temporary pending key to exchange unique source paths atomically.
     tx.execute(
       "UPDATE photos SET src_path = ?3 || src_path \
         WHERE src_path IN (?1, ?2)",
@@ -1167,19 +749,7 @@ impl Manifest {
     Ok(true)
   }
 
-  /// Every row the cluster pass can stand on, in one read.
-  ///
-  /// Two kinds, and the `WHERE` says which. Rows that name a source they duplicate:
-  /// every link of every chain, whatever they have become since, because a
-  /// duplicate that errored or went `gone` on a later run still carries the `near_of`
-  /// the next link points at. And rows that claim a file: the only places a chain
-  /// can land, `gone` ones included — a keeper whose source walked off the library
-  /// has to read as *gone*, which is a finding, rather than as a row that never
-  /// existed, which is a dead end with nothing to say about itself.
-  ///
-  /// Everything else is neither a link nor a landing, and a library of seventy-five
-  /// thousand photos has no reason to hand over seventy-five thousand rows to answer
-  /// a question about the ten thousand that were folded into something.
+  /// Read duplicate links and rows with output files for the cluster pass.
   pub fn cluster_rows(&self) -> Result<Vec<ClusterRow>> {
     let conn = self.conn();
     let mut stmt = conn.prepare(
@@ -1203,15 +773,7 @@ impl Manifest {
     Ok(rows)
   }
 
-  /// Mark rows under `root` whose source file vanished as `gone`. Outputs
-  /// are never deleted; this only records reality in the manifest. Excluded
-  /// rows are skipped: that decision is about the contents, so it outlives
-  /// the original.
-  ///
-  /// The list of what *may* be retired comes from [`Status::in_library`] rather
-  /// than from a pair of `!=`, so a `status` this build has no name for is left
-  /// exactly as it is. Retiring a row is a reclassification, and reclassifying a
-  /// row nobody can read is the one way a bad value could stop being a finding.
+  /// Mark unseen sources under a root as gone, leaving outputs intact.
   pub fn mark_gone(
     &self,
     root: &str,
@@ -1248,13 +810,7 @@ impl Manifest {
     Ok(n)
   }
 
-  /// How many rows hold `status`.
-  ///
-  /// For the places that report a standing fact about the library rather than
-  /// one thing a run did. Those have no number of their own, and remembering one
-  /// per run is how a count goes stale: the row is the record, so the count
-  /// comes out of the row. One indexed scan, and the caller that needs it is the
-  /// run with nothing else to do.
+  /// Count rows with a status.
   pub fn count_status(&self, status: Status) -> Result<usize> {
     let conn = self.conn();
     let n: i64 = conn.query_row(
@@ -1265,12 +821,7 @@ impl Manifest {
     Ok(n as usize)
   }
 
-  /// Every photo a run could not decide, with the reason it left behind.
-  ///
-  /// A failure has no folder, so this is the only place one can be read: the
-  /// source is untouched and always openable, the reason lives here and nowhere
-  /// else. Ordered by `src_path` so two runs over an unchanged library print the
-  /// same list — the same reason every other listing sorts.
+  /// Failed photos and their reasons, sorted by source path.
   pub fn failures(&self) -> Result<Vec<Failure>> {
     let conn = self.conn();
     let mut stmt = conn.prepare(
@@ -1287,22 +838,7 @@ impl Manifest {
     Ok(rows.filter_map(|r| r.ok()).collect())
   }
 
-  /// Every row whose `status` column holds something this build has no name
-  /// for, in `src_path` order.
-  ///
-  /// The finding behind [`Status::from_str`] having no fallback. Nothing else
-  /// can be said about such a row and nothing else is done to it: it is left out
-  /// of every listing, never weighed by `stats`, never requeued, never retired,
-  /// and the whole library is not held hostage to it — which is why this is a
-  /// query of its own rather than a variant on [`Status`] that everything would
-  /// then have to tolerate.
-  ///
-  /// [`ingest`] asks it once, before building the queue, so that one unreadable
-  /// row costs the run one photo rather than every photo in it.
-  ///
-  /// Tested against [`Status::ALL`] in SQL, not by reading every row: a library
-  /// of seventy-five thousand photos answers this in one scan either way, and a
-  /// row that failed to parse could not be handed back to be reported.
+  /// Rows with statuses this build cannot parse, sorted by source path.
   pub fn unreadable_rows(&self) -> Result<Vec<UnreadableRow>> {
     let conn = self.conn();
     let (placeholders, statuses) = Status::placeholders(&Status::ALL);
@@ -1324,26 +860,17 @@ impl Manifest {
     Ok(rows.filter_map(|r| r.ok()).collect())
   }
 
-  /// Counts for `photo-collect stats`. `min_category` is the probability at
-  /// which a question counts as a category a photo has, so the breakdown uses
-  /// exactly the floor the rest of the tool uses.
+  /// Compute library statistics using the category threshold.
   pub fn stats(&self, min_category: f64) -> Result<Stats> {
     let conn = self.conn();
-    // Every row, under the name its own column holds: a status this build has no
-    // name for shows up there under that name rather than folded into one of the
-    // seven — which is why this is the one breakdown carrying no status guard.
+    // Include unknown statuses in this report.
     let by_status = group_counts(
       &conn,
       "SELECT status, COUNT(*) FROM photos \
          GROUP BY status ORDER BY status",
       &[],
     )?;
-    // Every guard from here on asks the type first: a row nobody can read is
-    // reported by a rebuild, not weighed here as a photo. `by_decision` spans the
-    // whole library — keepers, exclusions and retired rows all had one — so it is
-    // bounded by the seven rather than by [`Status::in_library`]. A row outside
-    // the seven is a decision this build cannot name, so it belongs in no count
-    // of them.
+    // Count decisions only for known statuses.
     let (named, all) = Status::placeholders(&Status::ALL);
     let by_decision = group_counts(
       &conn,
@@ -1359,40 +886,19 @@ impl Manifest {
             params![Status::Placed.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-    // Exact duplicates also record `near_of`; only near-duplicates record
-    // the distance to it.
+    // Only near-duplicates have a distance.
     let near_flagged: i64 = conn.query_row(
             "SELECT COUNT(*) FROM photos WHERE near_of IS NOT NULL AND near_dist IS NOT NULL",
             [],
             |r| r.get(0),
         )?;
-    // Retired rows that go on naming a JPEG, which is what makes the `gone` count
-    // on the line above it legible: see [`Stats::gone_with_output`] and the
-    // sentence `Cmd::Stats` prints from it. `out_path != ''` because a row from
-    // before the empty-string cleanup exists too, and naming nothing is not
-    // naming a file.
+    // Count retired rows that still have outputs.
     let gone_with_output: i64 = conn.query_row(
             "SELECT COUNT(*) FROM photos WHERE status = ?1 AND out_path IS NOT NULL AND out_path != ''",
             params![Status::Gone.as_str()],
             |r| r.get(0),
         )?;
-    // Categories are not a column of their own: they are read back out of the
-    // answers, so a retired question never leaves a stale label behind and a new
-    // one appears in the breakdown the moment the code asks for it. A row with
-    // nothing in its JSON is simply not counted rather than counted as a zero.
-    //
-    // Nor are rows that are out of the library. An excluded photo keeps its
-    // answers — its `decision` and those numbers are the story of why it was
-    // thrown out — and counting them would make `categories:` describe the pile
-    // in `exclude/` beside the keepers, right above a `placed:` line that counts
-    // only what is left. Duplicates never reached the model, so they have no
-    // answers to contribute either.
-    //
-    // The list is [`Status::in_library`], which is the same one `mark_gone` asks,
-    // rather than a pair of statuses to exclude: that way a status this build has
-    // no name for falls outside as a matter of course, on the ground that a row
-    // nobody can read gets reported rather than weighed — not because somebody
-    // added it to a list of things to leave out.
+    // Tally categories from answers in library rows.
     let (library, library_values) =
       Status::placeholders(&Status::in_library());
     let by_category = {
@@ -1421,22 +927,7 @@ impl Manifest {
     })
   }
 
-  /// Everything the occasion grouper reads: `(src_path, taken_at, mtime_ns)` for
-  /// rows that are placed **or** already carry an occasion id, and whether each is
-  /// still placed. The second half is what clears a photo that left the library
-  /// — dragged into `exclude/`, retired as `gone`, reprocessed and not yet put
-  /// back — instead of leaving it a member of an afternoon it has left. Those
-  /// rows are read and then ignored by the grouping itself: a photo you threw out
-  /// does not belong to the party, and it must not help reach `min_photos`.
-  ///
-  /// Both halves of that are the same question — [`Status::is_groupable`] — so
-  /// the `WHERE` is built from the statuses that answer it rather than from one
-  /// constant, and `placed` is asked of the type on the way out. A third status
-  /// that meant "in the library" would join both lists at once, or neither, but
-  /// could not be grouped by this query and ungrouped by the pass reading it.
-  ///
-  /// Rows with no `taken_at` are left out entirely: nothing can be derived from
-  /// them, and an id would be a guess wearing a timestamp.
+  /// Read timestamps and prior occasion ids for grouping.
   pub fn occasion_rows(&self) -> Result<Vec<OccasionRow>> {
     let conn = self.conn();
     let groupable: Vec<Status> = Status::ALL
@@ -1460,9 +951,7 @@ impl Manifest {
           taken_at: r.get(1)?,
           mtime_ns: r.get(2)?,
           occasion_id: r.get(3)?,
-          // A status nothing can read is not groupable, and is not *hidden* by
-          // that either: [`Manifest::unreadable_rows`] is where a value nobody
-          // has a name for gets reported.
+          // Unknown statuses are reported separately.
           placed: Status::from_str(&status)
             .is_ok_and(|s| s.is_groupable()),
         })
@@ -1472,27 +961,7 @@ impl Manifest {
     Ok(rows)
   }
 
-  /// Write the ids a regroup produced, and drop the labels whose occasion it no
-  /// longer makes, in one transaction.
-  ///
-  /// Half a library grouped is worse than none grouped: the next pass derives its
-  /// offset from whatever is there, so a refresh has to land whole or not at all.
-  ///
-  /// The `DELETE` belongs in the same breath as the ids because an occasion id is a
-  /// *derived* key. An occasion that gains an earlier photo has a different id, and a
-  /// row left behind at the old one describes an afternoon nothing lists any more —
-  /// while the afternoon itself, under its new id, has no label and will be named
-  /// again. That is what a name is now: a cache entry keyed by a value the grouping
-  /// hands out, so when the key goes the entry goes, and one regrouped afternoon
-  /// costs one request rather than a table that only ever grows. Doing it here and
-  /// not in a separate pass is what keeps `occasion_names` a list of the library's
-  /// occasions, which is the only reason [`Manifest::name_counts`] can count it
-  /// plainly.
-  ///
-  /// The count it gives back is how many labels that deleted, which a caller prints
-  /// rather than swallows: with `[occasions].name` off a label is the one value in
-  /// this database nothing recomputes, so a regroup that quietly retires three of
-  /// them has cost a person's typing and left no trace of having done it.
+  /// Write occasion ids and remove labels for deleted ids atomically.
   pub fn set_occasions(
     &self,
     changes: &[(String, Option<String>)],
@@ -1515,29 +984,7 @@ impl Manifest {
     Ok(dropped)
   }
 
-  /// Which occasions to list, and how many.
-  ///
-  /// `since` is a prefix of an occasion id — `2024`, `202406`, `20240615` — and
-  /// ids are timestamps, so a plain string comparison is the date filter. A day
-  /// at most: an id has a `-` in the ninth place and `-` sorts before any digit,
-  /// so a longer prefix would sort after every occasion on the day it names
-  /// (`occasion::since_filter` is what cuts the value). An unbound `since`
-  /// compares an occasion id against itself, which is true for every row and costs
-  /// nothing.
-  ///
-  /// `occasion` is an exact id: one afternoon read in full.
-  ///
-  /// The queries are on purpose: the aggregate picks and orders the page, and
-  /// only the occasions actually being printed pay for what they print — their
-  /// answers, and their label. Joined instead, the aggregate would have to
-  /// group by `n.name` alongside the id, and `EXPLAIN QUERY PLAN` says what that
-  /// costs: a `USE TEMP B-TREE FOR GROUP BY` and a second one for the ordering, so
-  /// the whole library is read and sorted before `LIMIT` can stop anything.
-  /// Grouped on the id alone it walks `photos_occasion` in order and stops at the
-  /// page, which is why the label is a lookup in the loop below rather than a join
-  /// up here. [`Manifest::unnamed`] is the other half of the same rule: it filters
-  /// on the label instead of reading it, which is what lets it run unpaginated over
-  /// a library that has been named already for the cost of one indexed scan.
+  /// List occasions with filters and a page limit.
   pub fn occasions(
     &self,
     listing: &Listing,
@@ -1563,9 +1010,7 @@ impl Manifest {
       .filter_map(|r| r.ok())
       .collect();
 
-    // One primary-key read per printed occasion, so at most `limit` of them —
-    // the join's other half, paid by the page that needed it instead of by
-    // every grouped row in the library.
+    // Fetch labels only for the requested page.
     let mut label = conn.prepare(
       "SELECT name FROM occasion_names WHERE occasion_id = ?1",
     )?;
@@ -1573,11 +1018,7 @@ impl Manifest {
     let mut details = conn.prepare(OCCASION_ROWS)?;
     let mut occasions = Vec::with_capacity(heads.len());
     for (head_id, head_photos) in heads {
-      // No row is the ordinary case — most afternoons nobody has named — but
-      // any *other* failure has to surface rather than print a named occasion as
-      // an unnamed one. A row that holds nothing is not a third case: `name` is
-      // `NOT NULL`, so the absence of a row is the only way an occasion reads
-      // unnamed, here and in [`Manifest::unnamed`] alike.
+      // A missing label row means unnamed; other errors are failures.
       let name = match label
         .query_row(params![&head_id], |r| r.get::<_, String>(0))
       {
@@ -1595,11 +1036,7 @@ impl Manifest {
       ));
     }
 
-    // `grouped` under `placed` is the honest half of the footer: a library whose
-    // timestamps disagree about the timezone groups poorly, and that shows up
-    // only as photos belonging to no occasion at all. The occasion count is over
-    // the whole library, not the page, because `--limit` hides the total and a
-    // page of 30 out of 412 has to be able to say so.
+    // Report totals beyond the requested page.
     let (placed, grouped, occasions_total) = conn.query_row(
       "SELECT COUNT(*), COUNT(occasion_id), \
              (SELECT COUNT(DISTINCT occasion_id) FROM photos \
@@ -1616,26 +1053,7 @@ impl Manifest {
     })
   }
 
-  /// Every occasion with no label, oldest first: the naming pass's queue.
-  ///
-  /// Unpaginated, because there is nobody looking at a page — the pass runs at the
-  /// end of a run, over the library, and an occasion it skips because it was not in
-  /// the newest thirty is an occasion that stays nameless until someone thinks to ask.
-  /// That is affordable only because the missing label is the whole filter: an
-  /// already-named library answers this with one scan of `photos_occasion` and a
-  /// primary-key probe per occasion, and returns nothing, so the pass prints nothing
-  /// and no request is built.
-  ///
-  /// Oldest first for the same reason the caption queue is: a run that is killed
-  /// leaves your history labelled rather than last weekend's photos.
-  ///
-  /// The predicate is on rows, not on groups, and that is sound only because
-  /// `occasion_names` holds at most one row per id and every row of an occasion
-  /// carries the same id — so excluding the rows of a labelled occasion excludes the
-  /// occasion, and cannot halve an unlabelled one. And `name` being that row's only
-  /// column, and `NOT NULL`, is what lets this filter on *no row* instead of on a
-  /// null column: there is no such thing as a row here that says nothing, and the
-  /// schema says so rather than this query having to.
+  /// Return every unnamed occasion, oldest first, for the naming pass.
   pub fn unnamed(&self, category_min: f64) -> Result<Vec<Occasion>> {
     let conn = self.conn();
     let mut select = conn.prepare(
@@ -1658,16 +1076,7 @@ impl Manifest {
     Ok(out)
   }
 
-  /// What one occasion's keepers say about themselves, for the pass that names
-  /// them: every caption in capture order, and the distinct landmark claims among
-  /// them in the order they first appear.
-  ///
-  /// Everything rather than a sample, because how many to quote is the naming
-  /// pass's decision (`occasion` takes an even spread) and because "the first
-  /// twelve" is the worst sample of an occasion there is: the cake, the cake, and
-  /// the cake. A caption on a row that has since left `final/` is quoted too — it
-  /// was true of the photo when it was written, and the occasion, not the row, is
-  /// what is being described.
+  /// Return all captions and distinct landmark claims for naming, in capture order.
   pub fn occasion_text(
     &self,
     occasion_id: &str,
@@ -1698,26 +1107,7 @@ impl Manifest {
     Ok(text)
   }
 
-  /// Write one occasion's label.
-  ///
-  /// Called by [`crate::occasion::name`] for an occasion that has no label, and by
-  /// nothing else — which is the whole of the hand's protection, and why there is no
-  /// `--name` any more: the queue the pass walks is *occasions with no row here*, so a
-  /// label that stands is never asked about again, whether a model wrote it last
-  /// night or you wrote it with the `UPDATE` below. `upsert` leaves `alt` out of its
-  /// `SET` list for the same shape of reason: a statement should not be able to say
-  /// something it was not asked about.
-  ///
-  /// A label you did not like is re-derived by a delete and a run, not by a flag:
-  ///
-  /// ```sh
-  /// sqlite3 $XDG_STATE_HOME/photo-collect/db.sqlite3 \
-  ///   'DELETE FROM occasion_names WHERE occasion_id = '"'"'20240615-180000'"'"''
-  /// ```
-  ///
-  /// And `occasion_names` has no third column because nothing reads one: when the
-  /// label was decided was the one question a derived value answers by *being*
-  /// derived — it is as old as the captions it was made from, and re-derivable.
+  /// Write or replace one occasion label; existing labels are not requested again.
   pub fn set_name(
     &self,
     occasion_id: &str,
@@ -1732,13 +1122,7 @@ impl Manifest {
     Ok(())
   }
 
-  /// How much of the library has been named.
-  ///
-  /// Both numbers are over the occasions the grouping makes, and the denominator is
-  /// the point: 400 of 412 is a library that has been named, and 400 of 4000 is a
-  /// library where the pass has not run in a while. `named` needs no filter because
-  /// [`Manifest::set_occasions`] already dropped the labels whose occasion is gone —
-  /// every row in that table is an occasion someone can list.
+  /// Count current occasions and how many have labels.
   pub fn name_counts(&self) -> Result<NameCounts> {
     let conn = self.conn();
     let (occasions, named) = conn.query_row(
@@ -1751,20 +1135,7 @@ impl Manifest {
     Ok(NameCounts { occasions, named })
   }
 
-  /// A library-wide value, or `None` when nothing has recorded one.
-  ///
-  /// Two keys exist ([`CRITERIA`], [`CAPTION_PROMPT`]) and both answer the same
-  /// question about a different column: *what was this library decided under last*.
-  /// They are read once per run, by [`crate::pipeline`], to work out whether any of
-  /// the rows already on disk were decided by something other than the settings in
-  /// front them — which is the question six flags used to have handed in by hand.
-  ///
-  /// `None` is a real answer and not a zero: *never recorded* means no criteria have
-  /// been applied to this library and no caption written under any prompt, which is
-  /// why a missing row means "leave every row alone" rather than "everything is
-  /// current". A database written by `rebuild` is exactly this state, and it is the
-  /// right one for it: the rows it wrote came out of folders, not out of a policy, so
-  /// it has no policy to be stale against.
+  /// Read a library-wide policy value; missing metadata is not a current policy.
   pub fn meta(&self, key: &str) -> Result<Option<String>> {
     let conn = self.conn();
     let value = conn
@@ -1777,13 +1148,7 @@ impl Manifest {
     Ok(value)
   }
 
-  /// Record a library-wide value.
-  ///
-  /// The write belongs to whatever pass *finished* the work the key describes —
-  /// reclassification for [`CRITERIA`], the caption pass for [`CAPTION_PROMPT`] — so
-  /// a run that died halfway leaves the old value and does the work again. Both keys
-  /// are caches in the sense the schema's note means: losing one costs a recomputation
-  /// from columns the JPEGs already carry, never a decision.
+  /// Record a policy only after its associated pass finishes successfully.
   pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
     let conn = self.conn();
     conn.execute(
@@ -1794,16 +1159,7 @@ impl Manifest {
     Ok(())
   }
 
-  /// Every row the folders hold that has an answer behind it, for the
-  /// reclassification pass.
-  ///
-  /// The two filters are the two halves of "this row was decided by somebody", which
-  /// is the only kind of row the pass may reconsider. Rows with no `answers` are out:
-  /// the size floor excludes by rule and writes no probabilities, and a rebuilt packet
-  /// that lost its `ans=` says nothing about what it was asked — reclassifying either
-  /// would be reading a decision out of an empty column. Duplicate, failed and retired
-  /// rows are out because they hold no folder, so there is nothing to move and no word
-  /// the folders would honour.
+  /// Return placed or excluded rows with stored answers for reclassification.
   pub fn folder_rows(&self) -> Result<Vec<Record>> {
     let conn = self.conn();
     let (ph, vals) =
@@ -1820,23 +1176,9 @@ impl Manifest {
     Ok(rows)
   }
 
-  /// Keepers whose stored answers say nothing about one question, oldest first.
+  /// Return keepers missing one question, oldest first; `all` selects every keeper.
   ///
-  /// The queue for [`crate::backfill`], and the same three tests
-  /// [`Manifest::caption_targets`] uses are the whole rule: placed, kept, and
-  /// holding an output JPEG. The photo being asked about is that JPEG rather than
-  /// the source, so a backfill never touches the source tree, decodes nothing, and
-  /// cannot change which folder anything is in.
-  ///
-  /// The `answers` column travels along so the merge has something to merge into
-  /// without a second read per photo. The `instr` test is a prefilter on the JSON
-  /// text, quoted so `"art"` cannot match inside `"screenshot"`; the caller parses
-  /// the object and checks properly before spending a request, so what this can
-  /// cost is a few keepers handed to a pass that then says "already answered",
-  /// never a number written twice or a photo asked about twice.
-  ///
-  /// `all` drops the missing-key test and revisits every keeper, which is what a
-  /// second run after a bad calibration wants.
+  /// Targets use output JPEGs and carry existing answers for merging.
   pub fn backfill_targets(
     &self,
     id: &str,
@@ -1868,16 +1210,7 @@ impl Manifest {
     Ok(rows.filter_map(|r| r.ok()).collect())
   }
 
-  /// Store one row's answers, and nothing else beside them.
-  ///
-  /// Targeted like [`Manifest::set_caption`] rather than written through
-  /// [`Manifest::upsert`], which replaces every column an ingest owns: a pass that
-  /// revisits a finished keeper to add one number must not rewrite that photo's
-  /// folder, capture time or hashes on the way past, and a hand's move is exactly
-  /// the sort of thing an `upsert` driven off stale memory would undo.
-  ///
-  /// Returns false when no row was updated — the photo left the library while its
-  /// request was in flight, which is worth knowing rather than assuming away.
+  /// Update only stored answers; return false if the row disappeared in flight.
   pub fn set_answers(
     &self,
     src_path: &str,
@@ -1891,18 +1224,7 @@ impl Manifest {
     Ok(updated > 0)
   }
 
-  /// How many keepers still hold answers that do not cover the current questions.
-  ///
-  /// The number a one-question migration cannot fix, printed so the operator learns
-  /// what the next `ingest` will spend rather than finding out from its summary line:
-  /// a keeper that owes *any* question goes back to the model under `Cause::Reask`
-  /// and is asked the whole set again.
-  ///
-  /// Same quoted-substring prefilter as [`Manifest::backfill_targets`], and the same
-  /// reason it is safe to trust here: the ids are this build's own, they are matched
-  /// inside their own quotes, and a row with no `answers` at all counts as predating
-  /// them, which is what [`Answers::covers_current`] means of a row the model was
-  /// never asked about.
+  /// Count keepers whose answers do not cover every current question id.
   pub fn keepers_predating(&self, ids: &[&str]) -> Result<usize> {
     let conn = self.conn();
     let mut stmt = conn.prepare(
@@ -1926,28 +1248,9 @@ impl Manifest {
     )
   }
 
-  /// Keepers waiting for a caption, oldest first — and oldest-first
-  /// really is the order the description pass consumes them, because
-  /// `describe::drain` takes from the *front* of the queue, which
-  /// `the_pool_works_through_the_queue_in_order` pins. Worth stating
-  /// outright: a `Vec::pop` here would quietly reverse it, and since
-  /// `alt` is the resume marker, which end of a 30000-photo backfill you
-  /// have when you stop the run is exactly what this ordering decides.
+  /// Return keepers needing captions, oldest first; `all` selects every keeper.
   ///
-  /// Keepers only, and only rows that have an output to describe: a row with
-  /// `status = placed` but no decision was never declared a keeper by anything,
-  /// and an exclusion has left the library, so captioning either would pay a
-  /// generation for a photo nobody is going to look at. That is the waste this
-  /// step is built to avoid.
-  ///
-  /// `all` drops the `alt IS NULL` test and revisits every keeper, and one thing
-  /// sets it: the prompt recorded on the library is not the one in this binary, so
-  /// every sentence in it answers a question nobody is asking any more. See
-  /// [`crate::pipeline`]'s `captions`, which is where that comparison lives. Note
-  /// that the JPEG is what is read, not the original — the output is already
-  /// resized and oriented, so a backfill never needs the source tree. It is
-  /// stamped, so `crate::model::Prompt` takes the packet off before the bytes go
-  /// anywhere.
+  /// Targets use output JPEGs; model prompts strip their provenance packets.
   pub fn caption_targets(
     &self,
     all: bool,
@@ -1988,19 +1291,7 @@ impl Manifest {
     Ok(updated > 0)
   }
 
-  /// The one place a caption is *kept* across a rewrite rather than written.
-  ///
-  /// Its own statement rather than a column of [`SELECT_COLS`], for the reason
-  /// spelled out there: a row fetch should not look like it knows the caption,
-  /// because the passes that fetch rows must not touch it. This is the one pass
-  /// that must: a photo being encoded again is coming off a source that holds no
-  /// sentence, and the packet it is written with has to carry the one somebody
-  /// paid for, or the file — where a rebuild looks — goes quiet while the column
-  /// goes on claiming a caption and retires the photo from every later pass that
-  /// would write one.
-  ///
-  /// `Manifest::captions` reads the column too, and that one is a keyword scan for
-  /// `grep`; this is the read that means "what does this row say".
+  /// Read one row's stored caption for preservation during re-encoding.
   pub fn caption_of(&self, src_path: &str) -> Result<Option<String>> {
     let conn = self.conn();
     let alt = conn
@@ -2030,31 +1321,14 @@ impl Manifest {
     })
   }
 
-  /// A keyword scan over the captions: photos whose alt text or landmark contains
-  /// every one of `terms`.
+  /// Find keepers whose captions or landmarks contain every term, newest first.
   ///
-  /// A keyword scan, and named for what it is. Matching on meaning wants an
-  /// embedding of `alt` scanned by cosine distance — the same shape as the
-  /// perceptual-hash index — and that wants an embedding source this build does
-  /// not have yet, so this is the stopgap and it is called `grep` rather than
-  /// `search` so nobody mistakes a word match for a thought.
-  ///
-  /// `instr` and not `LIKE`: `%` and `_` are ordinary characters in a phrase a
-  /// human typed, and `instr` needs no escaping to treat them that way. Both
-  /// sides are lowered with `lower`, which in SQLite means ASCII only, so the
-  /// terms are lowered the same way rather than with Rust's Unicode one.
-  ///
-  /// Every term has to appear (`sandcastle dusk` means a dusk sandcastle, not
-  /// either), which is the stricter reading and the one that fails loudly: an
-  /// `OR` would return the whole beach and look like a working search.
+  /// Matching is ASCII-case-insensitive keyword search, not semantic search.
   pub fn captions(
     &self,
     terms: &[String],
     limit: usize,
   ) -> Result<(Vec<CaptionHit>, CaptionCounts)> {
-    // One placeholder per term, reused inside each arm of the pair: a numbered
-    // parameter can appear twice in a statement, which is what keeps the arity
-    // countable in the string built below.
     let mut sql = String::from(
       "SELECT out_path, alt, landmark FROM photos \
              WHERE status = ?1 AND decision = ?2 AND alt IS NOT NULL",
@@ -2066,10 +1340,7 @@ impl Manifest {
         p = i + 3
       ));
     }
-    // The limit is interpolated rather than bound: LIMIT wants an integer and
-    // this is a `usize` off clap, so there is no operator text to inject, and
-    // binding it as text instead would leave the statement relying on SQLite's
-    // idea of when a string is a number.
+    // Clap supplies a usize, so interpolating LIMIT cannot inject SQL text.
     sql.push_str(&format!(
       " ORDER BY COALESCE(taken_at, '') DESC, src_path LIMIT {limit}"
     ));
@@ -2078,8 +1349,7 @@ impl Manifest {
       Decision::Keep.as_str().into(),
     ];
     args.extend(terms.iter().map(|t| t.to_ascii_lowercase()));
-    // The guard goes before the counts: `caption_counts` takes the same lock, and
-    // the connection behind it is not re-entrant.
+    // Release the connection lock before taking it again for counts.
     let hits = {
       let conn = self.conn();
       let mut stmt = conn.prepare(&sql)?;
@@ -2108,10 +1378,7 @@ struct OccasionPhoto {
   answers: Option<String>,
 }
 
-/// The rows under one `occasion_id`, in capture order. One statement text for the
-/// two readers of an occasion's rows — the listing, and the naming queue — because
-/// "in capture order" is a claim about both, and an occasion whose captions come out
-/// in a different order than its filenames do is a bug neither reader would see.
+/// Shared capture-ordered row query for occasion listings and naming.
 const OCCASION_ROWS: &str =
   "SELECT taken_at, mtime_ns, out_path, answers FROM photos \
         WHERE occasion_id = ?1 \
@@ -2134,11 +1401,7 @@ fn rows_of(
   Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
-/// What an occasion's rows say about it: filenames, span, category tally.
-///
-/// Everything an `Occasion` knows except its label, which is a lookup on the id and
-/// not a fact about these rows — which is also why the naming queue, which is
-/// selected *by* having no label, can build one without reading that table again.
+/// Build an occasion's filenames, span, and category tally from its rows.
 fn occasion_of(
   id: String,
   photos: i64,
@@ -2171,20 +1434,10 @@ fn occasion_of(
   }
 }
 
-/// The end of an occasion's span, measured on the clock the id is spelled on.
+/// Return the latest timestamp on the occasion id's clock family.
 ///
-/// `taken_at` mixes two clocks — EXIF stamps are local, the mtime fallback is
-/// UTC — so a plain `MAX(taken_at)` picks whichever family sits further right on
-/// the wall rather than whichever photo went in last. With the library's offset
-/// to the west the mtime family runs ahead of the camera's, and a thirty-minute
-/// evening prints as a five-hour one. The id names one clock, so the span is
-/// taken over the rows that share it, using the same test the grouper votes on.
-///
-/// This cannot stretch an occasion whose only photo on the id's clock is also its
-/// first: that occasion prints as an instant, which is the truth about that clock.
-/// The `or` covers an occasion with nothing at all on the id's clock — which a
-/// refreshed library does not have, the id being one of these rows — where the
-/// answer across both is better than printing a hole.
+/// EXIF local times and mtime fallback UTC values are not directly comparable;
+/// use the other family only when the id's family has no rows.
 fn span_end(id: &str, rows: &[OccasionPhoto]) -> Option<String> {
   let latest = |from_fallback: bool| {
     rows

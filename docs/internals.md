@@ -34,6 +34,15 @@ Stopping is a stop, not an abort — **for the deciding pass**. `ingest` finishe
 
 A caption pass that gives up ends the run instead: `describe::run` returns `Err`, and `ingest` propagates it, so the occasion names and the summary line are not reached either. The asymmetry is real and worth knowing rather than smoothing — a decision stop protects the passes after it from a half-decided library, while a caption failure says nothing about the decision. What it costs is that night's labels, which the next run derives anyway, and an error message where the summary line would have been.
 
+### Processing invariants
+
+- Retirement requires complete scans of populated roots. Unreadable, missing, or empty roots preserve their rows.
+- Content-hash relocation runs before decoding or model requests. A single-row move requires a vacated path in a scanned root; matching filenames break ties between duplicate rows. Exchanged files require reciprocal content hashes and recheck both hashes in the update transaction.
+- Reclassification uses stored answers without calling a model. It moves a row only when its current folder still matches the folder predicted by the recorded criteria; disagreement is treated as a hand move. Stored decisions are reused for output refills only when the source hash still matches.
+- An exact-duplicate result is refused when it contradicts the row's recorded source hash and the row still has an output. Near duplicates remain allowed because edits can legitimately change a photo's hash.
+- Only nonempty outputs count as present. Previous outputs are preserved until replacement succeeds, publication writes the manifest row before renaming the staged `.part` file, and deletion fails closed when another row still claims the file or the manifest cannot be read.
+- Metadata and thumbnail failures never block photo placement. Thumbnails are generated with the keeper encode and can be refilled independently.
+
 ## describe
 
 A different model than the one that decides. `decide` asks sixteen yes/no questions and reads a calibrated probability off one token — zero generated tokens, and no way to say anything that is not one of those sixteen. A caption needs a vision-language model with a generative head (`[describe].url`, e.g. `lfm-vl`), served by the same `llama-server` binary on its ordinary OpenAI-compatible endpoint.
@@ -42,7 +51,7 @@ So what is left there is a prompt and a parser. The request, the retries, and th
 
 The purpose is **accessibility first**: alt text for a screen reader, and a sentence that survives a photo being emailed somewhere its filename cannot follow. Search over the captions is a bonus that falls out of having them, and `photo-collect grep` is the keyword stopgap, named for what it is.
 
-Cost is the reason for the two rules that follow. A decision request generates no tokens; a caption generates tens, so the pass is opt-in (`[describe].enabled`) and runs over **keepers only**, after triage — captioning the pile about to be excluded is pure waste. `photos.alt` is the resume marker, but unlike `answers` it is a plain one: NULL means never asked, so the column carries its own progress and a run that is killed resumes where it stopped. There is no prompt recorded in `meta` to invalidate it. Re-captioning a whole library because a sentence was reworded is a hundreds-of-photos request fired off by an editor change nobody meant as a migration, and the only thing a stale caption costs is an older sentence about the same photo. Editing the prompt to mean something *different* is the case that would need it — and the answer there is a deliberate flag, not an implicit one on every run that follows the edit.
+Captions are opt-in (`[describe].enabled`) and run over keepers only because they generate text, unlike the fixed-question decision request. `photos.alt` tracks keepers that still need captions. `meta.caption_prompt` records the prompt used by the last successful pass: a changed prompt selects all keepers, while missing or unchanged metadata selects only rows with a NULL `alt`. The metadata is written only after a successful pass, so interrupted work is retried rather than treated as current.
 
 ## backfill
 
@@ -56,7 +65,7 @@ The resume marker is the key itself — a keeper whose `answers` mentions the qu
 
 ## thumbs
 
-A folder of small JPEGs beside the two answer folders, so that another program can draw a wall of photographs without fetching the library. What it is for lives in [README](../README.md#what-gets-written); what lives here is why it is not a third answer folder, and why the two rules about where it is written are load-bearing rather than stylistic.
+A folder of small JPEGs beside the two answer folders, so that another program can draw a wall of photographs without fetching the library. What it is for lives in [README](../README.md#triage-and-output); what lives here is why it is not a third answer folder, and why the two rules about where it is written are load-bearing rather than stylistic.
 
 **It is not a `Folder`, and the enum is the reason.** `Folder` is the verdict table: `status`, `decision`, `of_status`, and the pair that `reconcile` reads as *the answer*. A thumbnail variant in it would be read as a third answer about every photo standing in that folder, and the consequences arrive immediately — every thumbnail becomes a JPEG in a verdict folder that no row claims, which is an orphan finding per keeper, a `rebuild --dry-run` that exits non-zero about a cache, and a recovered library holding twice as many photos as the library has. So `thumbs/` hangs off the layout by `Dirs::thumbs_dir`, outside `answers()`, outside `jpegs()` and outside every sweep that asks a folder what it says about a photo. `a_rebuild_never_sees_the_thumbnails` is the test that keeps it out.
 
@@ -112,6 +121,40 @@ The claim that the files are the record, made testable. The write side puts ever
 **A failure is the one row a rebuild cannot see, and it does not pretend otherwise.** A photo the model refused, or a file this build cannot decode, wrote nothing — so after a rebuild the library simply has no row for it, and the next ingest walks the source, asks again from the beginning, and files it. That is the retry rather than a gap: an error is a to-do item, and a recovery that quietly filled one in would be a decision nobody made. It is also why a failure keeps no content hash on its row. A row with one enters the dedup index at the next `load_hashes`, and a photo that was never placed must not start answering for other people's bytes — `process_file` gives back its index claim for exactly that reason, and a rebuild that invented one would hand it back one database swap later, under a library that now files a burst's remaining frames `dup_exact` of a failure.
 
 **Nothing is asked for that the files cannot answer.** A rebuild takes no arguments beside the folders and `--dry-run` because there is no value left that a photo does not carry: a row's identity is whatever its packet spells, so the same two folders rebuild to the same library with the share mounted and with it asleep. That was not always true — a digested folder had to be resolved against a mounted tree, and the recovery refused to run until the value it was hashed with was handed to it. What is still refused is the one thing a folder genuinely cannot say: `[occasions].name` on with nobody to ask, which is turned down before a packet is read rather than discovered four hundred occasions in.
+
+## cluster
+
+The keeper's JPEG carries the `dup=` names for sources folded into it. Duplicates do not get their own output files, so this list is the only way a rebuild can remember them. The list is a bounded cache, not another decision record: an omitted name is rediscovered by hashing on a later ingest.
+
+Clusters are assembled from the manifest and written as a post-pass, not by workers. Each write is single-threaded, and an unchanged list leaves the JPEG untouched.
+
+## decide
+
+`QUESTIONS` is data; `classify` is arithmetic over the stored probabilities. Network requests belong to `model`, and only `[model].exclude_categories` turns an answer into an exclusion. The product rationale for the question set is in [design.md](design.md#the-decision-model).
+
+## dirs
+
+`Dirs` owns path resolution and creation for the output folders. `Folder` contains only the two decision folders, `final` and `exclude`; `thumbs` is a derived cache and deliberately has its own path accessor. Failures have no folder because they are not decisions.
+
+## decode
+
+`decode` applies EXIF orientation and fits images without upscaling. Format support is split between known extensions and features compiled into the binary, so an unsupported photo is recorded rather than silently skipped. The feature trade-off is documented in [design.md](design.md#why-a-build-with-fewer-decoders-never-costs-a-photo).
+
+## model
+
+`Judge` and `Writer` keep decision and generation requests separate. `Prompt` is the boundary that removes this tool's provenance APP1 segment before bytes are sent to a model; callers do not each need to remember that step.
+
+## naming
+
+Capture timestamps come from EXIF when available and file mtime otherwise. Occasion grouping derives a library-wide offset rather than asking the model about time zones or events.
+
+## progress
+
+`Beat` paces long-running scans and reads. `elapsed` and `clock` keep duration and estimate formatting in one place; estimates are deliberately approximate because they use the work completed so far.
+
+## walk
+
+`walk` recursively collects known photo formats without following symlinks. It reports unreadable paths and non-UTF-8 paths separately; an incomplete scan must not be treated as evidence that source files were deleted.
 
 ## manifest
 

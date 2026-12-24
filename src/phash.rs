@@ -5,13 +5,12 @@ use image::{
 use std::cmp::Ordering;
 use std::f64::consts::PI;
 
-const SIZE: usize = 32; // DCT size
-const KEEP: usize = 8; // low-frequency block kept (KEEP*KEEP - 1 bits, DC excluded)
+const SIZE: usize = 32;
+const KEEP: usize = 8; // Low-frequency block; DC is excluded from the hash.
 
-/// 64-bit perceptual hash: grayscale luma, 32x32, 2-D DCT, threshold the
-/// low-frequency 8x8 block (minus DC) at its median. Robust to recompression,
-/// resizing, and format changes; that robustness is the point — the same shot
-/// saved as JPEG, RAW, or HEIC hashes (nearly) alike.
+/// Compute a 64-bit perceptual hash from the median of the low-frequency DCT block.
+///
+/// Robust to resizing, recompression, and format changes.
 pub fn phash(img: &RgbImage) -> u64 {
   let small: RgbImage = imageops::resize(
     img,
@@ -51,8 +50,7 @@ pub fn hamming(a: u64, b: u64) -> u32 {
   (a ^ b).count_ones()
 }
 
-/// In-place 2-D DCT-II via row pass then column pass. The column pass is
-/// inherently index-based; iterators would only obscure the access pattern.
+/// Apply an in-place 2-D DCT-II with row and column passes.
 #[allow(clippy::needless_range_loop)]
 fn dct2d(m: &mut [[f64; SIZE]; SIZE]) {
   let mut cos = [[0f64; SIZE]; SIZE];
@@ -64,7 +62,7 @@ fn dct2d(m: &mut [[f64; SIZE]; SIZE]) {
     }
   }
   for y in 0..SIZE {
-    let src = m[y]; // copy the row; we overwrite it in place
+    let src = m[y];
     for k in 0..SIZE {
       let mut s = 0.0;
       for i in 0..SIZE {
@@ -93,7 +91,7 @@ mod tests {
   use super::*;
   use image::codecs::jpeg::JpegEncoder;
 
-  /// Deterministic 64x48 test image: gradient plus a bright disc.
+  /// Deterministic gradient with a bright disc.
   fn test_image() -> RgbImage {
     let mut img = RgbImage::new(64, 48);
     for (x, y, p) in img.enumerate_pixels_mut() {

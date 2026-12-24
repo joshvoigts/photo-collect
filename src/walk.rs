@@ -1,3 +1,7 @@
+//! Recursively find photo sources.
+//!
+//! See [the walk notes](../docs/internals.md#walk).
+
 use crate::decode;
 use crate::progress::Beat;
 use std::path::{Path, PathBuf};
@@ -13,34 +17,13 @@ pub struct Found {
 #[derive(Default)]
 pub struct WalkResult {
   pub files: Vec<Found>,
-  /// Paths the scan could not get past: a directory whose listing failed, and a
-  /// file that was gone by the time it was stat'd. Sorted, and repeated paths
-  /// collapsed — see [`walk_roots`].
-  ///
-  /// Any entry here means the scan is incomplete, and the caller must not trust it
-  /// for deletions.
+  /// Paths that could not be scanned; do not infer deletions from them.
   pub unreadable: Vec<PathBuf>,
-  /// Paths that are not valid UTF-8. The manifest keys rows by a `TEXT`
-  /// path, and lossy-convert would let two different files collapse onto one
-  /// key and overwrite each other's row, so these are skipped and reported.
+  /// Paths skipped because manifest keys require UTF-8.
   pub non_utf8: Vec<PathBuf>,
 }
 
-/// Collect photo files under every root, as one scan. The roots must not overlap
-/// (the caller drops nested ones), and the result is sorted by path so a
-/// multi-root run is as deterministic as a single-root one.
-///
-/// `unreadable` is sorted and deduplicated here rather than inside [`walk`], and
-/// both halves are about the same warning line. A directory whose entries each
-/// fail to stat pushes *itself* once per entry, so one flaky folder on a share is
-/// five hundred unreadable paths and a run that says so; collapsing them is what
-/// keeps that count the number of broken places rather than the number of failed
-/// syscalls. Sorting is the reason the five paths printed under the warning are
-/// the same five next time, which every other listing in this tool already
-/// promises and this one did not.
-///
-/// One beat spans the whole scan, so several roots pace as one pass rather than each
-/// restarting the clock.
+/// Scan all roots and return deterministic, deduplicated results.
 pub fn walk_roots(roots: &[PathBuf]) -> WalkResult {
   let beat = Beat::counting("scanning", "photo");
   let mut out = WalkResult::default();
@@ -51,25 +34,13 @@ pub fn walk_roots(roots: &[PathBuf]) -> WalkResult {
     out.non_utf8.extend(found.non_utf8);
   }
   out.files.sort_by(|a, b| a.path.cmp(&b.path));
-  // Both lists are small whenever anything is right with the sources, so the
-  // ordering costs nothing on the path that matters — unlike `files`, which is
-  // sorted once here and would otherwise be sorted once per root for nothing.
+  // Normalize warning paths across roots.
   out.unreadable.sort();
   out.unreadable.dedup();
   out
 }
 
-/// Collect photo files under `root`, recursively. Hidden files and directories
-/// are skipped; symlinks are never followed (they can loop, and on network
-/// mounts they usually point somewhere we should not crawl).
-///
-/// Nothing here is fatal. A file deleted between `readdir` and `stat` is
-/// ordinary on a network share, and aborting a 75k-photo scan over it would
-/// throw away everything already done; such entries land in `unreadable`, which
-/// also tells the caller to hold off on recording deletions.
-///
-/// Not sorted, and unreadable paths are not collapsed: [`walk_roots`] does both
-/// over the whole scan, which is the only order anything reads.
+/// Walk one root, skipping hidden entries and symlinks.
 fn walk(root: &Path, beat: &Beat) -> WalkResult {
   let mut files = Vec::new();
   let mut unreadable = Vec::new();
@@ -134,8 +105,7 @@ fn walk(root: &Path, beat: &Beat) -> WalkResult {
           size,
           mtime_ns,
         });
-        // The folder is named so a run that goes quiet leaves a line saying where
-        // it was last, which is where a search for the wedge starts.
+        // Report the directory being scanned.
         beat.tick(Some(&dir));
       }
     }
@@ -212,7 +182,7 @@ mod tests {
         "e.cr2".to_string()
       ]
     );
-    // sorted by full path: sub/e.cr2 vs top-level files...
+    // Sort by full path.
     assert_eq!(res.files[0].path, root.join("B.HEIC"));
     assert!(res.files.iter().all(|f| f.size == 2 || f.size == 4));
     #[cfg(unix)]

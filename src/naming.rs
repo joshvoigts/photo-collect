@@ -1,21 +1,18 @@
+//! Timestamp and output-name formatting.
+//!
+//! See [the naming notes](../docs/internals.md#naming).
+
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Offsets from UTC are whole hours or fractions of a quarter-hour (India is
-/// +5:30, Nepal +5:45), so the difference between an EXIF stamp and the same
-/// moment's mtime is bucketed in quarter-hours: fine enough for every zone
-/// actually in use, coarse enough that the few seconds of drift between a
-/// shutter and a file write cannot move a photo into another bucket.
+/// Bucket EXIF/mtime skew to quarter-hour timezone offsets.
 const QUARTER_HOURS: i64 = 15 * 60;
 
-/// Nanoseconds in a second: the conversion between a stored `mtime_ns` and the
-/// seconds every timestamp in this tool is finally compared in.
+/// Nanoseconds per second.
 pub(crate) const NANOS: i64 = 1_000_000_000;
 
-/// Days since the Unix epoch -> (year, month, day). Howard Hinnant's
-/// `civil_from_days` algorithm; exact for the whole proleptic Gregorian
-/// calendar, no dependencies.
+/// Convert days since Unix epoch to a Gregorian date.
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
   let z = z + 719468;
   let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -29,8 +26,7 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
   (y + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
-/// (year, month, day) -> days since the Unix epoch. The inverse of
-/// `civil_from_days`, same algorithm run backwards.
+/// Convert a Gregorian date to days since Unix epoch.
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
   let y = if m <= 2 { y - 1 } else { y };
   let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -57,8 +53,7 @@ pub fn stamp_from_epoch(secs: i64) -> (String, String) {
   )
 }
 
-/// EXIF date-time ("2024:07:14 14:30:22") -> ("20240714", "143022").
-/// Returns None for anything that does not parse sanely.
+/// Parse an EXIF date-time into manifest date and time.
 pub fn normalize_exif(s: &str) -> Option<(String, String)> {
   let (date, time) = s.split_once(' ')?;
   let d: Vec<&str> = date.split(':').collect();
@@ -93,73 +88,33 @@ pub fn stamp(
   exif.unwrap_or_else(|| stamp_from_epoch(mtime_ns.div_euclid(NANOS)))
 }
 
-/// Whether a stored `taken_at` is exactly what the mtime fallback would have
-/// written for this file — which is how a row says, with no column recording it,
-/// that its timestamp came from the filesystem rather than from EXIF.
-///
-/// The one place that question is asked, because two things derive from the
-/// answer: the offset the library votes on, and which rows an occasion's span may
-/// be measured across. A photo *with* EXIF whose stamp happens to land on the
-/// same second as its mtime is classed with the fallback and positioned
-/// identically either way; it only loses its vote on the offset.
+/// Whether a stored timestamp equals the mtime fallback.
 pub fn from_fallback(stored: &str, mtime_ns: i64) -> bool {
   stored == taken_at(&stamp(None, mtime_ns))
 }
 
-/// How off this library's clock is: the most common difference between an
-/// EXIF stamp and the same photo's file mtime, and how many photos agreed.
+/// Infer the library's EXIF-to-UTC offset from timestamp/mtime pairs.
 ///
-/// **The only correct answer to that question, and the only one here.** EXIF
-/// stamps are local and the mtime fallback is UTC, so one afternoon photographed
-/// both ways reads as two days. Nothing is configured and nothing is stored: the
-/// base is already in the rows, because [`from_fallback`] says which of them came
-/// from EXIF, and `taken_at - mtime` on one of those *is* that camera's offset
-/// from UTC plus a few seconds of drift the bucketing absorbs. The mode over a
-/// library is the library's own answer, so no timezone database ships and no
-/// column records what can be measured — and a derived value that turns out wrong
-/// is re-derivable, where a stored one would be a lie with a timestamp on it.
-///
-/// Takes `(taken_at, mtime_ns)` pairs: the two stamps every row carries, spelled
-/// as the manifest and a `sqlite3` query spell them, so a caller that buckets by
-/// capture time has nothing to prepare before asking. Returns
-/// `(offset_seconds, agreed)`, and `(0, 0)` when nothing here has EXIF to
-/// compare against.
-///
-/// A library spanning a daylight-savings boundary has two peaks an hour apart and
-/// the vote can only pick one. Survivable rather than solved: a whole season
-/// moves together, so the occasions inside it stay whole, and the lost hour only
-/// bites where a photo positioned by its mtime sits within an hour of a gap limit.
+/// Returns the offset in seconds and the number of agreeing photos.
 pub fn offset<'a>(
   rows: impl IntoIterator<Item = (&'a str, i64)>,
 ) -> (i64, usize) {
   let mut buckets: HashMap<i64, usize> = HashMap::new();
   for (taken_at, mtime_ns) in rows {
     let mtime = mtime_ns.div_euclid(NANOS);
-    // `mtime > 0`: a source that could not be stat'd carries no information
-    // about a clock. A photo whose mtime was rewritten by a copy does carry a
-    // difference, but it is a story about the copy, not about the timezone —
-    // and it cannot win a vote against the thousands that were never moved.
-    // Asked first because [`from_fallback`] formats two strings to answer, and
-    // this is a pass over every row in the library.
+    // Ignore missing mtimes and fallback timestamps.
     if mtime <= 0 || from_fallback(taken_at, mtime_ns) {
       continue;
     }
     let Some(raw) = epoch_from_taken_at(taken_at) else {
       continue;
     };
-    // Rounded, not floored: EXIF is truncated to the second and a copy's mtime
-    // is written later than the shutter, so the differences cluster just
-    // *under* the true offset and flooring them would shift the library by 15
-    // minutes.
+    // Round skew to the nearest quarter-hour bucket.
     let bucket =
       (raw - mtime + QUARTER_HOURS / 2).div_euclid(QUARTER_HOURS);
     *buckets.entry(bucket).or_default() += 1;
   }
-  // A total order, so the same library settles the same way every run: the more
-  // common bucket, then the smaller skew, then the lower offset. Without that
-  // last step a library split exactly evenly between, say, +5h and -5h would be
-  // decided by `HashMap` iteration order, which changes between runs and would
-  // quietly regroup the whole library each time.
+  // Break offset ties deterministically.
   let (bucket, agreed) = buckets
     .into_iter()
     .max_by_key(|(bucket, n)| {
@@ -169,18 +124,12 @@ pub fn offset<'a>(
   (bucket * QUARTER_HOURS, agreed)
 }
 
-/// The one-string spelling the manifest keeps in `photos.taken_at`, and the one
-/// occasion ids are taken from.
+/// Format the manifest and occasion timestamp.
 pub fn taken_at(stamp: &(String, String)) -> String {
   format!("{}-{}", stamp.0, stamp.1)
 }
 
-/// A month's length, leap years included.
-///
-/// Stricter than `normalize_exif`, which only bounds the day at 31, and the
-/// asymmetry is deliberate: whatever the writer emits is valid, so this only
-/// ever fires on junk — and junk is worth less to the occasion grouper than a
-/// phantom day would be. `20240231` has to come back as `None`, not as March 2.
+/// Return the month's length, including leap years.
 fn days_in_month(y: i64, m: u32) -> u32 {
   const LEN: [u32; 12] =
     [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
@@ -191,18 +140,12 @@ fn days_in_month(y: i64, m: u32) -> u32 {
   }
 }
 
-/// ("20240714", "143022") -> Unix seconds, the stamp read as if it were UTC.
-/// The inverse of `stamp_from_epoch`.
-///
-/// Timezone-naive on purpose: comparing two stamps off the same clock needs no
-/// zone, only the *difference* between two clocks does — which is what
-/// `occasion` derives from a whole library rather than guessing per photo.
+/// Parse a manifest timestamp as UTC.
 pub fn epoch_from_stamp(date: &str, time: &str) -> Option<i64> {
   if date.len() != 8 || time.len() != 6 {
     return None;
   }
-  // `get`, not slicing: a multibyte character could put a slice boundary
-  // inside one, and a stored stamp is data, not a promise.
+  // Use checked slices for stored data.
   let at = |s: &str, from: usize| -> Option<u32> {
     s.get(from..from + 2)?.parse().ok()
   };
@@ -226,17 +169,13 @@ pub fn epoch_from_stamp(date: &str, time: &str) -> Option<i64> {
   )
 }
 
-/// The same, for the joined `taken_at` spelling.
+/// Parse the joined `taken_at` spelling.
 pub fn epoch_from_taken_at(s: &str) -> Option<i64> {
   let (date, time) = s.split_once('-')?;
   epoch_from_stamp(date, time)
 }
 
-/// `taken_at` in the spelling EXIF uses for its date tags: `2024:07:14 14:30:22`.
-///
-/// The inverse of `normalize_exif`, and validated by `epoch_from_stamp` rather
-/// than by a second set of bounds written here: a stamp that would not parse
-/// coming back is not written into a file at all.
+/// Format a manifest timestamp for EXIF.
 pub fn exif_datetime(taken: &str) -> Option<String> {
   let (date, time) = taken.split_once('-')?;
   epoch_from_stamp(date, time)?;
@@ -251,38 +190,12 @@ pub fn exif_datetime(taken: &str) -> Option<String> {
   ))
 }
 
-/// "20240714-143022_a1b2c3d4" — the capture second, then a visible dedup handle: the
-/// high 32 bits of the perceptual hash, matching the leading characters of the
-/// manifest's full 64-bit one. The manifest holds the whole provenance, so the name
-/// stays short.
-///
-/// **The ordering is part of the format, not a property of it.** The first fifteen
-/// characters are the stamp, they come first, and everything else — the hash, then any
-/// `-2` a collision adds — is behind them. So a flat folder of these names, listed, *is*
-/// a timeline, and a reader that wants keepers in capture order needs a directory
-/// listing rather than this tool's database or a pass over forty thousand files reading
-/// their `DateTimeOriginal`.
-///
-/// That reader now exists: `photo-frame` hands its displays a listing and lets the
-/// display sort it, and the order a person reaches for is *by name*, which is only a
-/// timeline because of the rule above. That is why the guarantee is written down and
-/// tested ([`keeper_names_sort_by_the_clock_that_named_them`]) rather than left as a
-/// clause in a comment, which is the kind of sentence a tidy-up deletes — a format
-/// with two readers is a format somebody eventually tidies, and the tidying that
-/// breaks this one is invisible: the library still works, the names still parse, and
-/// only a wall somewhere is quietly no longer in date order.
+/// Build a timestamp-first, perceptual-hash output stem.
 pub fn output_stem(stamp: &(String, String), phash: u64) -> String {
   format!("{}-{}_{:08x}", stamp.0, stamp.1, (phash >> 32) as u32)
 }
 
-/// Name for the `n`th attempt at `stem`: the bare stem first, then `-2`, `-3`, used
-/// when the name is already taken by another photo.
-///
-/// The suffix goes *behind* the stamp rather than in front of it, and that is the half
-/// of [`output_stem`]'s ordering that a collision could have wrecked: two photos taken in
-/// the same second stay adjacent to each other instead of being scattered by a leading
-/// digit, and a collision on the later photo still sorts after every collision on the
-/// earlier one.
+/// Add a collision suffix after the timestamp.
 pub fn variant(stem: &str, n: u32) -> String {
   if n <= 1 {
     format!("{stem}.jpg")
@@ -302,9 +215,7 @@ pub fn now_secs() -> i64 {
 mod tests {
   use super::*;
 
-  /// The stamp written into `DateTimeOriginal` has to survive the trip back
-  /// through `normalize_exif`, or the capture date in a file is a claim nothing can
-  /// check. Junk is refused rather than written at all.
+  /// Check EXIF timestamp round-tripping and invalid dates.
   #[test]
   fn exif_datetime_is_the_spelling_normalize_exif_reads() {
     assert_eq!(

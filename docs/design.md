@@ -12,7 +12,7 @@ A `choice`'s options are softmaxed against each other, so a child's birthday par
 
 A `noul` answer is read off one token, so a decision costs zero generated tokens per photo. That is the whole reason a 30,000-photo library is affordable on one machine, and it is also why captions need a different model: this one cannot say anything that is not one of those sixteen answers.
 
-Adding a question is therefore cheap in the way that matters and expensive in one that is easy to miss. d1-2B answers any number of questions in a single pass, so the count is not a limit; the batch is, because a picture and every question's words are read together. Which means the cost of a question is its *prose*, and the discipline the question set inherits is short criteria — a question that needs a paragraph to be answered correctly is either asking two questions or is not answerable. A test holds the rendered set under the batch [README](../README.md#the-model-servers) tells people to start the server with, so the set runs out of room here rather than on someone's first run.
+Adding a question is therefore cheap in the way that matters and expensive in one that is easy to miss. d1-2B answers any number of questions in a single pass, so the count is not a limit; the batch is, because a picture and every question's words are read together. Which means the cost of a question is its *prose*, and the discipline the question set inherits is short criteria — a question that needs a paragraph to be answered correctly is either asking two questions or is not answerable. A test holds the rendered set under the batch [README](../README.md#model-api) tells people to start the server with, so the set runs out of room here rather than on someone's first run.
 
 ### Every question is answerable from the frame alone
 
@@ -287,7 +287,7 @@ A refused answer is not dropped quietly: it goes back with the model's own reply
 
 That last argument reaches past this pass, and is the reason a fifth refusal lives one layer down rather than here. A reply the *server* cut off at its ceiling arrives with words in it and reads as an answer — `parse_label` cannot tell a six-word label from six words that stopped where the context did — so the transport refuses anything that came back with `finish_reason: length` before any parser sees it. The same rule keeps a truncated `alt` out of a JPEG, where it would be read aloud to somebody who cannot see the photo.
 
-The known cost of sharing that decline rule: a label that *begins* with the word — `none of the above, just dinner` — reads as a decline, so it is counted rather than stored, and writing the word yourself (the `UPDATE` in the README's [Occasions](../README.md#occasions) section) files it in one go.
+The known cost of sharing that decline rule: a label that *begins* with the word — `none of the above, just dinner` — reads as a decline, so it is counted rather than stored, and writing the word yourself with an `UPDATE` files it in one go.
 
 ### Why the naming pass never overwrites a name
 

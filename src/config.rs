@@ -11,158 +11,56 @@ const APP: &str = "photo-collect";
 const CONFIG_FILE: &str = "config.toml";
 const STATE_FILE: &str = "db.sqlite3";
 
-/// Written by `photo-collect init` to $XDG_CONFIG_HOME/photo-collect/config.toml
+/// Configuration written by `photo-collect init`.
 pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
-# Every path can also be given as a CLI flag, which overrides this file.
+# CLI folder flags override these paths for one run.
 
 [paths]
-# library = "/mnt/photos"                # the folder this library lives in, and the one line a
-#                                         # library needs: keepers go to <library>/final, exclusions
-#                                         # to <library>/exclude, and the small copies a wall draws
-#                                         # to <library>/thumbs. A frame is pointed at the same
-#                                         # folder by photo-frame's PHOTO_LIBRARY and derives the
-#                                         # same three names, so neither program looks for the
-#                                         # other's work. Where this is set, final and exclude
-#                                         # below contribute a folder NAME only (final = "keepers");
-#                                         # an absolute path beside a library is refused, because
-#                                         # the two would disagree about where the library is.
-# sources = ["/mnt/share/path/to/photos"]  # originals; scanned recursively, never modified.
-#                                          # Several roots are one library: a photo
-#                                          # found under two of them dedupes like any copy.
-# final  = "/mnt/usb/photos/final"       # keepers, one flat folder. A whole path names the folder
-#                                         # itself only when no library is set; beside a library the
-#                                         # key carries a NAME (final = "keepers") and a whole path
-#                                         # there is refused, the same as exclude's.
-# exclude = "/mnt/usb/photos/exclude"    # out of the library: the model's no, or yours.
-#                                         # Every exclusion keeps a JPEG here: the folder
-#                                         # is the record of what is out. Space is
-#                                         # reclaimed by deleting the source, which this
-#                                         # tool never touches.
+# library = "/mnt/photos"  # Root for final/, exclude/, and thumbs/.
+# With library set, final and exclude are folder names; without it, they are full paths.
+# final = "keepers"
+# exclude = "excluded"
+# sources = ["/mnt/share/path/to/photos"]  # Originals; scanned recursively, never modified.
 
 [model]
-# url = "http://192.0.2.50:8080"       # llama-server base URL; a trailing /v1 is tolerated.
-#                                         # `ingest` needs it: a run that cannot ask cannot decide,
-#                                         # and there is no folder left to park the results in.
-# name = "d1-2B"                         # sent as the request's "model"; llama-server rejects a request without one
+# url = "http://192.0.2.50:8080"  # Decision API; without it, photos are kept unclassified.
+# name = "d1-2B"
 # exclude_categories = ["blur", "sensitive", "document", "screenshot"]
-#                                         # the only answers that throw a photo out of the library.
-#                                         # Anything else stays, however unrecognised: no question
-#                                         # gets a veto over what counts as worth keeping. Set to []
-#                                         # to exclude nothing by content at all.
-# review_lo = 0.35                       # an excluded answer at or above this floor takes the photo
-#                                         # out; under it, nobody objected. Unsure is an answer too —
-#                                         # there is no queue — so a wobble is excluded with its
-#                                         # probabilities written into the JPEG, which is what lets a
-#                                         # changed floor re-decide it without asking the model again
-#                                         # Only excluded questions are read at all, so a wobbly
-#                                         # `nature` never costs you a photo — except one answered
-#                                         # with no number at all, which always does, since that is a
-#                                         # failed read rather than an answer about this photo.
-# category_min = 0.5                     # the floor at which an answer counts as a category the
-#                                         # photo has
+# review_lo = 0.35  # Minimum excluded probability; stored answers allow later reclassification.
+# category_min = 0.5  # Minimum probability for a category when naming occasions.
 
 [dedup]
-# near = "skip"                          # "skip": keep the first of a burst, record the rest
-#                                         # "keep": process everything, flag near-duplicates
-# near_threshold = 6                     # Hamming distance (of 64) that counts as a near-duplicate
+# near = "skip"  # "skip" records duplicates; "keep" places and flags them.
+# near_threshold = 6  # Hamming distance out of 64 bits.
 
 [output]
-# long_side = 2048                       # resize so the long side is at most this many pixels
-# quality = 92                           # JPEG quality (90-92 is visually lossless)
-# min_long_side = 640                    # under this many pixels on the long side, exclude it; 0 keeps every size
-# identity = "plain"                     # what a JPEG says about where it came from:
-#                                         #   "plain" — src= the whole source path. The default: most
-#                                         #             debuggable, least private.
-#                                         #   "none"  — nothing; sha= is the only handle. For a library you publish.
-#                                         # A file keeps whichever form it was written in until it is rewritten for
-#                                         # a reason that already existed, so this key moves the library forward
-#                                         # lazily. Neither direction is free, and there is no dial: "plain" then
-#                                         # "none" does not undo itself, because the paths are already inside every
-#                                         # JPEG written and inside every one mailed, while "none" then "plain"
-#                                         # costs a re-encode to buy back something that library never had.
-#                                         # (Only a re-encode re-stamps, and a caption pass merges into
-#                                         # the packet already in the file, so it never adopts a newly
-#                                         # configured form.)
-#                                         # There is no middle setting on purpose: a form that hashed part of the
-#                                         # path and wrote the rest in the clear would make the database as
-#                                         # permanent as the photos, because a hashed folder cannot be turned
-#                                         # back into one without the value it was hashed with.
+# long_side = 2048  # Maximum long edge after resizing.
+# quality = 92  # JPEG quality.
+# min_long_side = 640  # Exclude smaller originals; 0 disables the floor.
+# identity = "plain"  # "plain" embeds src=; "none" embeds only the content hash.
+# Existing packets keep their form until a re-encode; changing identity does not rewrite them.
 
 # [thumbs]
-# on = true                                # write a small JPEG for every photo, in `thumbs/`
-#                                         # beside `final/` and `exclude/`. On by default because
-#                                         # the thing they are for is another program pointed at
-#                                         # `final/`, and a feature that has to be switched on to be
-#                                         # seen is a feature that ships off. Every photo gets one,
-#                                         # in whichever folder it stands: which folder it stands in
-#                                         # is what the frame reads before it sends a tile. The
-#                                         # honest cost of that default is one run over an existing
-#                                         # library: every photo it has already decided about gets
-#                                         # decoded once to fill the hole, which is minutes on a big
-#                                         # library and prints as it goes.
-# long_side = 640                          # the long edge of a thumbnail, resized to *fit*. The
-#                                         # source's shape is kept and nothing is padded out to a
-#                                         # square, so a tile and the photo it grows into agree about
-#                                         # where the picture's edges are. 640 is a wall tile baked
-#                                         # at a retina device pixel ratio, which is also what the
-#                                         # frame draws at. Changing this does not re-make the
-#                                         # thumbnails already there: they are keyed on nothing but
-#                                         # their name, and emptying `thumbs/` is what asks for them
-#                                         # again.
-# quality = 72                             # JPEG quality. Low on purpose: these are drawn at a
-#                                         # fraction of their pixels and are never the thing a person
-#                                         # stops on.
+# on = true  # Write a small JPEG beside final/ and exclude/.
+# long_side = 640  # Fit within this long edge without cropping or padding.
+# quality = 72
+# Existing thumbnails are not resized; remove them to regenerate with new settings.
 
 # [workers]
-# count = 8                              # omitted or 0 = one per CPU
+# count = 8  # Omitted or 0 selects one worker per CPU.
 
 [occasions]
-# gap_hours = 4                          # the longest gap between two photos that is still the
-#                                         # same occasion. Wide enough that a ceremony and a
-#                                         # reception stay one event; narrow enough that Tuesday
-#                                         # does not become Saturday.
-# min_photos = 5                         # a shorter run gets no occasion at all: four shots before
-#                                         # dinner is not an occasion, and a listing of one-photo
-#                                         # occasions is noise.
-# name = false                           # give every occasion a short label, derived from the
-                                         # categories and captions its own photos already carry.
-                                         # The one key in here that costs model calls — one short
-                                         # generation per occasion that has no label yet, at the end
-                                         # of each `ingest` and each `rebuild` — so it is off until
-                                         # you want it, and it needs [describe].url below.
-                                         # An occasion that has a label is never asked again: that is
-                                         # both the resume marker, and the reason a label you change
-                                         # by hand outlives the next run.
+# gap_hours = 4  # Maximum gap between photos in one occasion.
+# min_photos = 5  # Smaller groups are not listed as occasions.
+# name = false  # Generate missing labels; requires [describe].url. Existing labels are kept.
 
 # [describe]
-# enabled = false                        # write alt text for keepers at the end of every `ingest`.
-#                                         # The switch for the whole pass: there is no flag, because a
-#                                         # run either keeps the library captioned or does not, and the
-#                                         # library says which keepers have no sentence yet. Changing
-#                                         # the prompt in the binary recaptions everything once — the
-#                                         # prompt on record is stored beside the captions it wrote.
-# url = "http://192.0.2.50:8080"       # a SECOND model: a vision-language model that can write,
-#                                         # served by the same llama-server binary. Deliberately not
-#                                         # defaulted to [model].url — d1-2B reads probabilities and
-#                                         # has no generative head to answer with, so pointing this
-#                                         # at it produces nothing useful. Required when this section
-#                                         # is enabled, and by [occasions].name: the two passes that
-#                                         # need sentences written.
-# name = "lfm-vl"                        # sent as the request's "model", which a request without
-#                                         # one is rejected for. A server that loaded one model
-#                                         # ignores the value; one that routes on it 404s a name it
-#                                         # is not serving, so set this to what yours answers to.
-# workers = 4                            # concurrent captions. Raise it only to match llama-server's
-#                                         # --parallel: requests past that queue on the server, and a
-#                                         # queued request still counts against the read timeout.
-# max_tokens = 2048                      # the ceiling on one generation — a caption, or an occasion's
-#                                         # six words — plus whatever a thinking model spends before
-#                                         # it answers. A fuse, not a budget: an answer that reaches it
-#                                         # stopped mid-sentence, and is refused rather than stored.
-#                                         # Raise it when the log says the model ran out while
-#                                         # thinking, and keep it under the -c the server was started
-#                                         # with, since a request that runs past the server's own
-#                                         # context stops there instead.
+# enabled = false  # Write alt text and landmark hints for keepers.
+# url = "http://192.0.2.50:8080"  # Vision-language API; required for captions and occasion names.
+# name = "lfm-vl"
+# workers = 4  # Concurrent generation requests; also bounded by the server.
+# max_tokens = 2048  # Generation limit, including reasoning; truncated replies are rejected.
+# A changed prompt recaptions all keepers; the new prompt is recorded after success.
 "#;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -181,56 +79,17 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Paths {
-  /// The roots to pull photos from, scanned recursively and never modified.
-  /// Several are one library: the dedup index is shared, so the same photo
-  /// under two roots is a duplicate like any other copy.
-  ///
-  /// One key, one spelling. `sources` takes a list, and a bare string is also
-  /// accepted for the common one-root case — see [`one_or_many`], which is about
-  /// how much you have to type rather than about what the key used to be called.
+  /// Original roots, scanned recursively and never modified. A single path or
+  /// list is accepted; all roots share one dedup index.
   #[serde(deserialize_with = "one_or_many")]
   pub sources: Vec<PathBuf>,
-  /// The folder a library lives in: the prefix for every folder this tool
-  /// writes, and the one line a library needs.
-  ///
-  /// With it set, `final` and `exclude` below contribute a folder **name**
-  /// only — `final = "keepers"` under a library of `/mnt/photos` is
-  /// `/mnt/photos/keepers` — and a folder the config does not name falls to
-  /// its default, so `library = "/mnt/photos"` alone gives
-  /// `<library>/final`, `<library>/exclude`, and the thumbnails a wall draws
-  /// at `<library>/thumbs`. `photo-frame` is pointed at the same folder by its
-  /// `PHOTO_LIBRARY` and derives the same three names, which is the whole of
-  /// how two programs find each other's work without either reading the
-  /// other's files.
-  ///
-  /// **An absolute `final` or `exclude` beside a library is refused**, by
-  /// [`Config::validate`]. The two would disagree about where the library
-  /// lives, and honouring the prefix while a person believes the path they
-  /// wrote is honoured is the quiet half of that mistake. A name says what a
-  /// library can use; a whole path says "no library", and says it by itself.
-  ///
-  /// `--final` and `--exclude` still take a whole path for one run: a flag is
-  /// the later word, and re-rooting a run by hand is what they are for. The
-  /// folder the flag leaves alone keeps this prefix, which is the part that has
-  /// to be spelled out on the way — see [`Config::with_folder_flags`].
+  /// Root for the output folders. With this set, `final` and `exclude` are
+  /// folder names; absolute paths beside it are rejected. CLI folder flags may
+  /// override the layout for one run.
   pub library: Option<PathBuf>,
   #[serde(rename = "final")]
   pub final_dir: Option<PathBuf>,
-  /// Where photos that are out of the library live: the model's exclusions,
-  /// sure and unsure alike, and the ones a human vetoed. The manifest's
-  /// `decision` records which of the two it was.
-  ///
-  /// Every exclusion keeps a JPEG here, which makes the folder the record of what is
-  /// out rather than a to-do list — [why](../docs/design.md#why-a-missing-file-is-made-in-either-folder)
-  /// spells the rule and what reclaims the space.
-  ///
-  /// **Retired folder names are refused, not accepted under another key.** `reject`
-  /// and `review` were both output folders in earlier designs, and both now fall to
-  /// `deny_unknown_fields` with the rest. An alias would have the run read a path a
-  /// person believes is configured while nothing writes to it, and the two names mean
-  /// different things anyway — a queue and an exclusion are two answers, so folding
-  /// either into `exclude` would say which one was meant only after the photos had
-  /// landed. Being told to rename a key is the cheap half of that.
+  /// Folder for excluded JPEGs; the manifest records why each photo was excluded.
   pub exclude: Option<PathBuf>,
 }
 
@@ -238,32 +97,16 @@ pub struct Paths {
 #[serde(deny_unknown_fields, default)]
 pub struct Model {
   pub url: Option<String>,
-  /// Sent as the request's `model`. llama-server's OpenAI-compatible layer
-  /// rejects a request that omits it; one that loaded a single model ignores the
-  /// value, one that routes on it wants the name it is actually serving.
+  /// Model name sent in requests; required by llama-server.
   pub name: String,
-  /// Which answers throw a photo out of the library. Question ids, and only
-  /// question ids: `[model] exclude_categories = ["blur"]` is a rule about what
-  /// you do not want, not something the model gets to decide. Empty means
-  /// nothing is excluded by content — only the size floor still applies.
+  /// Question ids whose affirmative answers exclude a photo. Empty disables content exclusions.
   pub exclude_categories: Vec<String>,
   pub review_lo: f64,
-  /// The probability at which an answer counts as a yes when naming a photo's
-  /// categories: below it, `child` was asked and did not win.
-  ///
-  /// The old `keep_threshold` is refused rather than accepted under this name. It
-  /// described a different rule — the strongest subject had to clear this bar for the
-  /// photo to be kept at all — and exclusion is a list now, so nothing is kept *by* a
-  /// threshold. Reading the old key as this one would have taken a number that meant
-  /// "how good must a photo be" and quietly made it mean "how sure must a yes be",
-  /// which is the kind of thing a config should refuse to be.
+  /// Minimum probability for a category when naming an occasion.
   pub category_min: f64,
 }
 
-/// The excluded ids and the threshold a decision is made from. Built here rather
-/// than at each call site so the run that places a photo, the read that settles the
-/// folders, and the recovery that reads the JPEGs cannot disagree about what the
-/// same answers mean.
+/// Build one exclusion policy for placement, reconciliation, and recovery.
 impl Model {
   pub fn criteria(&self) -> Criteria {
     Criteria::new(self.exclude_categories.clone(), self.review_lo)
@@ -317,14 +160,9 @@ impl Default for Dedup {
 pub struct Output {
   pub long_side: u32,
   pub quality: u8,
-  /// Photos whose long side is below this are not worth keeping: they are
-  /// thumbnails, icons, and web-sized copies. Judged on the original, before
-  /// the resize, so a 4000px photo is never small. 0 keeps every size.
+  /// Exclude originals below this long-edge size; 0 disables the floor.
   pub min_long_side: u32,
-  /// How a source is named inside the JPEGs written from it. What a file *is*
-  /// named in is told by the keys inside it and never read back from here, so
-  /// changing this moves the library forward lazily — the next time a file is
-  /// rewritten for a reason that already existed.
+  /// Source provenance form for newly written or re-encoded JPEGs.
   pub identity: provenance::IdentityForm,
 }
 
@@ -340,22 +178,7 @@ impl Default for Output {
 }
 
 impl Output {
-  /// Why the size floor is throwing this photo out of the library, in the one
-  /// sentence both the row and the recovery print: `too small: 600x800`.
-  ///
-  /// `Some` *is* the verdict, so a caller who needs the yes-or-no asks this and
-  /// takes `is_some()` rather than writing the comparison again. That is the whole
-  /// reason it lives here: the run that places a photo and [`crate::rebuild`] that
-  /// later reads its file have to agree on both the test and the wording, because
-  /// the wording is what a person reads when they decide whether to drag the JPEG
-  /// back into `final/`.
-  ///
-  /// `w`/`h` are the source's pixels — after orientation, before
-  /// [`Output::long_side`] shrinks the picture — which is why the caller hands them
-  /// in rather than this function measuring anything: a keeper is 2048 pixels
-  /// across whatever it came from, so the file on disk is the wrong thing to
-  /// measure. [`crate::provenance`] carries the pair as `w=` and `h=` for exactly
-  /// this reader.
+  /// Return the shared size-floor explanation for original dimensions, if excluded.
   pub fn floor_note(&self, w: u32, h: u32) -> Option<String> {
     let floor = self.min_long_side;
     (floor > 0 && w.max(h) < floor)
@@ -363,52 +186,15 @@ impl Output {
   }
 }
 
-/// Small JPEGs of every photo, one per photo, in `thumbs/` beside the two answer
-/// folders.
-///
-/// A thumbnail is a *cache* and not a record, which is the whole shape of the
-/// feature: it is made where the photo's pixels are produced, nothing reads it
-/// back, and a library that deletes the folder loses only the decode the next run
-/// pays to fill it in again — `stats` says the same thing either way. A tile belongs
-/// to the photograph and not to the verdict, so an exclusion gets one too; which
-/// folder a photo stands in is what another program reads before it will send a tile
-/// to a client. What it is for is another program drawing a wall of photos without
-/// dragging the library across a network, and [`crate::thumbs`] holds the folder's
-/// rules.
+/// Settings for refillable thumbnail JPEGs beside the output folders.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Thumbs {
-  /// Whether small JPEGs are written at all.
-  ///
-  /// `false` writes nothing and reads nothing, and turning it back on later is the
-  /// same pass that fills in a deleted folder — there is no second code path, and so
-  /// no way for a library that had thumbs off for a year to grow thumbs that mean
-  /// something different.
+  /// Whether thumbnails are written and refilled.
   pub on: bool,
-  /// The long edge of one, resized to *fit*.
-  ///
-  /// Fit rather than centre-cropped to a square, and that is the one key here another
-  /// program's animation depends on: a viewer that draws a tile and then the whole
-  /// photo with the same "fit this box" maths needs the tile's picture edges to be the
-  /// photo's. A square thumbnail looks better on its own and jumps at the handover.
-  /// Held down by [`crate::thumbs::tests`], on a landscape and a portrait.
-  ///
-  /// **640 is set by the glass rather than by taste.** A wall tile is a fixed number of
-  /// CSS pixels baked at the device pixel ratio it will be drawn on, which works out at
-  /// roughly 311 on an iPad 2 and roughly 620 on a retina display; 640 is the retina
-  /// case rounded up, and it is the number `photo-frame` generates at too, because a
-  /// folder with two writers needs one size or the tool that got there first is what
-  /// sits on the glass for good. It costs roughly four times the bytes per tile — tens
-  /// of kilobytes, still two orders under a keeper — and a library that would rather
-  /// have 320 back can say so here; emptying `thumbs/` is what asks the folder again.
-  ///
-  /// A word about the two 640s in this file: `[output].min_long_side` is one too, and
-  /// the match is a coincidence rather than a shared idea. That number is a verdict
-  /// about whether a photo is a photograph at all; this one is a measurement of a
-  /// screen. Nothing ties them, and one moving is no reason to touch the other.
+  /// Maximum thumbnail long edge, fitted without cropping or padding.
   pub long_side: u32,
-  /// JPEG quality, low on purpose: these are drawn at a fraction of their own
-  /// pixels.
+  /// Thumbnail JPEG quality.
   pub quality: u8,
 }
 
@@ -428,31 +214,15 @@ pub struct Workers {
   pub count: Option<usize>,
 }
 
-/// How capture times are grouped into occasions, and whether those occasions get
-/// labels (see `occasion`). Both numbers are cheap to change because the grouping
-/// is recomputed from `taken_at` on every run — an occasion id nobody likes is a
-/// config edit away, not a migration.
+/// Capture-time grouping and optional model-generated occasion labels.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Occasions {
-  /// The longest gap between two placed photos that still counts as one
-  /// occasion. Four hours is wide enough to keep one event whole — the failure
-  /// worth avoiding is a wedding split in two by the gap between ceremony and
-  /// reception. The cost of the slack is a wedding merged with the next
-  /// morning, which is both rarer and the one a human notices and fixes.
+  /// Maximum gap between photos in one occasion.
   pub gap_hours: f64,
-  /// A run shorter than this is an ordinary Tuesday: it gets no occasion rather
-  /// than a one-photo occasion.
+  /// Minimum photos required for an occasion.
   pub min_photos: usize,
-  /// Whether the passes that write a manifest also name the occasions they find.
-  ///
-  /// A bool rather than a flag because a name is a cache entry like the occasion id
-  /// beside it: derived, cheap to redo, and there whether a run was told to make
-  /// it or not. What the bool is paying for is the request — one short generation
-  /// per occasion that has no label yet — which is the same reason
-  /// `[describe].enabled` is off by default, and why turning this on without
-  /// `[describe].url` is refused at startup rather than discovered once per
-  /// afternoon.
+  /// Generate missing occasion labels; requires `[describe].url`.
   pub name: bool,
 }
 
@@ -466,74 +236,23 @@ impl Default for Occasions {
   }
 }
 
-/// The model that writes, as distinct from the one that decides.
-///
-/// `[model]` asks sixteen yes/no questions and reads a probability off one
-/// token: zero generated tokens per photo, and no way to say anything else.
-/// Captions need a vision-language model with a generative head, which is a
-/// different checkpoint on the same `llama-server` binary and a different
-/// endpoint (`/v1/chat/completions`). Two sections because two models, and
-/// because `[describe].url` defaulting to `[model].url` would point every
-/// caption request at a model that cannot write one.
+/// Vision-language settings for captions and occasion labels.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Describe {
-  /// Whether captions are written at all. This is the whole switch: there is no flag
-  /// to ask for the pass photo by photo, because a run either keeps the library
-  /// captioned or it does not, and the library itself says which keepers still have no
-  /// sentence ([`crate::pipeline`]'s `captions`).
-  ///
-  /// Off by default because this is the one pass measured in hours rather than
-  /// seconds, and the one whose cost cannot be read off the library in advance.
-  /// Turning it on is a decision about a model, not about a run, so it belongs in the
-  /// file that says what the machine has running on it.
+  /// Whether to generate keeper captions after ingestion.
   pub enabled: bool,
-  /// Absent means `[describe].enabled` refuses at startup rather than failing once
-  /// per photo.
+  /// Vision-language API URL, required when generation is enabled.
   pub url: Option<String>,
-  /// Sent as the request's `model`, like `[model].name`: llama-server's
-  /// OpenAI-compatible layer rejects a request that omits it.
-  ///
-  /// A server that loaded one model answers from that checkpoint whatever the
-  /// field says, so any non-empty value works. A server that *routes* on it —
-  /// llama-server's router mode, or anything else speaking the OpenAI protocol —
-  /// answers 404 to a name it is not serving, and that is one failure per
-  /// keeper. It is a key rather than a constant for that reason.
+  /// Model name sent in generation requests.
   pub name: String,
-  /// Concurrent caption requests. The bottleneck is one server's inference
-  /// slots, not this machine's cores, so it is its own number rather than
-  /// `[workers].count` — and it is deliberately small, because a request that
-  /// is queued on the server still counts against the read timeout.
+  /// Concurrent generation requests.
   pub workers: usize,
-  /// The ceiling sent as the request's `max_tokens`, for both passes that write.
-  ///
-  /// **A fuse, not a budget.** It used to be sized for the answer — 128 tokens
-  /// for a 15-to-25-word caption — and a thinking model spends its budget
-  /// *before* it answers, so the generation stopped mid-thought and every keeper
-  /// came back with an empty `content` at HTTP 200. A ceiling that small is a
-  /// second prompt nobody wrote.
-  ///
-  /// What a fuse is for is the one failure no other guard catches: a greedy
-  /// decoder in a repetition loop, which otherwise runs until the server's
-  /// context is gone, on a slot every other worker is waiting behind. So this
-  /// sits far above anything that could plausibly be a caption — 2048 against a
-  /// 25-word answer, room for a model that thinks first — and far below what one
-  /// loop would burn: at this ceiling a stuck generation costs the shared slot a
-  /// few seconds rather than the minutes it took when the number was 15,000, and
-  /// a read timeout no longer retries the identical runaway three times over.
-  ///
-  /// Length itself is enforced where it is understood — the caption parser's
-  /// word count and the label parser's character count — which refuse a reply
-  /// that ran on without needing this number tuned to the answer. An answer
-  /// that reaches *this* ceiling stopped mid-sentence, and
-  /// [`crate::model`] refuses that at the transport rather than storing it.
+  /// Maximum generated tokens, including reasoning. Truncated replies are rejected.
   pub max_tokens: u32,
 }
 
-/// What [`Describe::max_tokens`] is when the config does not say. Owned by
-/// [`crate::config`] because it is a config default; [`crate::model`] reads it
-/// off the assembled client rather than keeping its own number, so the two
-/// cannot drift.
+/// Default generation limit, shared by config and model setup.
 pub(crate) const DEFAULT_MAX_TOKENS: u32 = 2048;
 
 impl Default for Describe {
@@ -548,13 +267,7 @@ impl Default for Describe {
   }
 }
 
-/// A key that takes either one path or a list of them, so the single-root config
-/// most people start with is one line rather than a list of one.
-///
-/// This is about how much you have to type, not about what a key used to be called:
-/// both spellings are current, both name the same field, and neither can disagree
-/// with the other the way two *keys* would. Retired names are refused outright —
-/// see [`Paths`].
+/// Deserialize either one path or a list of paths.
 fn one_or_many<'de, D: Deserializer<'de>>(
   d: D,
 ) -> StdResult<Vec<PathBuf>, D::Error> {
@@ -571,11 +284,7 @@ fn one_or_many<'de, D: Deserializer<'de>>(
 }
 
 impl Config {
-  /// How many threads a pass gets: `[workers].count`, or one per CPU. The same
-  /// number for the ingest workers and for every sweep that reads one 64 KiB
-  /// prefix per file (a run settling its folders, a `rebuild` and its
-  /// `--dry-run`), because what all three are bound by is how fast the shares
-  /// answer.
+  /// Configured worker count, or one per CPU when omitted or zero.
   pub fn worker_count(&self) -> usize {
     self.workers.count.filter(|n| *n > 0).unwrap_or_else(|| {
       std::thread::available_parallelism()
@@ -584,24 +293,8 @@ impl Config {
     })
   }
 
-  /// `[paths]` with `ingest`'s `--final` and `--exclude` folded in.
-  ///
-  /// A flag is the later word, and a **whole path** on one is the same claim
-  /// `[paths].library` makes — where the library is — so the prefix goes with it.
-  /// But it goes only after it has spelled out what it was carrying, because a
-  /// flag re-roots *one* folder and `library` is the prefix for *both*. Dropping
-  /// the key plainly left the folder the flag never mentioned to be read against
-  /// the current directory: `library = "/mnt/photos"` with `final = "keepers"`
-  /// and an `--exclude /tmp/trial` resolved the keepers to a bare `keepers`,
-  /// which `Dirs::prepare` then created where the operator happened to be
-  /// standing. [`Dirs::spelled`] is the join every other reader uses, so a
-  /// frozen folder is spelled what the run would have echoed.
-  ///
-  /// The absolute flag is kept as given rather than frozen: a whole path through
-  /// that join loses everything but its last component, which is what a *name*
-  /// under a prefix means and not what a hand-typed path means. A bare name on a
-  /// flag (`--final keepers`) disagrees with a prefix about nothing, so the
-  /// library stays where it is and [`Config::validate`] keeps its refusal.
+  /// Apply ingest's folder flags. An absolute flag freezes both output paths;
+  /// the untouched folder remains under the original library.
   pub fn with_folder_flags(
     mut self,
     final_dir: Option<PathBuf>,
@@ -634,17 +327,9 @@ impl Config {
     self
   }
 
-  /// Reject nonsense once, here, rather than turning a typo into thousands of
-  /// identical per-file errors: `long_side = 0` yields a zero-sized resize and
-  /// `quality = 0` fails the JPEG encoder, on every single photo.
+  /// Reject invalid values before processing starts.
   pub fn validate(&self) -> Result<()> {
-    // A library *is* the prefix, so an absolute folder beside it is two
-    // answers to one question, and the run refuses rather than picking one:
-    // writing `<library>/final` while the operator believes `/srv/disk/final`
-    // is honoured fills a folder nobody pointed at and leaves theirs empty. A
-    // flag may still take a whole path, because there the later word steps on
-    // the library knowingly — and it is [`Config::with_folder_flags`] that
-    // drops the prefix, before this ever sees the pair.
+    // A library prefix and absolute output paths name different locations.
     if let Some(library) = self.paths.library.as_deref() {
       let both = [
         ("final", self.paths.final_dir.as_deref()),
@@ -673,8 +358,6 @@ impl Config {
         self.output.quality
       );
     }
-    // Not compared against `long_side`: the floor is about what the original
-    // is, and demanding 2048px originals is a legitimate (if harsh) choice.
     if self.output.min_long_side > 8192 {
       bail!(
         "[output] min_long_side must be 0 (off) to 8192, got {}",
@@ -687,11 +370,6 @@ impl Config {
                 self.dedup.near_threshold
             );
     }
-    // Checked whether or not `[thumbs].on`, for the reason every other key here is:
-    // a run that refuses a nonsense number says so once at startup, and a run that
-    // accepts it says so on every photo. A `long_side` of 0 would resize every
-    // keeper to nothing and `quality = 0` fails the encoder, and neither is a thing
-    // the pass can do anything but print.
     if !(1..=8192).contains(&self.thumbs.long_side) {
       bail!(
         "[thumbs] long_side must be between 1 and 8192, got {}",
@@ -705,9 +383,6 @@ impl Config {
       );
     }
     let m = &self.model;
-    // The one number the decision reads, so the one worth refusing an
-    // impossible value for: at 1.4 nothing is ever excluded by content, and a
-    // library silently stops being filtered is a hard thing to notice.
     if !(0.0..=1.0).contains(&m.review_lo) {
       bail!(
         "[model] review_lo must be between 0 and 1, got {}",
@@ -720,8 +395,6 @@ impl Config {
         m.category_min
       );
     }
-    // A typo here would be invisible: `blurr` matches no question, so nothing is
-    // excluded and every photo looks like the rule simply never fired.
     for id in &m.exclude_categories {
       if !decide::exists(id) {
         let known: Vec<&str> =
@@ -738,14 +411,9 @@ impl Config {
         bail!("[model] url must start with http:// or https://, got {url}");
       }
     }
-    // llama-server answers a request without a model name with a bare 400,
-    // which looks like a broken server rather than a broken config.
     if m.name.trim().is_empty() {
       bail!("[model] name must not be empty: llama-server rejects requests without one");
     }
-    // A gap of zero or less makes every photo its own occasion and the listing
-    // pointless; a gap of a year merges the library into one. Neither is what
-    // anyone means, and both are a typo away.
     let o = &self.occasions;
     if !(o.gap_hours.is_finite()
       && o.gap_hours > 0.0
@@ -762,11 +430,6 @@ impl Config {
         o.min_photos
       );
     }
-    // `[describe].url` being unset is a legitimate state — nothing is described
-    // unless `[describe].enabled` is on — so `run` is what refuses that pairing.
-    // What is checked here is the things that would fail on every single photo
-    // instead: a URL with the wrong scheme, a worker count that makes the pass
-    // impossible to start, and a generation ceiling that cannot generate.
     let d = &self.describe;
     if let Some(url) = &d.url {
       if !(url.starts_with("http://") || url.starts_with("https://"))
@@ -785,10 +448,6 @@ impl Config {
         d.workers
       );
     }
-    // Both ends of this one are a whole run wasted rather than one photo: `0`
-    // asks the server for an empty completion, and a million switches the fuse
-    // off, which leaves a greedy repetition loop running until the context is
-    // gone on a slot every other worker is queued behind.
     if d.max_tokens < 1 || d.max_tokens > 32_768 {
       bail!(
         "[describe] max_tokens must be between 1 and 32768, got {}: it is \

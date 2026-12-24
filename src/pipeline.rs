@@ -1,13 +1,6 @@
-//! The run: a queue of sources, a pool of workers, and the passes that follow.
+//! Coordinate source processing, workers, and post-processing passes.
 //!
-//! The only module here with a side effect: read the sources, decode, dedupe, ask,
-//! place. Where the folders are is [`crate::dirs`]; what the folders say is
-//! [`crate::rebuild`]; what a model is allowed to see is [`crate::model`]. [`run`]
-//! turns config and flags into the two models a run may speak to, and [`ingest`] is
-//! the seam they come in through — so where a photo lands is testable.
-//!
-//! Why the after-run passes stay in this file rather than each getting a module:
-//! [docs/internals.md](../docs/internals.md#pipeline).
+//! See [the pipeline notes](../docs/internals.md#pipeline).
 
 use crate::cluster;
 use crate::config::{Config, NearPolicy};
@@ -44,191 +37,57 @@ pub struct Options {
   pub dry_run: bool,
 }
 
-/// Which keepers a run describes, if any.
-///
-/// Nobody asks for this any more: `[describe].enabled` says whether captions are
-/// written at all, and [`manifest::CAPTION_PROMPT`] says whether the ones already
-/// written were written under the prompt now in the binary. [`captions`] reads the
-/// two and answers; the third variant is what a changed prompt produces.
+/// Caption work selected for a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Captions {
-  /// `[describe].enabled` is off. The default.
+  /// Captions disabled.
   Off,
-  /// Keepers whose `photos.alt` is NULL. The column is its own resume marker, so
-  /// this is both the overnight pass and the one that continues it.
+  /// Caption keepers without alt text.
   Missing,
-  /// Every keeper: the prompt in this binary is not the one the library's captions
-  /// were written under, so every sentence on record is an answer to a different
-  /// question.
+  /// Recaption every keeper.
   All,
 }
 
 #[derive(Debug, Default)]
 pub struct Summary {
-  /// Source files the walk found under every root it searched. Every other count
-  /// here is a subset of this one; [`Summary::untouched`] is the remainder.
+  /// Source files found by the walk.
   pub scanned: usize,
-  /// Photos the run decided it owed something to: the queue.
-  ///
-  /// Named `queued` because that is the word every other pass in this tool already
-  /// uses for "a piece of work this run has taken on" (`captions: N keepers
-  /// queued`, `names: N occasions queued`), and because the same number was spelled
-  /// three ways until now — `todo` in the field, `queued` on the line, `to process`
-  /// on a dry run.
-  ///
-  /// It is *not* a promise to convert anything. A queued photo is one whose row or
-  /// folder asked a question; the content hash then answers most of them, and the
-  /// `queued:` line printed at the front says how many of each kind there were.
+  /// Photos selected for processing.
   pub queued: usize,
-  /// Photos this run handed to the *decision* model.
-  ///
-  /// The one number on the line that measures money rather than files, and the only
-  /// one that answers the question a re-run always raises: the queue holds 25,000
-  /// photos, and how many of them cost a request? `wrote` cannot answer it, because
-  /// a JPEG re-rendered out of its own row and a JPEG bought with sixteen new
-  /// answers are the same `wrote`. This counts photos handed over, not replies that
-  /// came back, so a run against a dead endpoint still reports what it spent — which
-  /// is also why the word is `asked` and not `decided`: an unanswered request was
-  /// still asked, and decided nothing.
-  ///
-  /// It is a floor on the request count rather than the request count: the client
-  /// retries one ask up to three times on transport trouble and 429/5xx, so a flaky
-  /// endpoint costs more calls than this says. Counting attempts instead would make
-  /// the number move with the retry policy rather than with the library.
-  ///
-  /// The decision endpoint only. Captions and occasion names are slow in wall-clock
-  /// terms and report their own counts at the end of a run.
+  /// Photos sent to the decision model.
   pub asked: usize,
   pub gone: usize,
-  /// Source roots this run did not fully scan: missing ones, and ones the
-  /// walk found no photos under. Their rows are left alone.
+  /// Source roots not fully scanned.
   pub skipped_roots: usize,
-  /// JPEGs this run wrote, into either folder.
-  ///
-  /// `wrote`, and not the word the status column uses. `placed` means "standing in
-  /// `final/`" everywhere else in this tool — in `Status::Placed`, in `stats`, in
-  /// `occasions` — and this count never meant that: it counts exclusions too, so
-  /// one word was carrying two meanings, and `placed 588 (exclude 12)` argued with
-  /// itself. What happened to the photo is `wrote`; where it landed is the
-  /// `final`/`exclude` split beside it; what it cost is `asked`.
-  ///
-  /// Duplicates are not in here (they own no file), and neither is a photo this
-  /// build cannot decode. `keepers + exclusions + too_small = wrote`, which
-  /// [`Summary::line`] spells as one parenthesised group so the arithmetic is
-  /// visible.
+  /// JPEGs written to either output folder.
   pub wrote: usize,
   pub dup_exact: usize,
   pub dup_near: usize,
-  /// Of the photos this run wrote, the ones that landed in `final/`.
-  ///
-  /// A *folder* count, not a `decision` count: see [`Summary::exclusions`] for the
-  /// one case where the two part company.
+  /// Written JPEGs in `final/`.
   pub keepers: usize,
-  /// Of the photos this run wrote, the ones that landed in `exclude/`, less those
-  /// counted under [`Summary::too_small`].
-  ///
-  /// Both halves of the folder split count folders rather than the `decision`
-  /// column, because the folders are the record: a refill of a hand's veto carries
-  /// `decision = keep` and goes out, and a line that reported it under `final`
-  /// would disagree with the directory the operator can `ls`.
+  /// Written JPEGs in `exclude/`, excluding size-floor cases.
   pub exclusions: usize,
-  /// Photos excluded by the size floor, before the model was asked.
-  ///
-  /// Carved out of the `exclude/` count on purpose: the floor and the answers
-  /// answer different questions — what your `[output].min_long_side` did, and what
-  /// the model said — and one number cannot report both.
+  /// Photos excluded by the size floor.
   pub too_small: usize,
-  /// Photos this build cannot decode at all: a HEIC without `heic`, a RAW
-  /// without `raw`. The number exists because the alternative is a run that
-  /// prints `errors 0` about three thousand files it never opened, and because
-  /// what they are waiting for is a different binary — which no flag of ours
-  /// supplies, so an operator has to be the one to go and build it.
-  ///
-  /// Per-run, like every other number on this line, so tomorrow's run records
-  /// nothing new and prints zero. The standing count — how many rows are still
-  /// waiting, whatever this run did — is read off the rows instead: `stats`
-  /// under `unsupported:`, and the tail [`Summary::idle`] grows on the run that
-  /// has nothing else to report, which is the run where a zero here would be
-  /// most easily read as "all done".
+  /// Photos whose decoder is not compiled in.
   pub unsupported: usize,
   pub errors: usize,
-  /// Rows the cascade moved to a new path: the same photo, renamed parent,
-  /// restored copy. A rename asks the model nothing and, for a row that already has
-  /// its JPEG, encodes nothing either. A row that was still owed a photo keeps that
-  /// debt and this run pays it, so a rename can show up under `wrote` as well — and
-  /// a run that only moved rows shows `renamed` with no `wrote` at all.
+  /// Rows moved to a new source path.
   pub renamed: usize,
-  /// Rows whose `(size, mtime)` was refreshed because the content hash said these
-  /// are the bytes the row already had. What a touched tree costs instead of a
-  /// re-ingest, which is the number that says rule 1 and rule 2 did their job.
-  ///
-  /// One stem at every layer now — `rekeyed` in the counter, `rekeyed` here, and
-  /// `re-keyed` on the `cascade:` line, hyphenated because a person is reading a
-  /// sentence rather than a field name. It used to be `touched` in the worker,
-  /// which read like the opposite of [`Summary::untouched`] while counting
-  /// something quite different.
+  /// Rows whose cache key was refreshed.
   pub rekeyed: usize,
-  /// Keepers whose packet was rewritten to name the path their source moved to.
-  /// The only files the cascade writes, and the only thing a rename costs a library
-  /// that has already been stamped: one full read and one full write each, which is
-  /// why a renamed share is worth knowing about even when nothing was re-encoded.
+  /// Keeper packets rewritten after a source move.
   pub restamped: usize,
-  /// What the folders said that the rows did not, as this run read them at the front:
-  /// the same list `rebuild --dry-run` prints, from the same function, at the run's
-  /// cheaper cost — one `stat` per row and one packet per file whose name no row
-  /// claims.
-  ///
-  /// It rides on the summary rather than being printed and dropped because it is the
-  /// only way to hold the two readers to one reading of the library, which is what
-  /// `rebuild` absorbing `check` promised: a run that settled a drift the report never
-  /// mentioned, or a report that named one no run would act on, are both invisible
-  /// without it. The moves among it are applied before this run queues anything, so
-  /// what is here is what it found, not what it left.
+  /// Folder and manifest discrepancies found at startup.
   pub folders: Recon,
-  /// The run stopped with this many photos still in the queue: `None` for every
-  /// run that did what it meant to, *and* for a streak that arrived after the queue
-  /// had drained.
-  ///
-  /// Two streaks can set it — eight photos in a row the decision model did not
-  /// answer, or eight in a row whose sources could not be read — and
-  /// [`Summary::stop_by_source`] says which one this was.
-  ///
-  /// A state rather than a count, which is why it is an option and not a number:
-  /// `Some(0)` would be a stop that left nothing behind, and the sentence it feeds
-  /// — how many are owed, and that the captions were skipped for it — would be
-  /// describing a hole the run did not make. It rides on the summary because the
-  /// command needs it too: a stopped run did not do its job, and a nightly ingest
-  /// nobody reads is a nightly ingest that has to say so with its exit status.
-  ///
-  /// The photos left behind are not marked. They were never opened, so their rows
-  /// are exactly what yesterday's run wrote — which is what makes an early stop as
-  /// cheap to recover from as restarting the server and running again.
+  /// Photos left queued when a health streak stopped the run.
   pub stopped: Option<usize>,
-  /// Which streak set [`Summary::stopped`]: `true` when source reads stopped the
-  /// run, `false` when the decision model did.
-  ///
-  /// Read only by [`Summary::stopped_line`], which is the one place the reason is
-  /// put into words. A plain flag rather than an enum because there are two
-  /// streaks and both are already modelled by their own health counter — the
-  /// summary is a report, not a third place for the rule to live.
+  /// Whether source reads, rather than the model, caused the stop.
   pub stop_by_source: bool,
 }
 
 impl Summary {
-  /// The line an ingest prints: every number the run has, in the order the run
-  /// earns them — the walk, the queue, the spend, the writes, the dedup, the
-  /// failures, the retirements.
-  ///
-  /// It lives with the struct because it is the one place the run's own numbers
-  /// are read: spelled out in `main` instead, a counter added to `Summary` would
-  /// print nothing, and a summary line that quietly leaves a number out is a
-  /// summary line that lies. The cascade's three are [`Summary::cascade`]'s, and
-  /// the walk's are shared with [`Summary::preview`] and [`Summary::idle`].
-  ///
-  /// Read left to right it is also the run's whole story in four questions: how
-  /// much did you look at (`scanned`), how much did you need to do (`untouched`,
-  /// `queued`), what did it cost (`asked`), and what is different on disk now
-  /// (`wrote` and where it landed).
+  /// Format the ingest summary.
   pub fn line(&self) -> String {
     format!(
       "scanned {} · untouched {} · queued {} · asked {} · wrote {} {} · {} · unsupported {} · errors {} · gone {}{}",
@@ -246,31 +105,12 @@ impl Summary {
     )
   }
 
-  /// The photos the walk found and the queue had no use for: their rows matched
-  /// their files and their folders, so they were never opened.
-  ///
-  /// This subtraction is the whole "a re-run is cheap" claim, and until now it was
-  /// the one number on the page an operator had to work out — `scanned 42279 ·
-  /// queued 25159` says 17120 only to somebody holding a calculator.
-  ///
-  /// Called *untouched* rather than *unchanged* because it is a claim about this
-  /// run, not about the bytes: every file in here was left unopened, which is what
-  /// the cache key bought, and a row whose status this build cannot read sits in
-  /// here too — left alone, not verified as the same photo.
-  ///
-  /// A stopped run under-reports it on purpose: the photos still in its queue were
-  /// never opened either, and [`Summary::stopped_line`] counts them where they
-  /// belong, beside the reason.
+  /// Photos left unopened because no work was queued.
   pub fn untouched(&self) -> usize {
     self.scanned.saturating_sub(self.queued)
   }
 
-  /// Where the run's writes landed, in the folders' own words: `(final 576 ·
-  /// exclude 12 · small 0)`.
-  ///
-  /// Printed as one group beside `wrote`, and always printed, because `wrote` on
-  /// its own is the ambiguous word it was: the split is what makes it mean "files
-  /// written" rather than "keepers".
+  /// Format output folder counts.
   fn landed(&self) -> String {
     format!(
       "(final {} · exclude {} · small {})",
@@ -278,12 +118,7 @@ impl Summary {
     )
   }
 
-  /// `dup 46 (exact 10 · near 36)`, or just `dup 0`.
-  ///
-  /// The total is the number the line has to carry; the split is detail, and a
-  /// line with two permanent numbers for one idea is a line where both get
-  /// sannmed. Unlike [`Summary::landed`], then, the paren comes and goes — which
-  /// is right for a different reason: nobody ever misread what `dup` meant.
+  /// Format duplicate counts.
   fn dup(&self) -> String {
     let both = self.dup_exact + self.dup_near;
     if both == 0 {
@@ -296,9 +131,7 @@ impl Summary {
     }
   }
 
-  /// What a `--dry-run` prints: what the walk found and what a real run would
-  /// queue, in the same words the real run uses, and nothing about decisions it
-  /// never made.
+  /// Format a dry-run summary.
   pub fn preview(&self) -> String {
     let tail = self.skipped();
     format!(
@@ -310,24 +143,7 @@ impl Summary {
     )
   }
 
-  /// What a run with nothing queued prints: the queue's own word, and how many
-  /// photos it therefore left unopened. The library's size belongs on this line
-  /// because this is the line a nightly ingest prints, and "nothing queued" about
-  /// a share that did not mount is exactly the reassurance nobody asked for.
-  ///
-  /// The retirements ride at the end because they are the only thing such a run can
-  /// report having done, and a source tree that went quiet is news precisely when
-  /// nothing else is.
-  ///
-  /// `unreadable` is handed in rather than taken from `self`, and that is the
-  /// point of it: it is the one number on this line the run did not earn. It
-  /// counts the rows waiting on a decoder this binary was not built with, which
-  /// is a fact about the library and the reader together, while
-  /// [`Summary::unsupported`] counts what *this* run recorded — and a run with
-  /// nothing queued recorded nothing, so reading the second number off the first
-  /// would have this line tell someone with three thousand RAWs on a share that
-  /// there is nothing left to do. That is the one thing it must never say, and it
-  /// costs one indexed count on the one run with nothing else to spend.
+  /// Format an idle-run summary, including decoder waits.
   pub fn idle(&self, unreadable: usize) -> String {
     let gone = if self.gone > 0 {
       format!(" · {} recorded gone", self.gone)
@@ -350,15 +166,7 @@ impl Summary {
     )
   }
 
-  /// The tail an ingest's summary grows when the cascade moved rows: printed
-  /// only when it did, because a line that prints on every run is a line that
-  /// stops being read, and because `renamed 0` next to `gone 0` would read like
-  /// two things that nearly happened rather than one that did not need to.
-  ///
-  /// `re-stamped` rides along only when packets were rewritten, which is the run
-  /// where the library's files changed as well as its rows — the one an operator
-  /// comparing a backup against last night's would otherwise have no way to
-  /// account for.
+  /// Format source-move counts when nonzero.
   pub fn cascade(&self) -> String {
     let mut parts: Vec<String> = Vec::new();
     for (count, word) in [
@@ -373,24 +181,7 @@ impl Summary {
     parts.join(" · ")
   }
 
-  /// The line a stopped run prints under its summary, and nothing at all when the
-  /// run did what it meant to.
-  ///
-  /// This `Option` is also what the command exits non-zero on, so the sentence and
-  /// the status are one decision rather than two that have to be kept in step.
-  ///
-  /// Phrased about the thing to go and check rather than about the photos, because
-  /// that is what has to be fixed — a photo essentially cannot refuse a model
-  /// request, and a readable file does not become unreadable by itself, so eight
-  /// in a row is a fact about what holds the photos: `[model].url` for an answered
-  /// streak, the mounts behind `[paths].sources` for a read one. The individual
-  /// reasons are *not* repeated here: the worker printed each one beside its own
-  /// path as it failed, and a stop is a claim about the pattern rather than about
-  /// any one photo.
-  ///
-  /// The photos left in the queue are named as owed rather than lost, because that
-  /// is what they are: a stopped run wrote nothing for them, so restarting the
-  /// server (or the share) and running again is the whole recovery.
+  /// Explain a stopped run and the work left for the next one.
   pub fn stopped_line(&self) -> Option<String> {
     let left = self.stopped?;
     if self.stop_by_source {
@@ -411,14 +202,7 @@ impl Summary {
     ))
   }
 
-  /// Fold a set of counts into the numbers the walk produced.
-  ///
-  /// `ingest` knows the queue's half of a summary before the workers start and the
-  /// counters' half only once they finish, and this is where the two meet. Every
-  /// field adds, because every field counts something a run did once: the walk's
-  /// numbers are empty in what the workers hand back and the counters' are empty in
-  /// what they were handed, so no field has to be named as an exception — which is
-  /// the point. A counter added to `Summary` needs no third thought here.
+  /// Fold worker counts into the run summary.
   fn absorb(&mut self, counts: Summary) {
     self.scanned += counts.scanned;
     self.queued += counts.queued;
@@ -436,17 +220,12 @@ impl Summary {
     self.renamed += counts.renamed;
     self.rekeyed += counts.rekeyed;
     self.restamped += counts.restamped;
-    // The two fields that are not counts, and so the two that do not add: they
-    // describe the run rather than a number of things it did, and `ingest` writes
-    // them once the workers are in. They are merged anyway because `snapshot`
-    // always hands back the empty answer, and a field silently missing from here
-    // is the failure this function exists to prevent.
+    // Merge stop state without adding counts.
     self.stopped = self.stopped.or(counts.stopped);
     self.stop_by_source |= counts.stop_by_source;
   }
 
-  /// The tail a line gets when the run could not scan every root. Empty when it
-  /// could, so a normal run does not grow a zero.
+  /// Format skipped-root counts when nonzero.
   fn skipped(&self) -> String {
     if self.skipped_roots == 0 {
       String::new()
@@ -482,24 +261,11 @@ struct Counters {
 }
 
 impl Counters {
-  /// What the workers counted, as a [`Summary`] whose walk fields are zero.
-  ///
-  /// The one place each atomic is read, and the one place the two lists of numbers
-  /// stand beside each other, so that a counter and the number an operator reads
-  /// are one word apiece rather than three: `rekeyed` here, `rekeyed` there,
-  /// `re-keyed` on the line. The day they are wired up apart is the day a re-keyed
-  /// library prints as a restamped one.
-  ///
-  /// The walk's four fields are written out rather than left to `..Default::default()`
-  /// on purpose. A fifth one added to `Summary` then fails to compile here, where
-  /// somebody has to decide which half of a run owns it, instead of arriving as a
-  /// zero that [`Summary::line`] prints as a fact — which is the exact lie this
-  /// function was written to stop.
+  /// Convert worker counters into a summary.
   fn snapshot(&self) -> Summary {
     let read = |n: &AtomicUsize| n.load(Ordering::Relaxed);
     Summary {
-      // The walk's, not the workers'. `ingest` folds these in, and `absorb` is
-      // where the two halves meet.
+      // Walk-owned fields are filled by `ingest`.
       scanned: 0,
       queued: 0,
       gone: 0,
@@ -516,58 +282,26 @@ impl Counters {
       renamed: read(&self.renamed),
       rekeyed: read(&self.rekeyed),
       restamped: read(&self.restamped),
-      // The run's own read of the folders, folded in by `ingest`: nothing a worker
-      // does belongs in it, and nothing in it belongs to the workers' half.
+      // Folder findings are owned by `ingest`.
       folders: Recon::default(),
-      // Likewise the streaks that can stop the queue, which the workers only
-      // *report* — both numbers are shared, read and written by `ingest`'s own
-      // queue loop.
+      // Stop state is filled by `ingest`.
       stopped: None,
       stop_by_source: false,
     }
   }
 }
 
-/// The decision model's health as the workers see it: one number, the photos in a
-/// row that got no answer.
-///
-/// **Consecutive rather than total**, and the reason is which failure this exists to
-/// catch. A server misconfigured from the first photo is discovered by the first
-/// eight whatever the rule says, and costs eight requests. The expensive one is the
-/// endpoint that dies at photo twenty thousand — an OOM, a rebooted box, a share
-/// that went to sleep under the model — and a counter that any early success
-/// disarms can never see it, so the remaining ten thousand photos each pay three
-/// attempts and the sleeps, and the operator finds out two days later. Since a
-/// photo here essentially cannot refuse (it arrives decoded, resized and oriented,
-/// and the request carries no path), a run of failures is a statement about the
-/// endpoint, however healthy its first hour was.
-///
-/// A consequence worth having: the rule *re-arms*. An endpoint that comes back
-/// resets the count, and one that dies again later trips it again.
-///
-/// Only the model's own answer moves it. A photo that never reached a model — under
-/// the size floor, answered by its content hash, re-rendered out of its own row —
-/// leaves the count alone, and that is the whole difference between this counter and
-/// a tally of the queue: eight undecodable files are a fact about eight files, and
-/// a queue of refills must never be read as an endpoint that has started answering.
+/// Consecutive decision-model failures before stopping.
 #[derive(Default)]
 struct ModelHealth(AtomicUsize);
 
 impl ModelHealth {
-  /// A photo got no answer, after [`crate::model`]'s own retries.
-  ///
-  /// Nothing is kept about *why*: the worker printed the reason beside the photo's
-  /// path when it failed, and this is a rule about a pattern, not a report about a
-  /// photo.
+  /// Record one unanswered model request.
   fn went_unanswered(&self) {
     self.0.fetch_add(1, Ordering::Relaxed);
   }
 
-  /// An answer came, so the streak is over.
-  ///
-  /// Unless the threshold has already been reached, when the count is left standing:
-  /// the run stops on this number, and a worker that was mid-file when it stopped
-  /// must not un-stop it and set the remaining queue loose.
+  /// Reset the failure streak unless already stopped.
   fn answered(&self) {
     let _ = self.0.fetch_update(
       Ordering::Relaxed,
@@ -576,42 +310,16 @@ impl ModelHealth {
     );
   }
 
-  /// Whether the queue should stop handing out photos.
-  ///
-  /// Overshoot is expected and harmless: `workers` can be between a check and a
-  /// photo, so a stopped run may have asked about as many as `ABORT_AFTER +
-  /// workers - 1` — bounded, and one more reason the count is a rule rather than an
-  /// accounting.
+  /// Whether the model failure threshold was reached.
   fn stopped(&self) -> bool {
     self.0.load(Ordering::Relaxed) >= describe::ABORT_AFTER
   }
 }
 
-/// How many source reads in a row may fail before the queue stops.
-///
-/// Eight, the same number and the same argument as [`describe::ABORT_AFTER`] for
-/// the decision model: one file that cannot be read can be a hand deleting it
-/// between the walk and the read, while eight in a row is a fact about the mount.
+/// Consecutive source-read failures allowed before stopping.
 const SOURCE_ABORT_AFTER: usize = 8;
 
-/// The sources' health as the workers see it: one number, the photos in a row whose
-/// source bytes could not be read.
-///
-/// **The same rule as [`ModelHealth`] and for the same reason.** An SMB share that
-/// goes away mid-run answers every following `std::fs::read` with the same error;
-/// without a breaker the run would walk the rest of the queue recording an `error`
-/// row for every photo left on it and printing a line for each — work that buys
-/// nothing and turns one fact about a mount into thousands of facts about photos.
-/// A failed read is a failed read because of the share or because of that one file,
-/// and only a streak can tell the two apart.
-///
-/// It counts only the source read itself, exactly as [`ModelHealth`] counts only the
-/// model's own answer. A file whose bytes arrived and whose decoder then refused
-/// them leaves the count alone: eight undecodable files are a fact about eight files.
-///
-/// A consequence worth having, the same one the model's rule has: the counter
-/// *re-arms*. A share that comes back resets it, and one that drops again later
-/// trips it again.
+/// Consecutive source-read failures before stopping.
 #[derive(Default)]
 struct SourceHealth(AtomicUsize);
 
@@ -621,10 +329,7 @@ impl SourceHealth {
     self.0.fetch_add(1, Ordering::Relaxed);
   }
 
-  /// The source bytes arrived, so the streak is over.
-  ///
-  /// Unless the threshold has already been reached, when the count is left standing:
-  /// a worker mid-file must not un-stop the run it has already stopped.
+  /// Reset the read failure streak unless already stopped.
   fn read_ok(&self) {
     let _ = self.0.fetch_update(
       Ordering::Relaxed,
@@ -633,10 +338,7 @@ impl SourceHealth {
     );
   }
 
-  /// Whether the queue should stop handing out photos.
-  ///
-  /// Overshoot is expected and bounded by one file per worker, for the same reason
-  /// [`ModelHealth::stopped`] states.
+  /// Whether the source failure threshold was reached.
   fn stopped(&self) -> bool {
     self.0.load(Ordering::Relaxed) >= SOURCE_ABORT_AFTER
   }
@@ -646,44 +348,22 @@ struct Ctx<'a> {
   cfg: &'a Config,
   manifest: &'a Manifest,
   index: &'a Mutex<HashIndex>,
-  /// The decision model. `run` hands a real one to every run but a `--dry-run`,
-  /// which is the only case that has no folder to put an undecided photo in any
-  /// more; the option is here for the tests that drive [`ingest`] directly and are
-  /// about the walk, the dedup or the encoding rather than about deciding.
+  /// Optional decision model.
   judge: Option<&'a dyn Judge>,
-  /// The run's view of whether that model is answering at all, shared by every
-  /// worker and read by the queue loop. See [`ModelHealth`].
+  /// Shared model health.
   health: &'a ModelHealth,
-  /// The run's view of whether the sources are still readable, shared by every
-  /// worker and read by the queue loop. See [`SourceHealth`].
+  /// Shared source health.
   sources: &'a SourceHealth,
   counters: &'a Counters,
   final_dir: &'a Path,
   exclude_dir: &'a Path,
-  /// Where this keeper's thumbnail goes, if it gets one: `None` for a run with
-  /// `[thumbs].on` off, a folder that refused to be made, or a dry run.
-  ///
-  /// One option carrying *whether* and *where*, so the encode cannot check the
-  /// setting and write anyway. It is `None`-typed rather than a path plus a flag for
-  /// the same reason [`Dirs::thumbs_dir`] is: the two halves must not be able to
-  /// disagree.
+  /// Optional thumbnail sink.
   thumbs: Option<&'a Sink<'a>>,
-  /// Output names handed out this run, so two workers cannot both settle on
-  /// the same name and overwrite each other.
+  /// Output names claimed by this run.
   claimed: &'a Mutex<HashSet<String>>,
-  /// What the operator considers a bad photo: the excluded question ids and the
-  /// thresholds. Borrowed from the one value [`ingest`] builds, because the
-  /// reclassification pass above and the workers below have to be reading the same
-  /// policy — every `classify` in a run reads this one value.
+  /// Exclusion policy shared by all workers.
   criteria: &'a Criteria,
-  /// The source roots this run walked *and* found photos under, canonicalized, or
-  /// nothing at all when the scan could not be completed.
-  ///
-  /// The evidence the cascade needs before it calls a missing path a move: silence
-  /// from a folder this run never read is not evidence that the folder is empty,
-  /// which is the same reason `mark_gone` refuses to retire rows under a root that
-  /// is unmounted or bare. Empty is therefore "no source moved this run, as far as
-  /// anything can be proved", and every file that needs work gets it.
+  /// Canonical roots successfully scanned.
   scanned: &'a [PathBuf],
 }
 
@@ -697,13 +377,7 @@ impl Ctx<'_> {
   }
 }
 
-/// The source roots, canonicalized, with any root nested inside another dropped:
-/// walking both would hash every file in the inner one twice and then file the
-/// second pass as a duplicate of itself.
-///
-/// Roots that do not exist come back separately rather than aborting the run.
-/// An unmounted share must not look like a mass deletion, but it must not stop
-/// the drives that are mounted either — the caller skips their gone-marking.
+/// Canonical source roots, excluding nested roots and missing paths.
 fn roots(cfg: &Config) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
   if cfg.paths.sources.is_empty() {
     bail!(
@@ -717,9 +391,7 @@ fn roots(cfg: &Config) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
       missing.push(configured.clone());
       continue;
     }
-    // The manifest keys rows by these paths and `mark_gone` matches on the
-    // source prefix, so `--source photos` and `--source ./photos` have to
-    // mean the same files.
+    // Use one path spelling for manifest keys and gone checks.
     let root = canonical(configured);
     if !existing.contains(&root) {
       existing.push(root);
@@ -731,14 +403,7 @@ fn roots(cfg: &Config) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
   Ok((roots, missing))
 }
 
-/// What a run says before it has read a single thing, ahead of the first call that can
-/// block: the folders and the walk scale with the library, so without this a cold start
-/// on a sleeping share is minutes of blank terminal.
-///
-/// `[paths]` is echoed as configured rather than canonicalized — the point is checking
-/// that the run is pointed where the operator meant. Under a library that means the
-/// folder it points at: `library` is what was written down, and the two folders are
-/// what it means, so printing the key alone would leave the check unfinished.
+/// Describe the configured run before any blocking work.
 fn announcement(cfg: &Config, opts: Options) -> String {
   let shown = |p: Option<PathBuf>| {
     p.map(|p| p.display().to_string())
@@ -768,53 +433,20 @@ fn announcement(cfg: &Config, opts: Options) -> String {
   )
 }
 
-/// An ingest, as the operator asked for it: the config and the flags turned into
-/// the two models a run is allowed to speak to, and then [`ingest`].
-///
-/// This is the only place either model's URL is read, which is what makes a
-/// worker's ability to ask and the config's saying it may ask one fact rather than
-/// two that can disagree.
+/// Configure models and run ingest.
 pub fn run(
   cfg: &Config,
   opts: Options,
   state_path: &Path,
 ) -> Result<Summary> {
   cfg.validate()?;
-  // A judge, or a run that has nowhere honest to put what it converts. A photo is
-  // placed by an answer, so a run that cannot ask has no folder that means anything
-  // to write it into; the refusal names the one thing to do about it rather than
-  // offering a way to skip the question, because pretending otherwise is how a
-  // library ends up full of JPEGs whose folder is a guess.
-  //
-  // `--dry-run` is the exception, and the same one the caption guard below makes:
-  // it asks nothing of anybody, so it has nothing to require. Pricing a library
-  // before you have a server standing up is the first thing anyone does with it.
-  let judge = match (cfg.model.url.as_deref(), opts.dry_run) {
-    (Some(url), _) => Some(Http::deciding(url, &cfg.model.name)),
-    (None, true) => None,
-    (None, false) => bail!(
-      "ingest needs a decision model: set [model].url or pass --server. \
-       There is no flag that converts a library without one — a run that \
-       cannot ask cannot decide, and the folder it would leave the results \
-       in is gone"
-    ),
-  };
-  // `[describe].url` being unset is a perfectly normal library — nothing is
-  // captioned and no occasion is named unless a setting asks for it — so `validate`
-  // does not require it. This does, because a run that means to write words and has
-  // no model that can write them is the one configuration where every keeper or
-  // every afternoon fails. Better one startup error naming the key than thirty
-  // thousand identical ones, and better before the ingest has re-encoded anything
-  // than after.
-  //
-  // Which settings mean that are read off the config alone, and that is the whole
-  // point of `[describe].enabled`: whether this run captions the whole library or
-  // only the keepers nobody has described turns on a `meta` row, which is not known
-  // until the manifest is open, but *whether a writer is needed at all* is known
-  // here and now. `--dry-run` is exempt because the guard's own reasoning does not
-  // apply to it: a dry run makes no requests and so cannot fail once per photo, and
-  // quoting what the pass would cost is the one thing an operator wants *before*
-  // they have a server configured.
+  // A missing decision model keeps photos without asking.
+  let judge = cfg
+    .model
+    .url
+    .as_deref()
+    .map(|url| Http::deciding(url, &cfg.model.name));
+  // Require a writer only when a pass will generate text.
   let mut words = Vec::new();
   if !opts.dry_run {
     if cfg.describe.enabled {
@@ -825,8 +457,13 @@ pub fn run(
     }
   }
   let writer = Http::wanted(&cfg.describe, &words)?;
-  // After every refusal that needs no reading to discover: a config that will not run
-  // should not get a banner claiming a run that never began.
+  if judge.is_none() && !opts.dry_run {
+    println!(
+      "no decision model configured; keeping all photos \
+       (existing size and dedup rules still apply)"
+    );
+  }
+  // Report configuration only after validation succeeds.
   println!("{}", announcement(cfg, opts));
   ingest(
     cfg,
@@ -837,14 +474,7 @@ pub fn run(
   )
 }
 
-/// A run whose model finds every photo worth keeping, for the tests that need a
-/// library rather than a decision.
-///
-/// [`run`] insists on `[model].url`, and a test about the walk, the dedup index or
-/// the encoder has no business standing up a server. This is [`ingest`] with a fake
-/// where the endpoint would be, answering below the exclusion floor, so what comes
-/// out is the shape a library is in when a person starts dragging files about:
-/// keepers in `final/`, and `exclude/` empty until someone says no.
+/// Run ingest with a keep-all fake judge for tests.
 #[cfg(test)]
 pub(crate) fn keep_everything(
   cfg: &Config,
@@ -855,11 +485,7 @@ pub(crate) fn keep_everything(
     cfg,
     opts,
     state_path,
-    // A real number rather than a gap: an unanswered question excludes whatever
-    // the list says. `complete`, because a fake standing where the decision
-    // endpoint stands answers every question — a sparse one would leave every row in
-    // the library looking like it predates the question set, which is the one thing
-    // that still sends a placed photo back to be asked.
+    // Answer every question so rows look current.
     Some(&FakeJudge(|_: &[u8]| {
       Ok(Answers::complete(&[("blur", 0.02)]))
     })),
@@ -867,16 +493,7 @@ pub(crate) fn keep_everything(
   )
 }
 
-/// Everything an ingest does, with the two models handed in rather than read out
-/// of `[model]` and `[describe]`.
-///
-/// This is the seam. [`run`] is what a CLI calls; what a photo *lands in* is
-/// settled in here, and so is testable with a judge that answers a table of photos
-/// and a writer that names them — which is why it is `pub(crate)` rather than
-/// private: [`crate::rebuild`]'s tests need a library, and the honest way to build
-/// one is through the same code a run goes through, with a fake standing where the
-/// server would be. The alternative is a suite that can ask anything about the
-/// folders and nothing about the decision.
+/// Run ingest with explicitly supplied models.
 pub(crate) fn ingest(
   cfg: &Config,
   opts: Options,
@@ -900,32 +517,13 @@ pub(crate) fn ingest(
   }
   let mut dirs = Dirs::resolve(cfg)?;
 
-  // A run that writes makes the two folders first, then proves they can be written.
-  // Both halves belong here, and in this order: `resolve` deliberately creates
-  // nothing, so a folder that merely does not exist yet — the state of every library
-  // before its first run — would otherwise reach the probe and be reported as one
-  // that cannot be written to.
-  //
-  // `--dry-run` is exempt for the reason every such guard here is: it writes nothing
-  // and creates nothing, and pricing a run against a destination that is read-only
-  // today is a thing worth being able to do.
+  // Create and verify output folders unless this is a dry run.
   if !opts.dry_run {
     dirs = dirs.prepare()?;
     dirs.probe_writable()?;
   }
 
-  // The run's thumbnails, or nothing at all. Three ways of having nowhere to write
-  // come to one option every thumb-shaped decision reads: `[thumbs].on` is off, this
-  // is a dry run, or — once it has tried and printed the reason — the folder has
-  // refused one. Built *after* [`Dirs::prepare`] so it hangs off the canonical
-  // spelling of `final/` rather than the configured one: two spellings of one library's
-  // layout is the exact thing [`crate::dirs`] was written to stop.
-  //
-  // It is not probed beside the other two. A folder that cannot receive a keeper is a
-  // run that lost decisions, and the probe exists to catch that in the first second; a
-  // folder that cannot receive a thumbnail has lost nothing a later run cannot remake,
-  // and [`crate::thumbs::Sink`] gives up on it after one printed line rather than
-  // refusing a run that could otherwise go on deciding photos.
+  // Use the canonical thumbnail path; failures are handled by the sink.
   let thumbs = match opts.dry_run {
     true => None,
     false => {
@@ -934,20 +532,9 @@ pub(crate) fn ingest(
   };
 
   let manifest = Manifest::open(state_path)?;
-  // Settle what the folders say before working out what needs doing. Otherwise a
-  // photo moved into `final/` still looks like a placed row whose file is missing,
-  // and gets written a second time into the folder the row still names.
-  //
-  // The cheap pass, at one `stat` per row and one packet per *unclaimed name*: a run
-  // that read every keeper on its way to deciding that nothing had changed would
-  // trade the `(path, size, mtime)` skip for the scan that skip exists to avoid. What
-  // it does open is the files no row claims by name, because that is where a photo
-  // dragged into `exclude/` under a numbered name (`IMG_1 (1).jpg`) hides — and a run
-  // that cannot read it writes the photo back into the folder its row named.
+  // Reconcile folder moves before queueing work.
   let recon = Recon::reconcile(&dirs, &manifest, cfg.worker_count())?;
-  // Copied, because a row's move is looked up through the whole walk while the read
-  // itself rides out the run on the summary. A `Move` is three strings and a folder,
-  // and there is one per gesture, not one per photo.
+  // Keep planned moves for the summary.
   let planned: HashMap<String, Move> = recon.moves.clone();
   let into = |folder: Folder| {
     recon.moves.values().filter(|m| m.folder == folder).count()
@@ -979,17 +566,9 @@ pub(crate) fn ingest(
     }
   }
 
-  // The run's one `Criteria`, which the workers borrow too: a reclassified row and
-  // the photo a worker places are the same policy's two answers, and must not be read
-  // off two builds of it.
+  // Share one exclusion policy across all passes.
   let criteria = cfg.model.criteria();
-  // Then the criteria themselves, which may have moved since the rows on disk were
-  // read under anything. This is the pass that makes six flags unnecessary: it
-  // re-derives a decision from the probabilities already stored, moves the JPEGs that
-  // follow from it, and leaves every row a hand touched alone. It runs after the
-  // folders have been settled for exactly that reason — a gesture is what a
-  // reclassification has to tell itself apart from, and the read is what spells the
-  // gesture out.
+  // Recompute decisions from stored probabilities without overriding hand moves.
   if let Some(moved) =
     reclassify(&manifest, &dirs, &criteria, &planned, opts.dry_run)?
   {
@@ -998,17 +577,12 @@ pub(crate) fn ingest(
 
   let walked = walk::walk_roots(&roots);
   if !walked.unreadable.is_empty() {
-    // "places", not "directories": the list is both the folders whose listing
-    // failed and the individual files that were gone by the time they were
-    // stat'd, and this is the number an operator weighs when deciding whether
-    // to believe the `gone` count at the end of the line.
+    // Report incomplete scans before any deletion decisions.
     eprintln!(
             "warning: {} places in the sources could not be read (incomplete scan; deletions will not be recorded)",
             walked.unreadable.len()
         );
-    // A root we could not read is the one that matters: that is a whole
-    // drive, not a corner of one, and it must not hide behind five
-    // unreadable subfolders.
+    // Name unreadable roots explicitly.
     for root in roots.iter().filter(|r| walked.unreadable.contains(r))
     {
       eprintln!("  unreadable source: {}", root.display());
@@ -1032,10 +606,7 @@ pub(crate) fn ingest(
     }
   }
 
-  // A root that produced no photos is not evidence of a mass deletion: an
-  // unmounted mountpoint still exists and still reads as empty, and retiring
-  // every row under it would wipe a drive's manifest in one run. Only a root
-  // we actually saw photos under may retire rows.
+  // Empty or unreadable roots are not evidence of deletion.
   let populated: Vec<&Path> = roots
     .iter()
     .map(PathBuf::as_path)
@@ -1056,15 +627,7 @@ pub(crate) fn ingest(
   let mut queue: Vec<(Found, Cause)> = Vec::new();
   let mut mix = QueueMix::default();
   let mut seen: Vec<String> = Vec::with_capacity(walked.files.len());
-  // Which rows this build cannot read, settled once, before the queue is built —
-  // and it has to be settled here rather than discovered one photo at a time,
-  // because reading such a row *fails*, and propagating that would take the run
-  // down with it: thirty thousand healthy photos abandoned because one holds a
-  // status a build since retired wrote, or a hand typed. So the file is counted as
-  // seen — the walk must not mistake a row nobody can parse for a source that
-  // vanished — and is never queued, so nothing overwrites a value nobody can
-  // name. `photo-collect rebuild --dry-run` is where such a row gets
-  // reported.
+  // Preserve unreadable rows without queueing or retiring them; rebuild reports them.
   let unreadable: HashSet<String> = manifest
     .unreadable_rows()?
     .into_iter()
@@ -1078,8 +641,6 @@ pub(crate) fn ingest(
       unreadable.len()
     );
   }
-  // Move files out of the walk: cloning a &Found clones the reference, which
-  // would borrow walked.files into the 'static worker closures.
   for f in walked.files {
     let key = f.path.to_string_lossy().into_owned();
     if unreadable.contains(key.as_str()) {
@@ -1087,18 +648,14 @@ pub(crate) fn ingest(
       continue;
     }
     let mut row = manifest.get(&key)?;
-    // Judge the photo by where its file actually is, not by what the row
-    // said before this run settled the folders. A dry run applies nothing, so
-    // the plan is folded in here instead.
+    // Apply planned folder moves before deriving the processing cause.
     if let (Some(r), Some(mv)) =
       (row.as_mut(), planned.get(key.as_str()))
     {
       mv.apply_to(r);
     }
-    // The reason a file is queued travels with it: rule 2 is allowed to answer a
-    // file that is here because its row's cache key moved, and never one that is
-    // here because the operator asked for something.
-    let why = cause(row.as_ref(), &f);
+    // Keep the queue cause for later duplicate and relocation decisions.
+    let why = cause_with_model(row.as_ref(), &f, judge.is_some());
     seen.push(key);
     if why != Cause::Skip {
       if let Some(reason) = Reason::of(row.as_ref(), why) {
@@ -1116,24 +673,7 @@ pub(crate) fn ingest(
     ..Default::default()
   };
 
-  // What the queue is made of, before the first file is opened. A run over a
-  // library it has seen before prints `cache key moved` and `missing JPEG` and
-  // nothing else, and that is the whole cheap-re-run claim readable at a glance.
-  //
-  // It deliberately does not try to say which of its own words will turn out to
-  // have been cheap. `no row` is the honest ceiling on what a path with no row
-  // amounts to, and a renamed tree prints it in volume precisely because rule 2 has
-  // not had its turn yet — hashing the queue to tell a renamed photo from a new one
-  // is the pass this run is trying to avoid. So the front line is a forecast and the
-  // `cascade:` line under the summary is the invoice; see `Reason::New` for why the
-  // wording was changed rather than improved.
-  //
-  // Printed at the front rather than folded into the summary, because a run that
-  // is stopped twenty thousand photos in has no summary, and because the question
-  // it answers — should I let this finish, or is the config wrong? — gets asked in
-  // the first ten seconds. One site serves the dry run too, which puts the detail
-  // above `preview`'s headline: the queue count is repeated right below it, so the
-  // two stay legible in either order.
+  // Print the queue forecast before processing starts, including on stopped runs.
   if !queue.is_empty() {
     println!("{}", mix.line(queue.len()));
   }
@@ -1141,28 +681,19 @@ pub(crate) fn ingest(
   if opts.dry_run {
     println!("{}", summary.preview());
     preview_captions(&manifest, cfg)?;
-    // Priced like every other pass, which is the only way an operator learns that
-    // turning `[thumbs].on` on over a settled library is an afternoon of decoding
-    // before it is nothing at all.
+    // Preview thumbnail work without writing files.
     thumbs::fill(&dirs, cfg, true)?;
     return Ok(summary);
   }
 
-  // The roots whose silence counts as evidence, which is every root this run read
-  // from end to end and found photos under. A file missing from an unmounted share
-  // is a share that is away, not a photo that moved, so an incomplete scan takes
-  // this away entirely and every file that needs work is simply given it.
+  // Only complete, populated scans may support deletion decisions.
   let scanned: Vec<PathBuf> = if walked.unreadable.is_empty() {
     populated.iter().map(|root| root.to_path_buf()).collect()
   } else {
     Vec::new()
   };
 
-  // Retirements happen after the workers, not before them, and the order is the
-  // cascade's. A source that turned up under a new path is that row's *own* file
-  // arrived at a new name; retiring the old row first would have the run report a
-  // photo as lost and found in the same line, and would leave the row `gone` for a
-  // file the walk did see.
+  // Retire missing rows only after relocations have updated their paths.
   let retire = |manifest: &Manifest| -> Result<usize> {
     if !walked.unreadable.is_empty() {
       return Ok(0);
@@ -1176,34 +707,19 @@ pub(crate) fn ingest(
 
   if queue.is_empty() {
     summary.gone = retire(&manifest)?;
-    // The standing count rather than this run's, for the reason in
-    // [`Summary::idle`]: on the one run that prints nothing else, silence about
-    // the photos this build cannot open is the difference between "all done" and
-    // "go and build the feature".
+    // Keep the standing unsupported count visible on idle runs.
     let unreadable = manifest.count_status(Status::Unsupported)?;
     println!("{}", summary.idle(unreadable));
+    // Refresh derived state even when no photos were queued.
     settle_occasions(&manifest, cfg)?;
-    // A cluster is assembled from what the rows say, not from what this run did,
-    // so a run with nothing to process still has work for this pass — and the run
-    // that first reaches an already-ingested library is exactly such a run.
     stamp_clusters(&manifest, cfg)?;
-    // Thumbnails too, on the run that processed no photos: this is the ordinary way a
-    // library gets them, because it is the run after the one that set `[thumbs].on`,
-    // and it is the run that finds the hole when a hand deletes one.
     thumbs::fill(&dirs, cfg, false)?;
-    // A run with nothing to *process* is the common way a caption pass gets
-    // started — the library is already ingested, and tonight's job is the
-    // captions — so this path runs it too, the same way it refreshes occasions.
     describe_keepers(&manifest, writer, cfg)?;
     name_occasions(&manifest, cfg, writer)?;
     return Ok(summary);
   }
 
-  // The dedup index, out of the manifest's own hash column: one indexed read, which
-  // is the whole reason the cache exists. Reading it off the files instead is what
-  // `rebuild` is for — it walks every packet anyway to write the rows, and a run that
-  // did the same on the way to deciding that nothing had changed would trade the
-  // `(path, size, mtime)` skip for the scan that skip exists to avoid.
+  // Build the dedup index from stored hashes, not by rescanning every file.
   let index = manifest.load_hashes()?;
   let index = Arc::new(Mutex::new(index));
   let manifest = Arc::new(manifest);
@@ -1215,31 +731,13 @@ pub(crate) fn ingest(
 
   let workers = cfg.worker_count();
   let total = queue.len();
-  // Workers pull the next file from a shared queue. A std mpsc receiver
-  // cannot be shared, and dynamic pulling beats static chunking when one
-  // worker draws a handful of large RAWs.
-  //
-  // `pop` takes from the back, so a run works through `walk_roots`' sorted list
-  // *backwards*. Nothing in a run's result depends on that — except which member of a
-  // cluster becomes its keeper, which is whichever one is seen first and is therefore
-  // the last one the walk named. That is an arbitrary choice either way, and the
-  // index's own first-write-wins rule makes it stable across runs; a scenario that
-  // cares about it, like the one in `tests::scenario`, has to name its copies
-  // accordingly and say so.
+  // Workers share a mutex-protected queue; pop reverses the walk order.
   let queue = Arc::new(Mutex::new(queue));
   let scanned = Arc::new(scanned);
 
-  // Scoped, so a worker borrows the run's one judge and the run's one `Criteria`
-  // instead of each taking its own: neither the model nor the operator's policy is
-  // per-thread state. The reference is what makes that work twice over — a `move`
-  // closure copies the same `&Criteria`, where the value itself would go to the
-  // first thread and leave nothing for the second. Same reason `describe::drain`
-  // is scoped: the pool outlives none of what it points at.
+  // Scoped workers share the run's judge, policy, and output sink.
   let criteria = &criteria;
-  // A shared borrow rather than the `Option<Sink>` itself, for the same reason: the
-  // workers each take a `Copy` reference to one sink, and one shared `live` flag is
-  // what makes "the folder stopped taking thumbnails" a fact the whole run learns at
-  // once instead of one per thread.
+  // Share the thumbnail sink and its live flag across workers.
   let thumbs = thumbs.as_ref();
   std::thread::scope(|scope| -> Result<()> {
     let mut handles = Vec::new();
@@ -1273,12 +771,7 @@ pub(crate) fn ingest(
           scanned: &scanned,
         };
         loop {
-          // Before taking the next photo, not after finishing one: the whole point
-          // of stopping is the requests that never get sent, and a worker that
-          // checked when it put a photo down would still pick up another. Whatever
-          // is left in the queue stays there — unopened, and therefore unchanged —
-          // which is what makes a stopped run recoverable by restarting the server
-          // and running the same command again.
+          // Check before dequeuing so stopped work remains untouched for a retry.
           if health.stopped() || sources.stopped() {
             break;
           }
@@ -1290,12 +783,7 @@ pub(crate) fn ingest(
           process_file(&f, &ctx, why);
           let n = done.fetch_add(1, Ordering::Relaxed) + 1;
           if n.is_multiple_of(100) || n == total {
-            // The summary's words in the summary's order, so the two lines read
-            // as one vocabulary — minus the two numbers a run in progress has no
-            // honest answer for: `untouched` until the walk is over the whole
-            // queue is unknown, and `gone` is settled only once the retirements
-            // run. The `[n/total]` head says what it counts, because `total` is
-            // the queue and the walk's number was printed a minute ago.
+            // Report queue progress without final retirement totals.
             let got = |c: &AtomicUsize| c.load(Ordering::Relaxed);
             println!(
                             "[{n}/{total} done] asked {} · wrote {} (final {} · exclude {} · small {}) · dup {} · unsupported {} · errors {}",
@@ -1314,99 +802,40 @@ pub(crate) fn ingest(
       }));
     }
     for h in handles {
-      // Waiting for every worker is the point: a run that returned while one was
-      // mid-file would leave a JPEG on disk and no row describing it. The message
-      // below is a formality — `thread::scope` re-raises a panicking worker's own
-      // payload as the scope unwinds, so `run` goes down naming the real failure
-      // rather than this one.
+      // Join every worker before returning; scoped threads propagate panics.
       h.join().map_err(|_| anyhow!("a worker thread panicked"))?;
     }
     Ok(())
   })?;
 
   summary.absorb(counters.snapshot());
-  // The stop, if there was one, and how much of the queue it left. Read here rather
-  // than counted by the workers, because the queue is the only record of what was
-  // never started — and by now every worker has finished, so the number is exact,
-  // and it is the number that matters: not how many photos failed, but how many are
-  // still waiting.
-  //
-  // An emptied queue is not a stop, though the streak may well have been real. The
-  // sentence this line feeds says how many photos are owed and skips the two passes
-  // that spend generations because a run that stopped deciding has not finished
-  // deciding; with the queue drained both halves are false. Eight failures at the
-  // very tail are on the summary line as `errors`, each printed beside its own path
-  // as it happened, and the captions run over a library that was decided as far as
-  // there was any deciding to do.
+  // A stopped run reports unstarted work only when the queue still has entries.
   let left = queue.lock().unwrap_or_else(|e| e.into_inner()).len();
   let stopped_model = health.stopped();
   let stopped_source = sources.stopped();
   let stopped = (stopped_model || stopped_source) && left > 0;
   summary.stopped = stopped.then_some(left);
   summary.stop_by_source = stopped && stopped_source;
-  // Retirements, now that the cascade has had its say: a row whose source turned up
-  // under another name was moved by the pass above and is in `seen` under the new
-  // one, so nothing here retires it.
+  // Relocated rows are already recorded under their new paths.
   summary.gone = retire(&manifest)?;
   settle_occasions(&manifest, cfg)?;
-  // The cluster before the captions: it is the cheap of the two — one query and a
-  // header read per keeper with duplicates — and captions stay last for the reason
-  // below, which is that a run should not spend the night describing photos the
-  // decision, or a hand tomorrow, is about to throw out.
+  // Refresh duplicate links before the slower caption and thumbnail passes.
   stamp_clusters(&manifest, cfg)?;
-  // Then the thumbnails the workers did not make: a keeper rescued out of `exclude/`
-  // was never encoded this run, and a hole left by a hand or by a folder that refused
-  // one is filled here rather than never. After the placements so the keepers written
-  // this run are already counted as done, and outside `stopped` below because this is
-  // a local pass that asks nothing of a server — a run whose model went away is still
-  // a run that can finish the wall.
+  // Fill missing thumbnails locally, even when model work stopped.
   thumbs::fill(&dirs, cfg, false)?;
-  // Captions last of the two slow passes: they are the slow one by a wide margin,
-  // they read the JPEGs the workers just placed, and a run that has not finished
-  // deciding should not spend the night describing photos that the decision (or a
-  // human moving the file tomorrow) is about to throw out.
-  //
-  // A run that stopped asking has *by definition* not finished deciding, so the two
-  // passes that spend generations are skipped rather than run over a library that is
-  // mid-decision. Both of them write caches that the next run rebuilds — `alt` and
-  // the occasion labels are their own resume markers — so skipping costs nothing but
-  // the hours, which is precisely what the stop was for. The cheap passes above
-  // still run: they are row arithmetic, and they are what leaves the library
-  // coherent for the run after the one that failed.
+  // Skip generation-based passes after a stop; local passes may still finish.
   if !stopped {
     describe_keepers(&manifest, writer, cfg)?;
-    // …and the names after them, which is the only order that can be right: an
-    // occasion's label is made of the captions under it, so a pass that ran first
-    // would spend a thin label on every afternoon of a library it was about to be
-    // given the words for. A name is never re-derived once it stands, so a label
-    // named off two category names because the captions arrived after it is a
-    // label that stays thin — which is the one ordering mistake this pass could
-    // make, and the reason the cheap-looking order is not a free one.
-    // [`a_label_is_named_off_the_captions_of_its_own_run`] reads back the brief it
-    // was actually handed.
+    // Name occasions after writing the captions their labels use.
     name_occasions(&manifest, cfg, writer)?;
   }
   Ok(summary)
 }
 
-/// Which keepers this run describes, if any: the one reading of `[describe].enabled`
-/// and of the prompt the library's captions were written under.
+/// Return the caption policy for this library.
 ///
-/// `[describe].enabled` is the switch, because the pass is the only part of a run
-/// measured in hours and nobody can say in advance what it will cost. The `meta` row
-/// is why nothing has to be passed beside it: a caption is an answer to a particular
-/// question, and when the question in this binary is not the one on record, every
-/// sentence in the library is a reply to something nobody is asking. Reading that off
-/// the library rather than off a flag is what makes a prompt change reach a captioned
-/// library without anybody remembering to say so — and what makes it happen exactly
-/// once.
-///
-/// An absent row is *never captioned*, which is `Missing` and not `All`: there is no
-/// prompt on record to have moved, and paying for thirty thousand generations on the
-/// strength of a missing row is the expensive direction to guess. A `rebuild` is how a
-/// library gets there — it recovers captions out of the JPEGs, which carry the
-/// sentences but not the prompt that asked for them, and the files being readable is
-/// exactly what makes re-paying for them the wrong guess.
+/// A changed prompt requires all keepers to be captioned again. Missing prompt
+/// metadata queues only keepers that still need captions.
 fn captions(manifest: &Manifest, cfg: &Config) -> Result<Captions> {
   if !cfg.describe.enabled {
     return Ok(Captions::Off);
@@ -1418,12 +847,9 @@ fn captions(manifest: &Manifest, cfg: &Config) -> Result<Captions> {
   })
 }
 
-/// What a caption pass would spend, quoted without spending it.
+/// Preview caption work without inference or writes.
 ///
-/// Two reads against an already-open manifest: no inference, no writes. The queue is
-/// keepers as the manifest has them *now*. A dry run applies no folder moves, so a
-/// rescue dragged out of `exclude/` would add to this number — hence "as recorded"
-/// rather than a promise about the run that follows.
+/// Dry runs use recorded folders and do not apply planned moves.
 fn preview_captions(manifest: &Manifest, cfg: &Config) -> Result<()> {
   let want = captions(manifest, cfg)?;
   if want == Captions::Off {
@@ -1440,13 +866,7 @@ fn preview_captions(manifest: &Manifest, cfg: &Config) -> Result<()> {
   Ok(())
 }
 
-/// Write alt text over the keepers, if `[describe].enabled` says to.
-///
-/// After placement and after the folders have been settled, so what gets a
-/// caption is what is actually in `final/` right now — including keepers placed
-/// by this very run, and excluding anything a hand move just demoted. It writes
-/// `alt` and `landmark` on rows that are already where they will stay; placement
-/// is not in this pass's remit, and never will be.
+/// Write alt text and landmarks for keepers after folder placement.
 fn describe_keepers(
   manifest: &Manifest,
   writer: Option<&dyn Writer>,
@@ -1456,13 +876,7 @@ fn describe_keepers(
   if want == Captions::Off {
     return Ok(());
   }
-  // Asking for captions with no model that can write them is refused by [`run`],
-  // before a photo is touched, in the CLI's own words about `[describe].url`.
-  // Getting here anyway means a caller drove `ingest` directly and handed it a
-  // pass it had no way to run, which is not the operator's mistake to be told
-  // about — so this says what is missing in the seam's terms rather than
-  // restating a startup guard nobody reached. A run that quietly captioned
-  // nothing is the failure this refuses to be.
+  // Direct callers must provide a writer when captions are enabled.
   let Some(writer) = writer else {
     bail!(
       "the caption pass was asked for with no writer: `ingest` takes one \
@@ -1475,62 +889,18 @@ fn describe_keepers(
     &cfg.describe,
     want == Captions::All,
   )?;
-  // The prompt this library's captions were written under, recorded only once the
-  // pass has finished: it is the whole of "has the prompt moved", and recording it
-  // before the work would turn one interrupted night into captions that are never
-  // revisited. A pass that gave up bails above and leaves the old value standing, so
-  // the next run queues the same keepers again.
+  // Record the prompt only after a successful pass so interrupted work is retried.
   manifest.set_meta(CAPTION_PROMPT, describe::PROMPT)?;
   println!("{}", pass.line());
   Ok(())
 }
 
-/// Whether the criteria in this config are the ones the library's rows were read
-/// under, and if not, what to do about it.
+/// Reclassify stored answers when exclusion criteria change.
 ///
-/// The whole reason no flag reopens old work. The probabilities are on every row that
-/// was ever asked, so applying a changed exclusion list or a moved floor to thirty
-/// thousand photos is arithmetic — one indexed read, one `classify` each, and a rename
-/// for the ones that change folder. No model is called, and no library has to be
-/// deleted to change one's mind.
-///
-/// # The guard
-///
-/// The row's `decision` cannot say who wrote it, and `decision` disagreeing with the
-/// answers behind it is what *both* a moved threshold and a hand look like. The
-/// recorded criteria break the tie, and that is why `meta` holds them spelled out
-/// rather than hashed ([`crate::decide::Criteria::fingerprint`]): the folder a row
-/// stands in is compared against the folder the **recorded** criteria would have put
-/// it in. Agree, and nothing but a config change explains the difference the *new*
-/// criteria now make, so the row moves. Disagree, and a person moved that JPEG —
-/// because the only thing that rewrites a `decision` away from what the criteria of
-/// the day produced is the folder read — so it is left exactly where they put it.
-///
-/// That is the folder rule applied honestly rather than a heuristic about it, and it
-/// is what turns `--re-ask`'s old "this will overwrite your decisions" prompt into a
-/// count printed afterwards: the run cannot overwrite a hand's work, so there is
-/// nothing to warn about, only something to report.
-///
-/// # The two states that decline
-///
-/// No recorded criteria means nothing has been read under anything yet, and an
-/// unparseable one means the value is not this build's. Both record the current
-/// criteria and change no row. A `rebuild` is the common way to arrive at the first,
-/// and it is the right answer for it: a rebuilt row's `decision` is what its *folder*
-/// said, which is precisely the record a reclassification must not second-guess. What
-/// that costs is any drift that predates the lost database, and it is a debt to the
-/// folders either way — a rebuild is not allowed to move a photo out of the folder it
-/// was just read out of.
-///
-/// # What a moved row's JPEG does
-///
-/// A row whose file is live is renamed into the other folder: the folder is the
-/// record, so leaving the file behind would be a decision the next `rebuild` unmade.
-/// A row whose file is not live keeps the path it has and takes the new status, and
-/// the run's own queue then re-places it — `output_missing` makes it work, and
-/// `process_one` renders into whatever folder the row's status now names. Both arms
-/// end with the file and the folder agreeing, which is the only thing this pass is
-/// for.
+/// This is local arithmetic and never calls a model. A row is moved only when its
+/// current folder still matches the folder predicted by the recorded criteria;
+/// disagreement is treated as a hand move and left untouched. Missing or unknown
+/// criteria are recorded without changing rows.
 #[derive(Debug, PartialEq)]
 struct Reclassified {
   /// Rows moved into the other folder.
@@ -1540,8 +910,7 @@ struct Reclassified {
 }
 
 impl Reclassified {
-  /// The line the pass prints: the number that proves the guard ran, and the number
-  /// that says how many times it held.
+  /// Format the reclassification counts for display.
   fn line(&self) -> String {
     format!(
       "criteria: {} rows reclassified · {} left alone (a hand decided \
@@ -1551,11 +920,7 @@ impl Reclassified {
   }
 }
 
-/// The pass, or `None` when it has nothing to report: no criteria recorded yet, a
-/// recorded value that is not this build's, or criteria that moved without moving a
-/// row and without meeting a gesture. All three leave the current criteria recorded;
-/// the first two change no row, which is the right answer for a fresh library and for
-/// a rebuilt one, and none of the three has a count worth printing.
+/// Return counts only when reclassification changed or preserved a row.
 fn reclassify(
   manifest: &Manifest,
   dirs: &Dirs,
@@ -1583,9 +948,7 @@ fn reclassify(
     else {
       continue;
     };
-    // Where the row stands. On a dry run nothing has been applied yet, so a photo a
-    // hand moved this very run still looks finished to its row — the planned move is
-    // folded in here for the same reason the queue folds it in.
+    // Include planned moves when determining the row's current folder.
     let here = planned
       .get(r.src_path.as_str())
       .map(|mv| mv.folder)
@@ -1604,24 +967,16 @@ fn reclassify(
     if dry_run {
       continue;
     }
-    // The name travels with the photo, and the row has to follow it to wherever it
-    // landed: [`rename_into`] only numbers a name when the destination already holds
-    // that name for somebody else, so writing the unnumbered one back would leave
-    // this row pointing at another photo's JPEG — and believing it, since the path
-    // it names really does exist — while the file that actually moved stands
-    // unclaimed for a rebuild to find.
+    // Keep the row pointed at the file actually moved, including collision variants.
     let dest = match r.out_path.as_deref() {
       Some(old) if Path::new(old).exists() => {
         rename_into(Path::new(old), dirs.dir_of(into))?
       }
-      // The file is gone: the path still moves, so the row claims the folder it now
-      // belongs to and the queue below finds the JPEG missing and writes it there.
+      // Missing outputs are re-created under the new folder.
       Some(old) => dirs
         .dir_of(into)
         .join(Path::new(old).file_name().unwrap_or_default()),
-      // A folder row that names no file keeps naming none. `output_missing` reads an
-      // empty path as a photo owed a JPEG, which is exactly what this is; the
-      // alternative is a path under the new folder that nothing wrote.
+      // Folder-only rows keep an empty output path.
       None => PathBuf::new(),
     };
     manifest.set_state(
@@ -1634,32 +989,13 @@ fn reclassify(
   if !dry_run {
     manifest.set_meta(CRITERIA, &today)?;
   }
-  // A pass with nothing to report prints nothing: both numbers are zero, and the
-  // tail of the line goes on about a hand that decided them. The criteria are
-  // recorded above either way, which is all such a run owed — a nudged `review_lo`
-  // that moved no row and met no gesture is not news, and printing it would make
-  // the next real criteria change one line more to scroll past.
+  // Stay quiet when no rows moved or were preserved as hand decisions.
   Ok((out.moved + out.hands > 0).then_some(out))
 }
 
-/// Rename `from` into `dir` under a name nothing else in it holds, and return the
-/// path it landed under.
+/// Move a generated JPEG into `dir`, adding a numeric variant on name collision.
 ///
-/// The name a photo already has is the name it keeps — a reclassification is not a
-/// reason for a JPEG to be unfindable by the filename somebody last saw. Only a
-/// collision in the destination forces a number onto it, which is the same
-/// [`naming::variant`] rule a fresh placement follows.
-///
-/// The return value is the answer to "where is this photo's file", and the only
-/// such answer: a caller that recomputes the plain name instead describes a file
-/// that belongs to whatever else was standing there.
-///
-/// `from` is always a name this tool wrote — `claim_output_name` hands out
-/// [`naming::variant`], which is `<stem>.jpg` and nothing else — so `file_stem`
-/// is exactly the stem `variant` wants back. There is no case of a name that
-/// already ends in `.jpg` after the stem has been taken off, and no arm here for
-/// one: a photo arriving under a doubled extension would be a bug upstream of
-/// this function, not a shape it is supposed to tolerate.
+/// Return the actual destination so the manifest never points at another file.
 fn rename_into(from: &Path, dir: &Path) -> Result<PathBuf> {
   let stem = from
     .file_stem()
@@ -1678,26 +1014,13 @@ fn rename_into(from: &Path, dir: &Path) -> Result<PathBuf> {
   }
 }
 
-/// Settle the occasions on the way out of every run that could have changed the
-/// manifest. A photo placed today joins the afternoon it was taken in, and one
-/// dragged into `exclude/` leaves it; the pass is one read of `taken_at` and a
-/// write of whatever moved, which is milliseconds at library size — cheap enough
-/// not to work out what changed.
-///
-/// It writes an id and nothing else. Placement stays the folders' business.
+/// Refresh occasion membership after manifest or folder changes.
 fn settle_occasions(manifest: &Manifest, cfg: &Config) -> Result<()> {
   let r = occasion::refresh(manifest, &cfg.occasions)?;
-  // A regroup can cost a label, and with `[occasions].name` on the pass running
-  // seconds from now is what pays for it — which is why this only says the count
-  // and leaves the re-derivation to the `names:` line under it.
+  // Leave any lost label renaming to the naming pass.
   let labels =
     occasion::label_note(r.dropped_labels, cfg.occasions.name);
-  // Quiet when the library already looked like this: a line that prints on
-  // every run is a line that stops being read. The label clause is on the
-  // condition too because a number nobody has to be told twice about is still a
-  // number nobody has to be told about *never* — an id going missing without a
-  // row moving cannot happen today, and a line that depended on that would be a
-  // line that goes quiet the day it matters.
+  // Print only when rows changed or labels were dropped.
   if r.changed > 0 || !labels.is_empty() {
     println!(
       "occasions: {} over {} photos · {} rows changed{}{}",
@@ -1711,17 +1034,7 @@ fn settle_occasions(manifest: &Manifest, cfg: &Config) -> Result<()> {
   Ok(())
 }
 
-/// Label the occasions this library has none for, if `[occasions].name` says to.
-///
-/// Runs after the folders have settled and after the captions, because both are what
-/// a label is made of: an afternoon a hand just moved into `exclude/` is a different
-/// afternoon, and a caption written this run is a sentence the label gets to quote.
-///
-/// Silent on the ordinary run, which is one query returning nothing. What it prints
-/// is the pass that *did* work and the pass that failed, because a run that spent
-/// eight requests and stored no names has to say so out loud: the alternative —
-/// `[occasions].name` on, `[describe].url` unreachable, every afternoon still
-/// nameless next morning — looks exactly like a library with nothing to name.
+/// Generate missing occasion labels after captions are available.
 fn name_occasions(
   manifest: &Manifest,
   cfg: &Config,
@@ -1730,10 +1043,7 @@ fn name_occasions(
   if !cfg.occasions.name {
     return Ok(());
   }
-  // Refused by [`run`], before a photo is touched, naming `[describe].url`. Getting
-  // here anyway means a caller drove `ingest` directly and handed it a pass it had no
-  // way to run — the same shape as the caption pass above, for the same reason: a run
-  // that quietly named nothing is the failure this refuses to be.
+  // Direct callers must provide a writer when occasion naming is enabled.
   let Some(writer) = writer else {
     bail!(
       "[occasions].name is on with no writer: `ingest` takes one whenever \
@@ -1748,19 +1058,9 @@ fn name_occasions(
   Ok(())
 }
 
-/// Write every duplicate's name into the JPEG that stands in for it.
+/// Stamp each keeper JPEG with the names of its duplicate rows.
 ///
-/// After placement and after the folders have been settled, because a cluster is
-/// assembled from what the rows and the folders say *now*: a keeper a hand dragged
-/// into `exclude/` this morning still owns its duplicates, and one whose file went
-/// missing owns nothing until a later run re-creates it. Cheap enough to run on
-/// every run — one query, and one 64 KiB read per keeper that has duplicates at
-/// all, compared against what the file already says before a byte is written — which
-/// is what makes it a pass rather than a command somebody has to remember.
-///
-/// It writes names into files and nothing else. Placement stays the folders'
-/// business, and no photo is a duplicate of anything because of what this pass
-/// wrote; it is written the other way round.
+/// Run after folder placement so clusters reflect current manifest state.
 fn stamp_clusters(manifest: &Manifest, cfg: &Config) -> Result<()> {
   let pass = cluster::refresh(manifest, cfg.output.identity)?;
   if !pass.is_quiet() {
@@ -1769,47 +1069,22 @@ fn stamp_clusters(manifest: &Manifest, cfg: &Config) -> Result<()> {
   Ok(())
 }
 
-/// Why a found file is on the list at all.
-///
-/// Two of these are today's answers and the third is the cascade's whole
-/// position: `Cache` means the only thing that disagrees is the row's *cache key*
-/// — `(size, mtime)`, a pair of numbers about the container rather than the photo —
-/// so the cheap question ("have these bytes been seen?") is worth asking before the
-/// expensive one. `Work` means an operator or a missing JPEG asked for something a
-/// matching hash cannot answer, and it is never talked out of it.
-///
-/// `Reask` exists because one kind of work is not like the others. Every other
-/// reason a file is queued can be answered out of the row: its probabilities, its
-/// folder, the hash that says these are still the bytes it was written for. `Reask`
-/// is the one case where the record is the thing in doubt — a keeper asked under a
-/// question set that has since grown — so it is the one `Cause` that throws a stored
-/// answer away. It is read off the row now, not off a flag: `Answers::covers_current`
-/// is what "this answer predates the questions" means, and a row that owes a question
-/// owes it to every run until somebody answers it.
+/// Why a found file needs processing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cause {
   /// Nothing to do: the row's cache key matches the file and its state is terminal.
   Skip,
-  /// No row, or a row whose `(size, mtime)` is not the file's. Same photo, new
-  /// container, and new content are indistinguishable from here — which is what
-  /// the content hash is for.
+  /// The row is absent or its size or mtime cache key changed.
   Cache,
-  /// A retry, or a JPEG that is not there: real work, none of it a new question.
+  /// Retry failed work or recreate a missing output.
   Work,
-  /// The row's answers predate the questions it is being asked. The one reason a
-  /// stored answer does not settle the matter.
+  /// The row has not answered every current question.
   Reask,
 }
 
-/// Whether a row was answered under the questions asked now.
+/// Whether a row with stored answers lacks any current question.
 ///
-/// The test that replaces `--re-ask`, and it needs no config: the row's own
-/// probabilities are keyed by question id, so a build that added a question can see
-/// which rows never answered it. Only a row that *has* answers is asked; a row with
-/// none was never a candidate for the question set at all — the size floor excludes
-/// without asking, and a rebuilt packet that ran out of room dropped its `ans=` — so
-/// reading a gap there as a debt would queue every thumbnail on earth, forever, for an
-/// answer it can never be given.
+/// Rows without answers are excluded rather than queued indefinitely.
 fn owes_answers(r: &Record) -> bool {
   r.answers
     .as_deref()
@@ -1817,27 +1092,24 @@ fn owes_answers(r: &Record) -> bool {
     .is_some_and(|a| !a.covers_current())
 }
 
-/// Decide whether a found file needs (re)processing, given its manifest row, and
-/// say *why* it does.
-///
-/// No flag reaches this function, and that is the point of step 7: every reason a
-/// file is on the list is read out of the row and the disk, so an ordinary run applies
-/// the config it was given to the library it was pointed at.
+/// Derive processing work and its cause from the row and file metadata.
+#[cfg(test)]
 fn cause(row: Option<&Record>, f: &Found) -> Cause {
+  cause_with_model(row, f, true)
+}
+
+/// Judge-less runs do not reopen rows for newly added questions.
+fn cause_with_model(
+  row: Option<&Record>,
+  f: &Found,
+  model_configured: bool,
+) -> Cause {
   let Some(r) = row else {
-    // Never seen: new, or the same photo turned up under a name the manifest has
-    // not heard. Rule 2 gets the first look at either.
+    // Let content-hash reconciliation handle unseen paths.
     return Cause::Cache;
   };
   let owed = match r.status {
-    // `gone` is the one status whose whole meaning is a claim about the
-    // *source* — it is not here — so a source that is here again is the
-    // cascade's case rather than the model's: the only question left is
-    // whether the bytes came back the same, and a hash answers that for one
-    // read. It leaves the match rather than answering `owed` because the
-    // answer does not wait on the cache key: a JPEG that survived is re-keyed,
-    // and one that went missing with the source is owed a re-encode whatever
-    // `(size, mtime)` says.
+    // A returning source is re-keyed; a missing output is re-created.
     Status::Gone => {
       return if output_present(r) {
         Cause::Cache
@@ -1845,86 +1117,27 @@ fn cause(row: Option<&Record>, f: &Found) -> Cause {
         Cause::Work
       }
     }
-    // A failure is a missing target, which is what `rsync` does with one: asked
-    // again on every run, no flag, no ceremony. There is nothing on the row to
-    // retry *from* — no folder, no decision, no answers — so the only question is
-    // whether the model answers this time, and a library whose server was down for a
-    // week should not need somebody to remember that. What a failure must not do is
-    // keep its claim on the dedup index, and `process_file` has always given that
-    // back; that is the whole of the danger this rule used to be warned about.
+    // Failed rows are retried on every run.
     Status::Error => true,
-    // A build that could not decode this file recorded it as unsupported. What
-    // repays the row is a different *binary* rather than a different run, so it
-    // is owed another attempt exactly when this build can read what the row
-    // says it found — read off the row's own `format`, because RAW is just as
-    // growable a format as HEIC and the day a third one joins, this is the
-    // place that does not need telling.
-    //
-    // Anything the row cannot answer with a format name is owed a try too, and
-    // both of the ways that happens end the same way. A NULL predates the
-    // column being written for this status; a name this build cannot parse came
-    // from a newer one, whose spelling of the same format may not be this one's.
-    // Neither can be a format this build has never heard *of*: the walk only
-    // queues an extension it can classify (`walk::walk_roots`), so the file here
-    // has a name this build knows, and `process_one` will write that name down.
-    //
-    // Which is also why the try is cheap enough to owe without proof. The
-    // short-circuit at the top of `process_one` runs before the file is read, so
-    // a retry this build cannot finish costs one `stat` and one row — the same
-    // thing skipping it costs — and it leaves the row better informed. The one
-    // thing it must not do is touch a row that already has a JPEG, and
-    // `process_one`'s `previous` guard is what keeps that promise.
+    // Retry unsupported rows when this build supports their recorded format,
+    // or when that format is missing or unknown.
     Status::Unsupported => {
       match r.format.as_deref().and_then(Format::parse) {
         Some(f) => f.supported(),
         None => true,
       }
     }
-    // A placed row is finished unless the operator asked again or its JPEG has
-    // gone: outputs get moved or deleted by hand, and the manifest has no other
-    // way to notice, since `placed` is otherwise terminal.
-    //
-    // A missing `decision` is deliberately not a third reason. Every photo that
-    // reaches a folder was asked on the way in, and the one rule that excludes
-    // without asking — the size floor — writes an exclusion, not a placement. So
-    // there is no converted-but-undecided photo for a later run to finish, and
-    // `a_placed_row_with_no_decision_is_not_work` is what keeps that arm from
-    // coming back to chase one that cannot exist.
+    // Placed rows are reopened only for missing outputs or unanswered questions.
     Status::Placed => {
-      // A row whose answers do not cover the current questions leaves under a
-      // `Cause` of its own, because it is the one reason a row's stored answer is
-      // not the answer wanted. Every other way out of here re-renders what the row
-      // already decided; see [`crate::decide`] and the re-render in `process_one`.
-      //
-      // Note which rows are *not* reopened. A threshold or exclusion list that moved
-      // is not here at all — that is the reclassification pass, arithmetic over the
-      // answers, and it never reaches a model. Only a question that was never asked
-      // can send a placed photo back, because only then is there no answer to read.
-      if owes_answers(r) {
+      // Changed thresholds use reclassification; only new questions reopen rows.
+      if model_configured && owes_answers(r) {
         return Cause::Reask;
       }
       output_missing(r)
     }
-    // An exclusion is terminal — no flag reopens the decision — but it is still
-    // owed a JPEG. `exclude/` is the record of what is out, so a folder that has
-    // lost one has lost a target and not a to-do item, and the row holds
-    // everything needed to write it again: the probabilities, the word, and the
-    // hash that says these are still the bytes it was written for. Re-creating it
-    // therefore asks nobody anything, which is a claim about the *row* and needs
-    // `process_one` to be holding the right one — see `Moved::Renamed`.
-    //
-    // It is also why a new question does not reach an exclusion, when a placed row
-    // gets asked one: a photo that is out may be out because a person put it there,
-    // and no question is evidence against that. Moving an exclusion back into the
-    // library is what a *folder* says, by dragging the JPEG into `final/`.
+    // Recreate missing exclusion outputs without reopening the decision.
     Status::Excluded => output_missing(r),
-    // Nothing left is owed anything: these are the terminal statuses, and a
-    // duplicate has no file of its own to be missing. The assertion is what keeps
-    // this arm from quietly becoming the new default the day an eighth status
-    // joins the type: it would land here, read as terminal, and never be
-    // processed again. `gone`, `unsupported`, `placed` and `excluded` each answer
-    // above and never reach it, which is the same thing the table below says by
-    // having a row apiece.
+    // Remaining statuses are terminal; the assertion catches new nonterminal ones.
     other => {
       debug_assert!(
         other.is_terminal(),
@@ -1936,9 +1149,7 @@ fn cause(row: Option<&Record>, f: &Found) -> Cause {
   if owed {
     return Cause::Work;
   }
-  // Size or mtime changed. The photo may not have: a restore, a `cp -p` that
-  // preserved nothing, and a share that re-exported a folder all move one number
-  // and leave the pixels alone.
+  // A changed cache key triggers hash reconciliation before any reprocessing.
   if r.size != f.size || r.mtime_ns != f.mtime_ns {
     Cause::Cache
   } else {
@@ -1946,62 +1157,26 @@ fn cause(row: Option<&Record>, f: &Found) -> Cause {
   }
 }
 
-/// Whether a found file needs (re)processing at all: [`cause`] with the reason
-/// flattened away. The queue asks for the reason; the tests below ask for the
-/// bool, and this is where the two questions meet.
+/// Test-only boolean form of [`cause`].
 #[cfg(test)]
 fn needs_processing(row: Option<&Record>, f: &Found) -> bool {
   cause(row, f) != Cause::Skip
 }
 
-/// Why the queue holds a file, spelled for the operator rather than for the
-/// cascade.
-///
-/// [`Cause`] is the machine's answer and is deliberately coarse: `Work` covers a
-/// failed row, an `unsupported` row, a folder row that lost its JPEG and a retired
-/// row whose source came back — four things that cost wildly different amounts of
-/// time, and four the operator has to tell apart to answer the one question a big
-/// run always raises: *is this work I already paid for?* A queue of 25,000 with
-/// `asked` climbing at 1.0 is a library being decided; the same queue with `asked`
-/// flat is a folder of JPEGs being re-made out of rows that were never in doubt.
-///
-/// So this is [`Cause`] read once more, together with the row the queue had
-/// already fetched, and nothing else: no new state on the row, no flag, no
-/// second opinion about what needs doing. It agrees or disagrees with `cause` in
-/// the same breath, which is the only reason the line can be trusted.
+/// Operator-facing explanation of a queued file's [`Cause`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reason {
-  /// No row at this path — the one reason that does *not* mean the photo is new,
-  /// which is why the word printed here is about the path and not about the photo.
-  ///
-  /// A renamed or restored tree is exactly this shape: no row at the new key, so
-  /// `cause` answers `Cache`, rule 2 then follows the row by content hash, and the
-  /// run pays nothing. Read as "genuinely new" at twenty thousand photos that is
-  /// the worst available headline — it looks like a first ingest, so the operator
-  /// stops the run that was about to move the library for one `UPDATE` each. Both
-  /// cases really do arrive at paths nobody has read, and what tells them apart is
-  /// `renamed` and `asked` at the end of the run, which is where the cost is.
+  /// No manifest row exists at this path.
   New,
-  /// A row, and only its `(size, mtime)` moved. The content hash is asked first,
-  /// and when it matches the whole cost is one `UPDATE` — printed as `re-keyed`
-  /// on the `cascade:` line at the end.
+  /// The row's size or mtime changed.
   CacheKey,
-  /// A folder row — `placed` or `excluded` — whose JPEG is not where the row says
-  /// it is. Re-rendered out of the row's own answers, so an encode but no
-  /// request. The ordinary shape of a library whose `exclude/` was tidied up.
+  /// A placed or excluded row is missing its JPEG.
   Refill,
-  /// The row's answers predate the questions it is being asked. The one reason
-  /// that reopens a photo a model has already answered, and the one that should
-  /// make a person read the build's changelog before letting the run finish.
+  /// The row lacks answers to current questions.
   Reask,
-  /// An open row — a failure, or a format this build cannot decode — owed
-  /// another attempt.
+  /// A failed or unsupported row is being retried.
   Retry,
-  /// A `gone` row's source turned up again. Whether its JPEG survived the trip is
-  /// the only question left, and `cause` answers it: a JPEG still standing is
-  /// re-met by hash and costs one `UPDATE`, and one that went missing with the
-  /// source is owed a photo — and a retired row names no folder, so there is no
-  /// decision to re-render and that one goes back to the model.
+  /// A source recorded as gone has returned.
   Returned,
 }
 
@@ -2016,10 +1191,7 @@ impl Reason {
     Reason::Returned,
   ];
 
-  /// The word the operator reads. Each one states what the run *found*, never what
-  /// it guesses: `no row` rather than `new`, because a rename is a path nobody has
-  /// read and a first ingest is a path nobody has read, and only the run's end
-  /// knows which of the two this was.
+  /// Stable label used in queue summaries.
   fn label(self) -> &'static str {
     match self {
       Reason::New => "no row",
@@ -2031,24 +1203,16 @@ impl Reason {
     }
   }
 
-  /// The reason a queued file is queued, or `None` for a file the queue has no
-  /// use for — which is [`Cause::Skip`], and a file that skips is never in the
-  /// queue to be asked.
+  /// Map a processing cause to its display reason, or skip the file.
   fn of(row: Option<&Record>, why: Cause) -> Option<Reason> {
     let Some(r) = row else {
-      // `cause` answers `Cache` for a file with no row, and "the cache key moved"
-      // would be a lie about a photo nobody has met: there is no key to have
-      // moved. It is new, or it is the same photo under a name the manifest has
-      // not heard, and rule 2 gets the first look at either.
+      // Without a row there is no cache key to report.
       return (why != Cause::Skip).then_some(Reason::New);
     };
     match why {
       Cause::Skip => None,
       Cause::Reask => Some(Reason::Reask),
-      // Checked ahead of the cause, because a retired row's news is about the
-      // *source* rather than about the container: `cause` already answers for it
-      // before it ever looks at `(size, mtime)`, and "the source is back" is the
-      // fact worth printing whether or not the key also moved.
+      // A returned source is more useful than its cache-key change.
       _ if r.status == Status::Gone => Some(Reason::Returned),
       Cause::Cache => Some(Reason::CacheKey),
       Cause::Work => Some(match r.status {
@@ -2078,9 +1242,7 @@ impl QueueMix {
     }
   }
 
-  /// How many files the queue holds for this reason. Zero for one it never saw,
-  /// which is what lets [`Self::line`] print in a fixed order while the tally
-  /// fills in whatever order the walk happened to find things.
+  /// Count this reason, returning zero if it was not seen.
   fn count(&self, why: Reason) -> usize {
     self
       .0
@@ -2090,10 +1252,7 @@ impl QueueMix {
       .unwrap_or(0)
   }
 
-  /// The line a run prints once it has built its queue: what is waiting, and what
-  /// each kind of waiting costs. `queued` is repeated from the summary rather than
-  /// left to the sum of the parts, so a `Reason` that no arm of [`Reason::of`]
-  /// answers for shows up as the parts not adding up.
+  /// Format queue totals in stable reason order.
   fn line(&self, queued: usize) -> String {
     let parts: Vec<String> = Reason::ALL
       .iter()
@@ -2104,92 +1263,35 @@ impl QueueMix {
   }
 }
 
-/// Whether a JPEG is standing where `path` says: a file that exists *and has
-/// bytes in it*.
+/// Whether `path` names a nonempty output file.
 ///
-/// A zero-length file is not a JPEG, whatever its name and its row say. It is the
-/// shape a write leaves when its data never reached the disk — an unclean shutdown,
-/// a drive pulled, a filesystem replaying a rename whose blocks were never flushed —
-/// and the manifest still carries the row that saw the encoder's `out_bytes`, so
-/// nothing about the row can tell it from a keeper except the `stat` it would take
-/// anyway. Counting zero bytes as gone is what lets the ordinary refill path re-encode
-/// the photo over the empty name instead of treating the row as settled forever.
+/// Zero-byte files are treated as missing so they can be rewritten.
 pub(crate) fn output_stands(path: &Path) -> bool {
   std::fs::metadata(path).is_ok_and(|md| md.len() > 0)
 }
 
-/// Whether a row claims a JPEG and no usable JPEG is standing there. Statting each
-/// placed row on every run is the price of trusting the disk over the database, and
-/// it is a cheap price.
+/// Whether a row names an output that is missing or empty.
 ///
-/// `false` when the row names no file at all — which is *not* the same answer as
-/// [`output_present`]'s `false`, and that third state is why there are two
-/// functions here rather than one with a `!` on it. A row that names nothing is
-/// neither claiming a file nor holding one, and the two callers want different
-/// things from that case: a folder's row asks only "has the file I was told to
-/// guard gone missing", and a `gone` row asks "is there a JPEG here to be re-met
-/// by hash", with no opinion for the empty case.
+/// Rows without an output path return `false`.
 fn output_missing(r: &Record) -> bool {
   r.out_path
     .as_deref()
     .is_some_and(|p| !output_stands(Path::new(p)))
 }
 
-/// The other question, not the negation: a row that claims a JPEG *and* one
-/// standing where the row says it is. See [`output_missing`] for the case where
-/// the two part company.
+/// Whether a row names an output that exists and is nonempty.
 fn output_present(r: &Record) -> bool {
   r.out_path
     .as_deref()
     .is_some_and(|p| output_stands(Path::new(p)))
 }
 
-/// Rule 2 of the cascade: a row exists somewhere under a path this walk did not
-/// find — so move it rather than filing a duplicate of a ghost.
+/// Reconcile a found file with a row recorded under another path.
 ///
-/// Returns what it did, which is the whole point of the pass: a renamed parent
-/// directory used to be a silent loss. The source arrived at a new path with the
-/// same bytes, the dedup index answered to the row under the *old* path, and the
-/// photo was filed `dup_exact` of a row that `mark_gone` then retired — leaving the
-/// JPEG in `final/` owned by a `gone` row, invisible to `stats`, `occasions` and
-/// `grep`, and beyond every later run — a duplicate row is terminal, so nothing
-/// would have looked at it again. One read and one `UPDATE` is the whole cost of not
-/// losing it.
-///
-/// Two things have to be true, and each one is a way this could otherwise be
-/// wrong:
-///
-/// **The old path has to be gone, and gone somewhere we looked.** A source that
-/// exists in two places is a duplicate, which is the next rule's business; only an
-/// old path this run *searched and did not find* is evidence of a move. That is the
-/// same evidence `mark_gone` demands — a root that is unmounted, or exists with
-/// nothing mounted on it, is not a folder the photos left. A row whose key is a
-/// [`provenance::pending`] placeholder is exempt: it says outright that it does not
-/// know where its source is, which is why a real path is always an improvement.
-///
-/// **The name breaks the tie.** A content hash is not an identity: a keeper and the
-/// copies folded into it carry the same sha, so asking the hash alone hands the
-/// row — and the JPEG standing behind it — to whichever of them the walk happened to
-/// reach first. Renaming a folder is what this rule exists for, and a folder's
-/// rename changes every directory and nobody's file name, so the row that ends in
-/// the same name is the row the file left. A photo renamed *as a file* still moves:
-/// with nothing sharing its name the sha is the only evidence, and it is enough.
-///
-/// What the row already owes is deliberately *not* one of the conditions. An earlier
-/// version of this rule only moved a row that was finished — one holding its JPEG, or
-/// one whose status never has a file — and that left a hole exactly as wide as the one
-/// this pass exists to close: a photo whose only row was a failure with no file moved
-/// its folder, declined the rename for want of something to show, fell through to the
-/// dedup index, and was filed `dup_exact` of that very row a moment before
-/// `mark_gone` retired it. So a provable move is always taken, and the row's state
-/// decides only what happens *next*: whether the rename is the whole answer
-/// ([`Moved::Done`]) or just the part that keeps the row from being lost while rule 3
-/// writes the file it owes ([`Moved::Renamed`]).
-///
-/// And when a row does move, only the row moves. Nothing is re-decided by this pass,
-/// and the row's hashes, caption and occasion travel with it — which is the other
-/// reason to move rather than re-derive: filing the source `dup_exact` of a keeper
-/// throws away a caption to save a re-encode.
+/// A move requires matching content and a vacated path inside a complete scan;
+/// pending provenance may also be replaced. Matching filenames break ties between
+/// duplicate rows. Relocation preserves the row and its metadata instead of
+/// reclassifying it as a duplicate.
 fn relocate(
   f: &Found,
   ctx: &Ctx<'_>,
@@ -2197,9 +1299,7 @@ fn relocate(
   sha: &str,
   mine: Option<&Record>,
 ) -> Result<Moved> {
-  /// A row that owns no JPEG by design, so its having none is not a hole to fill.
-  /// A folder's row — `placed`, `excluded` — is the opposite case: it lost a
-  /// target, and the pass carries on and writes it.
+  /// Whether this status never owns an output file.
   fn owns_no_output(status: Status) -> bool {
     matches!(
       status,
@@ -2212,19 +1312,12 @@ fn relocate(
     return Ok(Moved::No);
   }
   let output_of = claimed_output;
-  // Whether the rename is the end of the story for this row: it either stands behind
-  // a JPEG that is on disk, or its status never has a file. Anything else is a row
-  // that owes a photo, and follows its source only so that the pass below writes it
-  // against the right row instead of losing the old one.
+  // Unsettled rows move too, so a later pass can recreate their outputs.
   let settled = |r: &Record, out: &Option<PathBuf>| {
     out.is_some() || owns_no_output(r.status)
   };
 
-  // The row keyed by this very path is the photo's own, and only its cache key went
-  // stale. Refresh it and stop: this is what a touched tree costs. When the row is
-  // *not* settled nothing is refreshed — it is about to be written whole by the pass
-  // below, which owns the fresh `(size, mtime)`, and counting a re-key the run did not
-  // end up needing would put the same photo under `re-keyed` and `wrote` at once.
+  // Refresh a settled row whose path is unchanged; later passes handle other rows.
   if let Some(row) = rows.iter().find(|r| r.src_path == key) {
     let out = output_of(row);
     if !settled(row, &out) {
@@ -2236,8 +1329,7 @@ fn relocate(
   }
 
   let name = Path::new(key).file_name();
-  // How much a row says "I am the one that moved", best first: it was called the
-  // same thing here, and it has a JPEG or a status that never does.
+  // Prefer rows with the same filename and an existing output.
   let claim = |r: &Record| -> u8 {
     let same =
       usize::from(Path::new(&r.src_path).file_name() == name);
@@ -2257,17 +1349,13 @@ fn relocate(
     .max_by_key(|r| claim(r));
 
   let Some(owner) = owner else {
-    // Nothing provable moved one row at a time. There is one shape left where a
-    // move is still provable, and it needs both rows at once: the two files
-    // traded places, so every path a row might follow is occupied by the other.
+    // Handle two files that traded paths as a pair.
     return traded_places(f, ctx, key, sha, mine, &rows);
   };
   let from = owner.src_path.as_str();
   let out = output_of(owner);
   if !ctx.manifest.relocate(from, key, f.size, f.mtime_ns)? {
-    // Lost the race to another copy of the same photo. It goes on to rule 3,
-    // where the index — read after the first rename — files it as the duplicate
-    // it is, against a row that exists.
+    // Another worker won the rename; fall through to duplicate detection.
     return Ok(Moved::No);
   }
   {
@@ -2289,10 +1377,7 @@ fn relocate(
   })
 }
 
-/// The JPEG a row claims, and only while it is standing: `out_path` is the claim
-/// and the file on disk is the fact. The same standing-rule the queue uses — a
-/// zero-byte file is not a JPEG — so a row whose bytes were lost is treated as
-/// owning nothing by the passes that reason about what the row still has.
+/// Return the row's output path only while its file is nonempty.
 fn claimed_output(r: &Record) -> Option<PathBuf> {
   r.out_path
     .as_deref()
@@ -2302,8 +1387,7 @@ fn claimed_output(r: &Record) -> Option<PathBuf> {
     .map(Path::to_path_buf)
 }
 
-/// A file's `(size, mtime_ns)` — the cache key the queue is built on — read off the
-/// disk in the one spelling [`crate::walk`] gives every other file.
+/// Read the walk's `(size, mtime_ns)` cache key from disk.
 fn cache_key_of(path: &Path) -> Option<(i64, i64)> {
   let md = std::fs::metadata(path).ok()?;
   let ns = md
@@ -2314,22 +1398,13 @@ fn cache_key_of(path: &Path) -> Option<(i64, i64)> {
   Some((md.len() as i64, ns))
 }
 
-/// Rewrite what a finished JPEG says about where it came from, after its source
-/// moved.
-///
-/// Split out of [`relocate`] because a pair move retitles two files at once. The
-/// packet names the source it came from, and that just changed. Its own form
-/// decides whether it says anything at all, so a move never quietly loosens a
-/// library written in `none`; a keeper that carries no packet at all is left alone,
-/// since a pass starting from a finished JPEG has no sha to put in one.
+/// Update a relocated JPEG's embedded provenance after its source path changes.
 fn restamp(out: &Path, key: &str, from: &str, ctx: &Ctx<'_>) {
   match provenance::retitle(out, key) {
     Ok(renamed) => {
       if renamed.wrote {
         ctx.counters.restamped.fetch_add(1, Ordering::Relaxed);
-        // A longer path makes a longer packet, and the row's `out_bytes` is a
-        // claim about the size of this exact file — handed over by the writer
-        // rather than statted back, as in every other pass that rewrites one.
+        // Retitling can change the packet and therefore the output size.
         if let Some(bytes) = renamed.bytes {
           if let Err(error) = ctx.manifest.set_out_bytes(key, bytes) {
             eprintln!(
@@ -2340,8 +1415,7 @@ fn restamp(out: &Path, key: &str, from: &str, ctx: &Ctx<'_>) {
           }
         }
       }
-      // A longer path can push fields out of the packet, and a keeper that lost
-      // its `alt=` to a rename is a caption paid for and thrown away.
+      // Warn if retitling omitted packet fields such as captions.
       if !renamed.dropped.is_empty() {
         eprintln!(
           "retitled {} to {key} and left out {}; the file will not \
@@ -2360,52 +1434,13 @@ fn restamp(out: &Path, key: &str, from: &str, ctx: &Ctx<'_>) {
   }
 }
 
-/// The one move rule 2 cannot make one row at a time, and the proof that lets it
-/// be made anyway: two sources that traded places.
+/// Reconcile two source files that traded paths.
 ///
-/// A row follows its bytes only when the path it left is *gone*, because a photo
-/// in two places is a duplicate rather than a move. Two files that swap leave both
-/// paths occupied, so neither row can follow and nothing is provable one row at a
-/// time. What used to happen then is what the cascade exists to erase: rule 1
-/// answered each file's bytes with the *other* row, both keepers were filed a
-/// duplicate of each other, both JPEGs were deleted as stale, and `final/` came
-/// out empty above two terminal rows no later run would read again.
-///
-/// Ask about the pair instead, and it is as provable as a rename. Three things
-/// have to hold, and together they say "these two names are the wrong way round"
-/// rather than guessing which way is right:
-///
-/// - **This row contradicts the file it is keyed by.** It owns a JPEG and its own
-///   `sha256` is not these bytes, so the photo it stands for is somewhere else. A
-///   row with no recorded hash has nothing to contradict and no claim to move.
-/// - **The row claiming these bytes is still standing on its own path, inside a root
-///   this run scanned, and owns a JPEG too.** The occupied path is the whole reason
-///   the single rename was refused, and a file at both ends is what makes the pair
-///   worth exchanging: two rows that each owe a photo are a better question for rule
-///   3, which is allowed to ask one. The scanned root is the warrant
-///   [`relocate`] asks for under its own name — a run restructures the trees it
-///   looked at, and no more — because `rows_for_sha` answers from the whole library,
-///   including rows under a root that is not in `sources` today or whose scan failed.
-///   Trading one of those in or out would move a photo somewhere this run cannot
-///   check afterwards, the retirement pass included.
-/// - **The file over there is this row's own bytes**, by content hash — the same
-///   evidence every other move here rests on. Names, times and which file looks
-///   likelier to have moved are not asked and cannot answer.
-///
-/// Then both rows move in one transaction, each taking the cache key of the file it
-/// lands on, and the run's own dedup index and both packets follow. A fix that
-/// leaves the index naming the paths the rows have left has only moved the problem
-/// into the rest of this run, and a JPEG still stamped with the source it no longer
-/// has is the finding `rebuild` would report back.
-///
-/// `Ok(Moved::No)` is the answer every time one of the three fails to hold, which
-/// leaves the file where it would otherwise have been: at rule 1, refusing to be
-/// filed a duplicate of a keeper that is standing in plain sight. The one exception
-/// is the write itself refusing, which is read back rather than assumed — see
-/// [`already_traded`] — because the common reason for it is that a second worker on
-/// the other half of this pair already took the trade, and trading twice would trade
-/// it back. That is why the hashes travel with the write: this proof is read over a
-/// file read and three queries, and nothing holds the library still across them.
+/// The trade is allowed only when both rows own outputs, their recorded hashes
+/// contradict the files at their paths, the other row is inside a complete scan,
+/// and the other file's content matches the first row's recorded hash. Both rows
+/// and the dedup index are updated in one transaction; stale-hash writes are
+/// recognized as work already completed by another worker.
 fn traded_places(
   f: &Found,
   ctx: &Ctx<'_>,
@@ -2414,7 +1449,7 @@ fn traded_places(
   mine: Option<&Record>,
   rows: &[Record],
 ) -> Result<Moved> {
-  // (a) The row keyed by this path is contradicted by the file standing on it.
+  // This row must contradict the file currently at its path.
   let (Some(mine), Some(stored)) =
     (mine, mine.and_then(|r| r.sha256.as_deref()))
   else {
@@ -2427,19 +1462,7 @@ fn traded_places(
     return Ok(Moved::No);
   };
 
-  // (b) The other claimant, still on its own path with a JPEG of its own.
-  // `rows_for_sha` already answers with the rows that have something to show
-  // first, so the first match is the deterministic one.
-  //
-  // It has to be a path inside a root this run scanned, which is the same
-  // warrant the single-row rename asks for and for the same reason: a run only
-  // restructures the trees it looked at. `rows_for_sha` reads every row in the
-  // library, including the ones from a source that is not in `sources` today and
-  // the ones under a root whose scan failed, and trading a row into or out of one
-  // of those would move it somewhere this run cannot check up on afterwards —
-  // including out of reach of the retirement pass, which only works under the
-  // roots it scanned. The bytes prove these two names are the wrong way round;
-  // the scan proves both names belong to the library being run.
+  // The other claimant must remain in a scanned root with its own output.
   let Some(other) = rows.iter().find(|r| {
     let p = Path::new(&r.src_path);
     r.src_path != key
@@ -2451,12 +1474,7 @@ fn traded_places(
   };
   let other_path = Path::new(&other.src_path);
 
-  // (c) The read that makes it a proof rather than a guess: the bytes over there
-  // have to be the ones this row's JPEG was written from. One file, and only on
-  // this branch — the branch that would otherwise stop at an error, and a branch
-  // `Cause::Work` never reaches at all. A file that cannot be read proves nothing,
-  // so it is `No` rather than a failure: the photo keeps its JPEG and its row
-  // either way, which is the whole point.
+  // Verify that the other file contains this row's recorded content.
   let Ok(bytes) = std::fs::read(other_path) else {
     return Ok(Moved::No);
   };
@@ -2468,11 +1486,7 @@ fn traded_places(
     return Ok(Moved::No);
   };
 
-  // Both hashes go with the write, which re-checks them inside its own
-  // transaction: everything above is read some time before, and a second worker
-  // on the other half of this same pair may already have traded both rows. Trading
-  // them a second time trades them back, so the write is only taken against the
-  // state this proof was made from.
+  // Recheck both hashes in the exchange transaction to avoid trading twice.
   if !ctx.manifest.exchange(
     key,
     &other.src_path,
@@ -2484,9 +1498,7 @@ fn traded_places(
     return already_traded(ctx, key, sha);
   }
 
-  // The index is what files the next copy of these bytes, and both rows just
-  // changed hands in it: the one that left `key` owned `stored`, and the one that
-  // left `other` owns the bytes standing here.
+  // Update both hash-to-path claims with the exchanged rows.
   let hash = |h: Option<&String>| {
     h.and_then(|h| u64::from_str_radix(h, 16).ok())
   };
@@ -2511,25 +1523,9 @@ fn traded_places(
   Ok(Moved::Exchanged)
 }
 
-/// What to make of a pair move that was refused, which is either "no such pair" or
-/// "somebody already did this", and the row says which.
+/// Recognize a pair exchange completed by another worker.
 ///
-/// [`Manifest::exchange`] turns away a trade whose rows no longer hold the hashes it
-/// was proved on, and the ordinary reason is the one thing here that is not a problem:
-/// another worker drew the other half of this pair and traded both rows while this
-/// proof was being read. The library is then already in the state this branch exists
-/// to reach, so the answer is to read it rather than to argue with it. A row keyed by
-/// this path that records these very bytes and owns a JPEG is a settled photo: nothing
-/// to write, nothing to ask, and nothing counted a second time — the worker that took
-/// the trade counted both rows and re-titled both packets.
-///
-/// The JPEG this photo *was* standing behind when the run read its row is not deleted
-/// on the way out either. It belongs to the other source now, and `try_process` asks
-/// the manifest before removing a file for exactly that reason.
-///
-/// Everything else is the honest `No`: no such pair, or a pair the hashes do not
-/// explain, which is rule 1's question — and rule 1 refuses to file a keeper the
-/// duplicate of a photo standing in plain sight.
+/// Return the existing output when the row now matches; otherwise report no move.
 fn already_traded(
   ctx: &Ctx<'_>,
   key: &str,
@@ -2550,36 +1546,11 @@ fn already_traded(
 enum Moved {
   /// Nothing provable moved: the file needs the work it was queued for.
   No,
-  /// A row followed the file here, and that is the whole answer. `Some` is the JPEG
-  /// it owns, which must not be deleted; `None` is a row that owns no JPEG by
-  /// design — a duplicate's row that followed its folder. Both are finished, which
-  /// is why they need nothing written and no model asked.
+  /// The row was fully reconciled, with any existing output preserved.
   Done(Option<PathBuf>),
-  /// Both files moved and neither left: two sources traded places, each now
-  /// standing on the path the *other* row is keyed by, so no single rename can be
-  /// proved and rule 3 would file each keeper the duplicate of the other. The pair
-  /// move is proved instead (see [`relocate`]), which takes two rows, their two
-  /// cache keys and the JPEG claims of both in one transaction — and answers
-  /// nothing, encodes nothing, and deletes nothing. Nothing to hand back, which is
-  /// precisely the point: the JPEG this photo was standing behind before the run
-  /// read its row belongs to the other source now.
+  /// Two rows and their outputs were exchanged; no output is ours to delete.
   Exchanged,
-  /// A row followed the file here and still owes a JPEG: an errored photo whose
-  /// failure left no file behind, or a keeper or exclusion whose JPEG a hand deleted
-  /// alongside its source. The row is safe now — keyed by this path, answered for in
-  /// the index, and still holding its decision, its hashes and its caption — so the
-  /// pass goes on and rule 3 writes the photo against the row it belongs to rather
-  /// than filing a duplicate of a row about to be retired.
-  ///
-  /// Carries that row, because it is the answer to "what does this photo already
-  /// know about itself" and the row read before the rename is not it: the file
-  /// arrived under a path the manifest had never seen, so its own row was empty.
-  /// Re-rendering from the empty one instead asks the model about a photo whose
-  /// folder already settled — which, for a hand's veto, moves the photo out of the
-  /// folder the hand put it in. Only the folder, the word and the probabilities are
-  /// read back out of it, all of which `relocate` moved untouched; its `src_path`
-  /// still names the path the row has left. Boxed because a row is ten times the
-  /// size of the JPEG path the other arm carries.
+  /// The row moved but still owes an output; carry its preserved decision forward.
   Renamed(Box<Record>),
 }
 
@@ -2587,25 +1558,7 @@ fn process_file(f: &Found, ctx: &Ctx<'_>, cause: Cause) {
   let key = f.path.to_string_lossy().into_owned();
   if let Err(error) = try_process(f, ctx, &key, cause) {
     ctx.counters.errors.fetch_add(1, Ordering::Relaxed);
-    // Give back the place this photo reserved in the dedup index. Leaving
-    // it there means every later copy is recorded as a duplicate of a file
-    // that was never placed — and "duplicate" is terminal, so one inference
-    // error would lose a whole burst for good.
-    //
-    // Only what *this attempt* reserved, and only what a file still backs. The
-    // row's own `sha256` and `phash` are the manifest's claim about this path, and
-    // `mark_error` below keeps them, so erasing those too means the copy of this
-    // photo further along the same queue is a duplicate of nothing and gets placed
-    // as a keeper of its own — which is exactly the refusal this photo may have
-    // arrived at.
-    //
-    // But a claim is only worth keeping while the JPEG it stands for is on disk,
-    // which is the whole reason this cleanup exists: a row that never got a file —
-    // a first failure, a keeper whose JPEG a hand deleted — records bytes and owns
-    // nothing, and filing a later copy the duplicate of *that* is the very bug the
-    // paragraph above was written about. So the row's hashes go back into the index
-    // when the row has a live output to point at and stay out when it has not, and
-    // the copy gets asked about, which costs one request and keeps a photo.
+    // Remove this attempt's claims; restore stored hashes only with a live output.
     {
       let kept = ctx
         .manifest
@@ -2619,9 +1572,7 @@ fn process_file(f: &Found, ctx: &Ctx<'_>, cause: Cause) {
       idx.near.retain(|(_, path)| *path != key);
       if let Some(r) = kept {
         if let Some(sha) = r.sha256 {
-          // Only if nothing else took the claim in the meantime: first write
-          // wins here too, which is what makes a sha answer with the row that
-          // has something to show for it.
+          // Preserve the first live claim for these hashes.
           idx.sha.entry(sha).or_insert_with(|| key.clone());
         }
         if let Some(hex) = r
@@ -2633,9 +1584,7 @@ fn process_file(f: &Found, ctx: &Ctx<'_>, cause: Cause) {
         }
       }
     }
-    // A failure writes no file, so the row moves nothing but its own state:
-    // `mark_error` keeps the output path an earlier success left, and with it
-    // the JPEG that is still standing and still owned.
+    // Preserve any earlier output path when recording the failure.
     let rec = Record {
       src_path: key.clone(),
       size: f.size,
@@ -2654,10 +1603,7 @@ fn process_file(f: &Found, ctx: &Ctx<'_>, cause: Cause) {
   }
 }
 
-/// One file, start to finish. The output from a previous ingest is removed only
-/// after this attempt succeeds; deleting it up front would mean a transient
-/// failure (a share that blinked, a server that is down) costs us a photo we
-/// already had.
+/// Process one file, preserving its previous output until replacement succeeds.
 fn try_process(
   f: &Found,
   ctx: &Ctx<'_>,
@@ -2665,12 +1611,7 @@ fn try_process(
   cause: Cause,
 ) -> Result<Option<PathBuf>> {
   let row = ctx.manifest.get(key)?;
-  // Take the row's output path only if the file is still there. A path whose
-  // file is gone is why this photo is being processed again at all, and
-  // treating it as a live output would leave the new JPEG unreachable. A
-  // zero-byte file is kept here rather than filtered out: it is not a photo, but
-  // its name is the one the row claims, and holding onto it is what lets the
-  // refill write back over that name instead of pushing the photo to a `-2`.
+  // Reuse an existing output name, including an empty file awaiting a refill.
   let previous = row
     .as_ref()
     .and_then(|r| r.out_path.clone())
@@ -2685,35 +1626,20 @@ fn try_process(
   )?;
   if let Some(old) = &previous {
     let stale = match &placed {
-      // A different file now stands for this photo, so this one is a stale
-      // output of it and ours to remove.
+      // A replacement under another name makes the old output stale.
       Placed::Ours(out) => out.as_path() != Path::new(old),
-      // A duplicate, or a format that never produced a file: same answer.
+      // Duplicates and unsupported formats also leave the old output stale.
       Placed::Nothing => true,
-      // The row that wrote this JPEG left for another source during this very
-      // attempt, so the file answers for *that* photo now and this run has no
-      // claim on it at all. See [`Placed::NotOurs`].
+      // Another row now owns this output.
       Placed::NotOurs => false,
     };
-    // And even a stale one goes only while nobody else is standing on it.
-    // `Placed::NotOurs` already covers the case this run can see — the row moved
-    // out from under this photo, and this photo knows it — but a *second worker*
-    // reading the same pair mid-exchange cannot: it took `previous` from the row
-    // before the rows traded, so from where it sits a keeper it never wrote looks
-    // like a stale output of its own. Deleting what a row still names is the one
-    // way this tool takes a photo out of `final/` with no verdict behind it, so the
-    // check is made against the manifest rather than against this worker's memory.
-    //
-    // Asked only once a file is actually on its way out, which is the rare answer:
-    // a re-render reuses the name it already owns, so most reprocessed photos get
-    // here with `stale` false and need no question asked of anything.
+    // Never delete an output still claimed by another manifest row, even if a
+    // concurrent worker made this attempt look stale.
     if stale {
       let claimed = ctx
         .manifest
         .output_claimed(old, key)
-        // A database this run cannot read is not a licence to delete: a file left
-        // standing beside a row that stopped naming it is a `rebuild` finding, and
-        // a file deleted on a guess is a photo gone.
+        // Fail closed when manifest state cannot be read.
         .unwrap_or(true);
       if !claimed {
         let _ = std::fs::remove_file(old);
@@ -2726,37 +1652,20 @@ fn try_process(
   })
 }
 
-/// What an attempt left in the output folders, which is all [`try_process`] needs
-/// in order to decide whether the JPEG an earlier run wrote for this photo is
-/// still its own to remove.
-///
-/// Three answers rather than an `Option` because "this attempt produced nothing"
-/// and "this attempt produced nothing *and that old file is not ours*" are
-/// different, and only one of them is a reason to delete.
+/// Describe an attempt's output and whether an earlier JPEG may be removed.
 enum Placed {
-  /// This photo has this JPEG — written now, or handed back because this build
-  /// cannot improve on what is already standing.
+  /// This attempt produced or retained this photo's JPEG.
   Ours(PathBuf),
-  /// No file: a duplicate, or a format this build never could read. Anything this
-  /// row was standing behind is a stale output of it.
+  /// No output was produced, such as for a duplicate or unsupported format.
   Nothing,
-  /// No file, and the JPEG this row was standing behind belongs to another photo
-  /// now: its row followed its own bytes to a different source during this run,
-  /// taking its claim with it. Placed by *that* row, and not ours to touch.
+  /// Another row now owns the previous JPEG.
   NotOurs,
 }
 
-/// `previous` is a live output an earlier run placed for this photo, if any; it
-/// is ours to reuse as an output name, and ours to hand back when this attempt
-/// cannot improve on it. `cause` is why this file is here at all, which decides
-/// whether a content hash is allowed to answer for it — see [`relocate`].
-/// Returns the path written — or `previous`, for a format this build cannot read
-/// and a photo it already has — or [`Placed::Nothing`] when the file produced no
-/// output at all (a duplicate, or a format this build cannot read and never could).
+/// Process one file using stored decisions where possible.
 ///
-/// `row` is the manifest's row for this source, which is where a re-render takes
-/// its answer from rather than asking the model again — see the decision below. Rule 2
-/// can replace it mid-function, with the row it moved onto this path.
+/// `previous` is an existing output that may be reused. Relocation may replace
+/// `row` with the row moved onto this path.
 fn process_one(
   f: &Found,
   ctx: &Ctx<'_>,
@@ -2768,35 +1677,9 @@ fn process_one(
   let format = decode::format_for_ext(&f.path)
     .context("unrecognized photo format")?;
 
-  // A format this build cannot decode — HEIC without `heic`, any RAW without
-  // `raw`: record it and move on, before reading and hashing a file we are
-  // about to skip. The `format` column is what makes the row answerable later:
-  // it says *which* decoder was missing, so a different binary knows whether
-  // this photo is owed another attempt (see [`cause`]).
+  // Record unsupported formats before reading or hashing the source.
   if !format.supported() {
-    // Unless the row already holds a photo. `previous` is a JPEG this library
-    // has and the row points at, and this run only reached here because the row
-    // owed something — an answer that predates the questions, a copy that went
-    // missing — and an owed photo is looked at again, not taken back. Recording
-    // `unsupported` would overwrite the decision, the capture time and the
-    // hashes, since `upsert` replaces every column an ingest
-    // owns, and answering `None` would have [`try_process`] delete the JPEG along
-    // with them.
-    //
-    // So a placement outranks the note about this binary: it is the one thing
-    // here a rebuild cannot re-derive, and "the reader grew smaller" is a fact
-    // about the reader. Handing the path back is also what keeps the JPEG
-    // standing, because `try_process` deletes `previous` only when this
-    // attempt produced something else. The row goes on saying `placed`, and the
-    // photo stays where the folder put it until a build that can read it turns
-    // up — which is the same deal [`cause`] offers its row, from the other side.
-    //
-    // A row that already stands behind a JPEG is left exactly as it is, and a
-    // zero-byte file counts: this build cannot re-render what it cannot decode,
-    // so writing the note about the missing decoder would erase the decision, the
-    // answers and the caption from the one place they still are, and handing
-    // `try_process` no output would delete the name the row claims. What is owed
-    // here is a build with the decoder, not a hole this run can fill.
+    // Preserve existing outputs and decisions when this build lacks a decoder.
     if let Some(previous) = previous {
       return Ok(Placed::Ours(previous.into()));
     }
@@ -2826,8 +1709,7 @@ fn process_one(
   };
   let sha = provenance::hex(&Sha256::digest(&bytes));
 
-  // Rule 2 of the cascade, and the only thing allowed to answer a file without
-  // decoding, encoding or asking anything. See [`relocate`].
+  // Content-hash relocation must precede decoding or model work.
   let renamed = if cause == Cause::Cache {
     match relocate(f, ctx, key, &sha, row)? {
       Moved::Done(out) => {
@@ -2836,78 +1718,28 @@ fn process_one(
           None => Placed::Nothing,
         })
       }
-      // The two files traded places and each row followed its own bytes, so the
-      // JPEG this photo was standing behind when the run read its row answers
-      // for the *other* source now. Nothing is written here, and — the point of
-      // the variant — nothing is deleted either.
+      // An exchanged output belongs to the other source and must be preserved.
       Moved::Exchanged => return Ok(Placed::NotOurs),
-      // `Renamed` falls through on purpose: the row is no longer in danger, but
-      // the photo it stands for still has no JPEG, and writing it is rule 3.
+      // A relocated row with no output still needs one written.
       Moved::Renamed(r) => Some(r),
       Moved::No => None,
     }
   } else {
     None
   };
-  // The row this photo's answer lives on: the one keyed by this path, or — when rule
-  // 2 moved a row onto it — the row rule 2 moved. The two are different rows exactly
-  // when the file turned up somewhere the manifest had not seen it, which is when the
-  // first is empty, and the only time getting this wrong costs a hand its answer.
+  // Prefer the relocated row so existing decisions survive a path change.
   let answering = renamed.as_deref().or(row);
 
-  // A duplicate verdict is the only verdict that writes no file, which makes it the
-  // only one that can take a photo *away*: `try_process` deletes the JPEG a row
-  // stood behind as soon as this attempt produces something else, and `upsert`
-  // replaces that row's decision, its probabilities and its caption with a note
-  // that it is a copy of something. For a row owning no file — which is every row a
-  // duplicate verdict is written for — that is the whole cost of it.
-  //
-  // It is not nothing for a row standing behind a JPEG, and that pair is not a
-  // duplicate either. The row records the bytes its JPEG was made from, and these
-  // are not them, so two files disagree about this name: the photo that belongs
-  // here has moved somewhere rule 2 could not follow, because the path the row left
-  // is *occupied* — which is the one thing that rule reads as "not a move". The
-  // common shape of that is a pair of files that traded places, and rule 2 proves
-  // and takes it before this point ([`traded_places`]), so what reaches here is the
-  // residue: a disagreement the hashes do not explain. What an earlier build did
-  // with it was measured, on the swap and on shapes beside it: it filed each of two
-  // keepers the duplicate of the other, deleted both JPEGs, and left `final/` empty
-  // above two terminal rows no later run would look at again.
-  //
-  // So it is refused as a failure, the state this tool already has for "the run
-  // could not finish this": `mark_error` keeps the hashes, the answer, the caption
-  // and the row's claim to its JPEG; the reason is printed now and read back by
-  // `stats` later; and `error` is owed another attempt on sight, so the run that
-  // finds the disagreement settled takes the photo without being asked. Nothing is
-  // asked *of* anybody: this tool does not move source files and does not suggest
-  // that a person should, and the message says what was declined rather than
-  // pointing at `rebuild`, which reads the same packet this row was keyed by and
-  // would write the same disagreement back.
-  //
-  // `None` for a row with no `sha256` at all: nothing this row says contradicts the
-  // file, and a duplicate verdict about a photo whose bytes were never recorded is
-  // not a claim this pass can refute.
-  //
-  // Only the exact verdict below is refused with it, which leaves one honest hole:
-  // a *near*-duplicate verdict retires a JPEG the same way, on a row whose recorded
-  // bytes say just as plainly that these are not its own. It is left alone because
-  // the judgement behind it is about pixels rather than bytes, and a photo edited in
-  // place changes its hash and legitimately meets a burst-mate — refusing that
-  // would strand a keeper in `error` over a dedup of the picture that is now really
-  // standing there. The asymmetry is a decision, not an oversight: bytes can prove a
-  // lie, pixels cannot.
+  // Refuse an exact-duplicate verdict when the file contradicts the row's recorded
+  // bytes and still has an output; near duplicates remain allowed after edits.
+  // With no recorded hash there is no contradiction to detect.
   let not_my_bytes: Option<&str> =
     match (previous, row.and_then(|r| r.sha256.as_deref())) {
       (Some(old), Some(stored)) if stored != sha => Some(old),
       _ => None,
     };
 
-  // Exact-duplicate check. The hash is reserved under the lock so two
-  // workers can never both claim the same bytes. The index has an entry for
-  // this photo too — being seen before is why it is being reprocessed — so a
-  // photo must not be reported as a duplicate of itself. (A row that rule 2 just
-  // followed here is covered by the same guard: `repoint` left this path behind
-  // the hash, so the entry answers with `key` and is filtered away.)
+  // Reserve the hash under the lock and ignore self-references from reprocessing.
   let exact_of = {
     let mut idx = ctx.index.lock().unwrap_or_else(|e| e.into_inner());
     idx
@@ -2944,12 +1776,9 @@ fn process_one(
 
   let decoded =
     decode::decode(&f.path, &bytes, ctx.cfg.output.long_side)?;
-  // Judged on the original, before the resize, so shrinking a photo to fit
-  // `long_side` never makes it look small. Panos and tall scans pass: the
-  // long side is the measure of whether there is enough picture left.
+  // Apply the size floor before resizing to `long_side`.
   let (w, h_px) = decoded.size;
-  // One call owns both the rule and its sentence, because the recovery that reads
-  // this photo's file later has to print the same words from the same test.
+  // Share the size-floor rule and its user-facing explanation.
   let floor_note = ctx.cfg.output.floor_note(w, h_px);
   let too_small = floor_note.is_some();
 
@@ -2957,9 +1786,7 @@ fn process_one(
   let h = phash::phash(&img);
   let phash_hex = format!("{h:016x}");
 
-  // Near-duplicate check, atomic with inserting ourselves. An undersized
-  // photo stays out of the index: a full-size copy of the same shot must not
-  // be filed as a duplicate of something that was never kept.
+  // Find near duplicates atomically; undersized photos stay out of the index.
   let near = if too_small {
     None
   } else {
@@ -2970,8 +1797,7 @@ fn process_one(
       .filter(|(_, other)| other != key)
       .map(|(p, s)| (phash::hamming(h, *p), s.clone()))
       .min_by_key(|(d, _)| *d);
-    // Replace this photo's own entry rather than adding another one: a
-    // reprocess would otherwise grow the index by one hash per run.
+    // Replace this photo's previous perceptual hash on reprocessing.
     idx.near.retain(|(_, other)| other != key);
     idx.near.push((h, key.to_string()));
     let near = best.filter(|(d, _)| {
@@ -3002,29 +1828,13 @@ fn process_one(
         ctx.counters.dup_near.fetch_add(1, Ordering::Relaxed);
         return Ok(Placed::Nothing);
       }
-      // NearPolicy::Keep falls through; the near-duplicate is placed like
-      // any other photo and flagged in its row.
+      // `NearPolicy::Keep` still places and records the near duplicate.
     }
     near
   };
 
   let jpeg = encode_jpeg(&img, ctx.cfg.output.quality)?;
-  // The thumbnail is made here, where the pixels are produced, and not on the way to
-  // disk — which is the whole difference between a feature and a tax.
-  // [`crate::provenance::write_stamped`] also runs for a caption, for a folded-in
-  // duplicate list and for a backfilled category, and a thumbnail hung off it would
-  // re-encode forty thousand small JPEGs because a sentence got longer.
-  //
-  // Held as encoded bytes rather than as the picture, and resized before anybody
-  // knows where the photo is going: keeping `img` alive to the decision below would
-  // hold nine megabytes per worker across a model request, which is a worse trade than
-  // one cheap resize spent on the minority of photos that end up excluded. Every photo
-  // gets one, in whichever folder it lands in: a photo the size floor throws out is no
-  // exception, and its keeper is small anyway, so the resize costs it nothing.
-  //
-  // And a failure here is printed, not returned: nothing about a derived cache is
-  // allowed to cost a photograph, which is the same bargain [`stamped`] strikes with
-  // the packet. The hole is what [`crate::thumbs::fill`] looks for next run.
+  // Generate a refillable thumbnail for every output folder; failure is nonfatal.
   let thumb = match ctx.thumbs {
     Some(sink) if sink.live() => {
       match thumbs::encode(img, &ctx.cfg.thumbs) {
@@ -3048,65 +1858,26 @@ fn process_one(
   let stem = naming::output_stem(&stamp, h);
   let taken_at = naming::taken_at(&stamp);
 
-  // What the JPEG will say about where it came from. Everything in it is in hand
-  // here; `answers` arrives with the decision below and `alt` and `dup` in later
-  // passes, which is the whole reason the packet is spliced on the way to disk
-  // instead of handed to the encoder — these same bytes are the request body.
   let mut prov = provenance::Provenance {
     fmt: Some(format.as_str().into()),
     size: Some(f.size),
     mtime_ns: Some(f.mtime_ns),
-    // The pixels the floor above was judged on, in the file rather than only in the
-    // row: `[output].long_side` has already shrunk `img`, so these are the one record
-    // of the measurement, and a rebuild is the reader that needs them.
     width: Some(w as i64),
     height: Some(h_px as i64),
     sha256: Some(sha.clone()),
-    // An undersized photo says nothing about its perceptual hash for the same
-    // reason its row does not: it is not in the dedup index, and a file claiming
-    // a hash the manifest denies is a `rebuild --dry-run` finding waiting to
-    // happen.
     phash: if too_small {
       None
     } else {
       Some(phash_hex.clone())
     },
     taken: Some(taken_at.clone()),
-    // `[output] identity` says how, and `f.path` is already the canonical spelling
-    // `roots()` settled on — the same string the row is keyed by, which is what lets
-    // a packet's `src=` and the manifest's key be one claim rather than two that
-    // happen to agree.
     identity: ctx.cfg.output.identity.identity(&f.path),
-    // A caption travels from the row into the fresh packet, because a re-encode
-    // cannot throw one away — that is why `upsert` has no `alt` in its column list
-    // — and putting it on the row but not in the file strands the fact twice over:
-    // the file, where a rebuild looks, would say nothing, and the column would go
-    // on claiming a sentence, which retires the photo from every later caption
-    // pass, since that column is the pass's resume marker. It is a second read of
-    // the row, and a deliberate one: `row_to_record` leaves `alt` out of
-    // every fetch on purpose, so this column is asked for by name or not at all.
     alt: ctx.manifest.caption_of(key)?,
     ..Default::default()
   };
 
-  // The answer for this photo: the folder its JPEG goes in, the word its
-  // `decision` column holds, the probabilities behind that word, and the note for
-  // the one case where a rule spoke instead of anybody.
-  //
-  // **A row that claims a folder and has no JPEG in it is owed one, and owed it in
-  // the folder it claims.** Such a run re-renders a decision rather than making
-  // one, and the row already holds every part of it: the folder its status names,
-  // the word, and the answers behind the word. That is what lets `exclude/` keep a
-  // JPEG for every exclusion for the price of a decode and an encode, and it is
-  // also what keeps a hand's answer where the hand left it — a veto's row carries
-  // `keep` under an `excluded` status, and re-deriving the word from the
-  // probabilities behind it would read the person back out of the record.
-  //
-  // The content hash is what makes the reuse honest: a source whose bytes moved is
-  // a different photo, and the old answers describe the old one. A row whose
-  // answers predate the questions is the other way in, and the only reason a run
-  // treats the *record* rather than the file as the thing in doubt — which is why
-  // it alone takes the re-rendered answer away (`Cause::Reask`).
+  // Re-render only matching content; `Reask` discards stale answers. Reusing the
+  // stored folder and decision preserves hand-made exclusions.
   let re_render: Option<(&Record, Folder)> = match cause {
     Cause::Reask => None,
     _ => answering
@@ -3114,8 +1885,7 @@ fn process_one(
       .and_then(|r| Folder::of_status(r.status).map(|f| (r, f))),
   };
   let (folder, decision, answers, note) = if too_small {
-    // Out on a rule rather than on an answer, so there is no word, and the floor
-    // writes its own reason every time it speaks.
+    // Size-floor exclusions have no model decision or probabilities.
     (Folder::Exclude, None, None, floor_note)
   } else if let Some((r, folder)) = re_render {
     (
@@ -3125,24 +1895,17 @@ fn process_one(
       None,
     )
   } else if let Some(judge) = ctx.judge {
-    // The one place a photo is handed to a model — and so the one place the run can
-    // learn that its endpoint has stopped answering. `Prompt` takes the provenance
-    // off in its constructor, so this is also the one place a source path could
-    // have left the machine, and cannot.
+    // Build the model prompt without embedded source provenance.
     let prompt = Prompt::photo(&jpeg)
       .context("asking the model about a photo")?;
-    // Counted here, at the one place a photo leaves this machine, and counted
-    // before the reply: [`Summary::asked`] is a record of what was spent, so a
-    // request that timed out costs exactly what it cost.
+    // Count requests before awaiting the reply, including timeouts.
     ctx.counters.asked.fetch_add(1, Ordering::Relaxed);
     let a = match judge.ask(&prompt) {
       Ok(a) => {
         ctx.health.answered();
         a
       }
-      // Reported, then handed up unchanged: the failure is recorded on the row by
-      // the caller exactly as it always was, and this is only the run noticing that
-      // it has now happened to eight photos in a row.
+      // Update the failure streak and propagate the model error.
       Err(e) => {
         ctx.health.went_unanswered();
         return Err(e);
@@ -3151,20 +1914,19 @@ fn process_one(
     let d = decide::classify(&a, ctx.criteria);
     (place_for(d), Some(d.as_str().to_string()), Some(a), None)
   } else {
-    // Nobody to ask. `run` builds a judge-less ingest for a `--dry-run` alone, and a
-    // dry run returns before a photo is ever processed, so this arm is reached from
-    // the seam only. The answer it gives is still worth pinning: a photo no model
-    // vouched for is excluded, not kept on the strength of having been read.
-    (Folder::Exclude, None, None, None)
+    // Keep without a model and use empty answers for a later model-configured run.
+    (
+      Folder::Final,
+      Some(Decision::Keep.as_str().to_string()),
+      Some(Answers::default()),
+      None,
+    )
   };
-  // The second of the two moments a payload is written: the answers did not exist
-  // when the JPEG did.
+  // Add answers now that the decision is available.
   prov.answers = answers.as_ref().map(|a| a.to_json());
 
   let on_disk = stamped(&jpeg, &prov, &f.path);
-  // The name is claimed and the bytes are staged in a `.part` file — a name the
-  // folders do not list and the next run sweeps. Nothing stands under a `.jpg`
-  // name yet, because the row that names it has not been written.
+  // Claim the output name and stage bytes under a `.part` extension.
   let (out_path, tmp) = stage_output(
     ctx.dir_of(folder),
     previous,
@@ -3179,9 +1941,7 @@ fn process_one(
     size: f.size,
     mtime_ns: f.mtime_ns,
     sha256: Some(sha),
-    // An undersized photo stores no perceptual hash: the dedup index is
-    // built from every row that has one, and it would then turn away the
-    // full-size copy of the same shot as a duplicate of this.
+    // Undersized photos do not participate in perceptual deduplication.
     phash: if too_small { None } else { Some(phash_hex) },
     format: Some(format.as_str().into()),
     taken_at: Some(taken_at),
@@ -3193,30 +1953,14 @@ fn process_one(
     out_path: Some(out_path.to_string_lossy().into_owned()),
     out_bytes,
     error: note,
-    // `alt` is never written here: a re-encode keeps the caption the row already
-    // has, which is the asymmetry `upsert`'s column list is built to express.
+    // Leave captions unchanged during re-encoding.
     ..Default::default()
   };
-  // The row names the JPEG *before* the JPEG takes its name, and the order is the
-  // protection. A run killed in the other order could leave a finished-looking
-  // file no row claimed — the next run would see its name taken, push the photo
-  // to `-2`, and leave the first one behind as an orphan the thumbnails pass then
-  // failed to decode on every run. This way an interruption leaves either a
-  // `.part` (swept next run, as before) or a row that owes a file, and a row that
-  // owes a file is the one state the run after always heals out of the row itself.
+  // Write the row before publishing the JPEG so interruptions leave recoverable state.
   ctx.manifest.upsert(&rec)?;
   place_output(&tmp, &out_path)?;
 
-  // A thumbnail belongs to a photograph, in whichever folder it landed: an exclusion
-  // gets one like any other photo, and whether a display may draw it is the reader's
-  // question, not this one's. The write comes *after* the keeper's own, so a thumbnail
-  // is never the only proof that a photograph exists.
-  //
-  // Its name is the keeper's, taken from the path that actually landed rather than
-  // from `stem`, because the name claimed may have pushed this photo to a `-2`: two
-  // near-duplicates in one second own two names and their thumbnails have to be
-  // findable by the same rule. A thumbnail that cannot be written is printed once by
-  // the sink and left a hole; it does not touch the row, the counts or the exit.
+  // Write the thumbnail under the final output name after the JPEG is published.
   if let (Some(sink), Some(small)) = (ctx.thumbs, thumb.as_deref()) {
     sink.write(&out_path, small);
   }
@@ -3225,16 +1969,7 @@ fn process_one(
   if too_small {
     ctx.counters.too_small.fetch_add(1, Ordering::Relaxed);
   }
-  // Counted off the folder rather than the word, which is what makes
-  // `keepers + exclusions + too_small = wrote` true by construction here rather
-  // than by arithmetic in [`Summary`]. They are the same for everything a model
-  // decided, but a re-rendered veto carries `keep` under an `excluded` status, and
-  // a run printing `wrote 1 (final 1 · exclude 0 · small 0)` about a photo it
-  // filed in `exclude/` would put the one number in the line that argues with the
-  // library it describes. `small` stays apart on purpose: a photo the floor threw
-  // out is counted by the rule that threw it out and not as an exclusion, because
-  // the two numbers answer different questions — what the model said, and what the
-  // operator's `[output].min_long_side` did.
+  // Count placement by folder, keeping size-floor exclusions separate.
   match (folder, too_small) {
     (Folder::Final, _) => {
       ctx.counters.keepers.fetch_add(1, Ordering::Relaxed);
@@ -3247,12 +1982,7 @@ fn process_one(
   Ok(Placed::Ours(out_path))
 }
 
-/// Which folder an answer puts a photo in.
-///
-/// Two folders because there are two answers, and no third place a photo can
-/// wait: an unsure one goes out with the confident ones, carrying the probabilities
-/// that failed to clear the bar in its own packet, which is what lets a moved
-/// threshold re-decide it without asking the model again.
+/// Map a decision to its output folder.
 fn place_for(decision: Decision) -> Folder {
   match decision {
     Decision::Keep => Folder::Final,
@@ -3260,12 +1990,7 @@ fn place_for(decision: Decision) -> Folder {
   }
 }
 
-/// Encode `img` as a JPEG at `quality`.
-///
-/// By reference, because the same pixels are encoded twice over in one photo's life:
-/// once at `[output].quality` for the keeper and once, fitted down, at
-/// `[thumbs].quality` for its thumbnail. Taking the image by value would make the
-/// second of those cost a copy of it.
+/// Encode an image as JPEG bytes at `quality`.
 pub(crate) fn encode_jpeg(
   img: &RgbImage,
   quality: u8,
@@ -3276,14 +2001,7 @@ pub(crate) fn encode_jpeg(
   Ok(buf)
 }
 
-/// The bytes for disk: `jpeg` with `prov` spliced in as an EXIF packet.
-///
-/// Nothing here is allowed to cost a photo. A payload with too much in it has
-/// fields dropped and says which; a packet that cannot be built at all, or a file
-/// the splicer cannot read, leaves the photo unstamped and says that instead. Both
-/// are worth an stderr line and neither is worth an `error` row, because an error
-/// out of the stamping path would make provenance decide placement — the one thing
-/// this tool promises it never does.
+/// Add provenance to JPEG bytes without letting metadata failures block placement.
 fn stamped(
   jpeg: &[u8],
   prov: &provenance::Provenance,
@@ -3318,16 +2036,7 @@ fn stamped(
   }
 }
 
-/// Claim the name `jpeg` will stand under and write the bytes to its `.part`
-/// sibling, returning both.
-///
-/// **Staging and publishing are two functions because a row has to name the file
-/// before the file stands under its `.jpg` name.** The `.part` spelling is what
-/// keeps the bytes out of `Dirs::jpegs` and out of the thumbnails queue while the
-/// row that will own them is being written, and the next run's sweep clears it if
-/// this one is killed. The alternative — rename first, row second — leaves a
-/// finished-looking JPEG that no row claims when a run dies between the two; the
-/// run after that sees the name taken and pushes the photo to `-2`, orphaned.
+/// Claim an output name and stage its bytes under a `.part` extension.
 fn stage_output(
   dir: &Path,
   previous: Option<&str>,
@@ -3342,26 +2051,16 @@ fn stage_output(
   Ok((out_path, tmp))
 }
 
-/// Put staged bytes under the name the row already claims.
-///
-/// The one step that makes them visible to the folders, and it runs only after
-/// [`Manifest::upsert`] has written the row naming `out_path`. If the process dies
-/// before this, what is left is a row owing a JPEG rather than a JPEG no row claims;
-/// if it dies after, both sides agree.
+/// Publish staged bytes after the manifest row names their destination.
 fn place_output(tmp: &Path, out_path: &Path) -> Result<()> {
   std::fs::rename(tmp, out_path)
     .with_context(|| format!("placing {}", out_path.display()))?;
   Ok(())
 }
 
-/// Pick an output path that nothing else is using.
+/// Pick an unused output name, reusing this source's previous name when possible.
 ///
-/// The name is the capture second plus 32 bits of perceptual hash, so two
-/// near-duplicates photographed in the same second really can want the same
-/// name — with `near = "keep"` they would rename over each other and leave two
-/// manifest rows pointing at one file. `previous` is the name this source path
-/// already owns (it gets reused rather than pushed to `-2`), and `claimed`
-/// covers names handed out to other workers in this run.
+/// Names claimed by other workers in this run are also excluded.
 fn claim_output_name(
   dir: &Path,
   stem: &str,
@@ -3978,11 +2677,9 @@ mod tests {
     )); // reappeared
   }
 
-  /// A `placed` row with no decision is not work — and no such row exists. Every
-  /// photo that reaches a folder is asked on the way in, and the size floor
-  /// excludes rather than places. This is the guard against re-adding the arm that
-  /// read a missing decision as a debt: re-encoding one would write the same JPEG
-  /// back over itself in pursuit of a question nobody owes.
+  /// A `placed` row with no decision is not work. No-model keeps carry a keep
+  /// word, and older undecided rows are left alone rather than re-encoded in pursuit
+  /// of a question nobody owes.
   #[test]
   fn a_placed_row_with_no_decision_is_not_work() {
     let mut placed = row(Status::Placed, 1, 1);
@@ -4447,41 +3144,53 @@ mod tests {
     );
   }
 
-  /// A run with no model has nowhere honest to put what it converts: it would
-  /// re-encode the library and leave every photo in a folder whose meaning nobody had
-  /// settled. There used to be a flag that said otherwise, and a folder to hold the
-  /// result; both are gone, so the refusal names the one thing to do about it, and
-  /// comes before a row is written.
+  /// Without a decision model, ingest keeps the photo instead of refusing the
+  /// run. The row has a folder and a keep word, but no invented probabilities:
+  /// a judge-less rerun leaves it alone, and a model-configured run can re-decide it.
   #[test]
-  fn a_run_without_a_model_is_refused_before_anything_moves() {
-    let src = TempDir::new("src");
-    let state = TempDir::new("state");
-    let s = src.0.join("s");
-    std::fs::create_dir_all(&s).unwrap();
-    make_jpeg(&s.join("a.jpg"), 0);
-    let cfg = Config {
-      paths: Paths {
-        library: None,
-        sources: vec![s.clone()],
-        final_dir: Some(s.join("f")),
-        exclude: Some(s.join("x")),
-      },
-      ..Default::default()
-    };
-    let db = state.0.join("db.sqlite3");
-    let err = run(&cfg, OFF, &db).unwrap_err().to_string();
-    assert!(err.contains("[model].url"), "{err}");
-    assert!(
-      !db.exists(),
-      "refused before the manifest is opened, not midway through a rewrite"
-    );
-    // A dry run is the exception, and its own reason: it asks nothing of anybody, so
-    // it has nothing to require. Pricing a library before a server is standing up is
-    // the first thing anyone does with one.
-    let priced = run(&cfg, DRY, &db).unwrap();
+  fn a_run_without_a_model_keeps_photos() {
+    let fx = Fixture::new("no-model");
+    make_jpeg(&fx.s.join("a.jpg"), 0);
+    let mut cfg = fx.config();
+    cfg.model.url = None;
+
+    let priced = run(&cfg, DRY, &fx.db).unwrap();
+    assert_eq!(priced.queued, 1);
+
+    let summary = run(&cfg, OFF, &fx.db).unwrap();
     assert_eq!(
-      priced.queued, 1,
-      "the one photo, quoted and not touched"
+      (summary.keepers, summary.exclusions, summary.asked),
+      (1, 0, 0)
+    );
+    let manifest = Manifest::open(&fx.db).unwrap();
+    let row = manifest.get(&key(&fx, "a.jpg")).unwrap().unwrap();
+    assert_eq!(row.status, Status::Placed);
+    assert_eq!(
+      row.decision.as_deref(),
+      Some(Decision::Keep.as_str())
+    );
+    assert_eq!(row.answers.as_deref(), Some("{}"));
+    let out = PathBuf::from(row.out_path.expect("an output path"));
+    assert_eq!(out.parent(), Some(fx.f.as_path()));
+    assert!(out.exists());
+    drop(manifest);
+
+    let again = run(&cfg, OFF, &fx.db).unwrap();
+    assert_eq!(again.queued, 0, "no model means no re-ask loop");
+  }
+
+  #[test]
+  fn an_unmodelled_keep_is_reasked_only_with_a_model() {
+    let mut placed = row(Status::Placed, 1, 1);
+    placed.decision = Some(Decision::Keep.as_str().into());
+    placed.answers = Some("{}".into());
+    assert_eq!(
+      cause_with_model(Some(&placed), &found(1, 1), false),
+      Cause::Skip
+    );
+    assert_eq!(
+      cause_with_model(Some(&placed), &found(1, 1), true),
+      Cause::Reask
     );
   }
 
@@ -6399,10 +5108,7 @@ mod tests {
     assert_eq!(Summary::default().stopped_line(), None);
   }
 
-  /// A photo the model refuses to answer about is retried on the next run, and  /// nothing is written for it meanwhile — the two halves of the same promise. A
-  /// failure used to leave a converted JPEG in a third folder, which gave the
-  /// library a file whose status could not be read off the folders, and meant a
-  /// person who deleted it to tidy up had destroyed the only evidence there was.
+  /// Refused photos write no output and are retried on the next run.
   #[test]
   fn a_refused_photo_writes_nothing_and_is_asked_again() {
     let mut sc = Scenario::new();

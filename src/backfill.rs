@@ -1,29 +1,6 @@
-//! One question, asked of the photos a library already has.
+//! Ask one question of photos already in the library.
 //!
-//! A category joins [`crate::decide::QUESTIONS`] and every keeper stored beside it
-//! stops covering the questions it was answered under, which is a debt the ordinary
-//! `ingest` pays — by re-decoding the source, re-encoding it, re-running both dedupe
-//! checks and re-asking every question, per photo. All of that is correct for a
-//! library whose JPEGs have gone missing and worthless for one that only grew a
-//! question: the picture the model needs is already sitting in `final/`, resized,
-//! oriented, and stripped of its packet by [`crate::model::Prompt`] on the way out.
-//!
-//! So this pass reads those JPEGs and asks one question of each. Four things it does
-//! **not** do, and each is the point:
-//!
-//! - **No source tree, no decode, no encode.** The photo is the output file, the way
-//!   the caption pass reads it for the same reason.
-//! - **No folders.** Nothing here re-classifies, so nothing here moves a photo. That
-//!   is also why an *excluding* question is refused outright — see [`run`].
-//! - **No replacement.** The new number is written over the top of the stored object,
-//!   key by key, and every other probability survives untouched.
-//! - **No new state.** The resume marker is the key itself: a keeper whose `answers`
-//!   mentions the question is not queued. A run stopped at photo nine thousand
-//!   resumes at nine thousand and one with nothing to remember and nothing to clear.
-//!
-//! What it cannot fix is a keeper that owes some *other* question too. Those still go
-//! back to the model on the next `ingest` and get asked everything, so the closing
-//! line counts them rather than letting the pass imply the library is settled.
+//! See [the backfill notes](../docs/internals.md#backfill) for its limits and resume rules.
 
 use crate::decide::Question;
 use crate::manifest::{BackfillTarget, Manifest};
@@ -37,64 +14,47 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-/// What one keeper came back with.
+/// Outcome for one keeper.
 enum Took {
-  /// The number landed in the file and then on the row.
+  /// The new answer was stored.
   Answered,
-  /// Asked because `--all` said to, and the model repeated itself: nothing was
-  /// written, so the keeper keeps the timestamp it had.
+  /// The model repeated an existing answer.
   Unchanged,
-  /// The queue's text prefilter let a keeper through that already had the answer, so
-  /// no request was spent on it.
+  /// The target already had the answer.
   Already,
-  /// The JPEG is gone, would not open, or carries a packet that will not read back.
-  /// Counted apart from `failed` for the reason `pipeline::ModelHealth` gives: this
-  /// one is not the endpoint's doing, so it must not move the stop.
+  /// The JPEG could not be read; not a model failure.
   Unreadable,
-  /// The row went away while the request was in flight.
+  /// The row disappeared during the request.
   Lost,
 }
 
-/// What a backfill did, and what it therefore left for the next run.
+/// Results of one backfill run.
 #[derive(Debug)]
 pub struct Report {
+  /// Question asked by this report.
   pub question: &'static str,
-  /// Keepers the queue held. With `stopped` it is the difference between this
-  /// number and the rest that says how much of the library is still owed a question.
+  /// Number of targets queued.
   pub queued: usize,
+  /// Requests answered and stored.
   pub answered: usize,
-  /// Asked, and the model repeated the number already on record, so no JPEG was
-  /// rewritten. A second run of a question whose calibration looked wrong is mostly
-  /// these, and the byte-equality that produces them is what proves the pass can be
-  /// re-run over a whole library without touching it.
-  ///
-  /// Counted apart from `answered` rather than inside it, but *not* apart from the
-  /// stop: see [`run`]'s `replies`.
+  /// Replies that did not change the stored JPEG.
   pub unchanged: usize,
-  /// Keepers the SQL prefilter handed over that turned out to hold the answer after
-  /// all, so no request went out. Unreachable through this build's own queue — the
-  /// prefilter matches the quoted key and `--all` skips the check — and kept because
-  /// the check in [`one`] is the one that decides whether to spend a request.
+  /// Targets already answered before a request.
   pub already: usize,
+  /// JPEGs that could not be read.
   pub unreadable: usize,
+  /// Rows that disappeared during the request.
   pub lost: usize,
-  /// Requests the endpoint did not answer. Stopping needs this *and* the absence of
-  /// any reply, so it is never the only thing the stop is keyed on.
+  /// Requests without a reply.
   pub failed: usize,
-  /// The pass got out of its own way before the queue emptied, on
-  /// [`crate::describe::give_up`] — the same eight the caption pass uses, rather than
-  /// a second number to argue about.
+  /// Stopped after repeated endpoint failures.
   pub stopped: bool,
-  /// Keepers that still do not cover the current question set. These are the ones the
-  /// next `ingest` re-asks in full, which is the honest limit of a pass that answers
-  /// one question at a time.
+  /// Keepers still missing answers to other questions.
   pub still_owed: usize,
 }
 
 impl Report {
-  /// The line a backfill prints. `failed` is hidden at zero and never hidden
-  /// otherwise, as in [`crate::describe::Pass::line`]: a clean migration should not
-  /// spend the reader's eye on a zero, and a run that has one needs it seen.
+  /// Format the backfill summary.
   pub fn line(&self) -> String {
     let mut parts = vec![
       format!("{} queued", self.queued),
@@ -118,9 +78,7 @@ impl Report {
     format!("{}: {}", self.question, parts.join(" · "))
   }
 
-  /// The sentence about the *next* run, which is the one worth reading after a
-  /// migration: it says whether the library is done, or whether an `ingest` is about
-  /// to spend real requests.
+  /// Explain what the next ingest will ask.
   pub fn owed_line(&self) -> String {
     if self.still_owed == 0 {
       return format!(
@@ -142,26 +100,18 @@ impl Report {
   }
 }
 
-/// What a backfill would do, worked out with no server and no writes.
+/// A dry-run backfill report.
 #[derive(Debug)]
 pub struct Preview {
+  /// Question asked by this report.
   pub question: &'static str,
+  /// Number of targets queued.
   pub queued: usize,
-  /// The debt the run would *leave*, not the debt the library starts in: see
-  /// [`preview`].
+  /// Debt remaining after the requested question.
   pub still_owed: usize,
 }
 
-/// [`run`] with the asking left out, so the refusal below and the queue size are one
-/// computation rather than two that can drift apart.
-///
-/// `still_owed` is what a *finished* run would report, which means the question being
-/// offered has to come out of the debt on both sides of it. Reporting today's debt
-/// instead reads as a warning in the one case the command exists for — a library that
-/// owes nothing but this question is, right now, entirely in debt — and a `--dry-run`
-/// that ends "every keeper still owes a question" before a run that ends "every
-/// keeper now answers every question" has taught nobody anything about what they were
-/// about to buy.
+/// Build a dry-run report without asking the model.
 pub fn preview(
   manifest: &Manifest,
   question: &Question,
@@ -176,19 +126,9 @@ pub fn preview(
   })
 }
 
-/// Ask `question` of every keeper that never was, from the JPEGs in `final/`.
+/// Ask one question of each eligible keeper; excluding questions are rejected.
 ///
-/// **An excluding question is refused, and that is the load-bearing guard.** This pass
-/// writes probabilities and touches no folder, so a question on
-/// `[model] exclude_categories` would leave a library whose rows argue for `exclude/`
-/// while their photos sit in `final/` — a disagreement only the next `ingest`'s
-/// reclassification settles, and nobody who ran one command would expect a second
-/// one. Answering an excluding question *is* deciding where a photo lives, and
-/// deciding that is the folders' business.
-///
-/// `all` re-asks keepers that already have an answer: the second run of a question
-/// whose first calibration looked wrong. It costs the library again, and writes
-/// nothing where the model repeats itself.
+/// `all` re-asks keepers that already have an answer.
 pub fn run(
   manifest: &Manifest,
   judge: &dyn Judge,
@@ -216,9 +156,7 @@ pub fn run(
     return Ok(report);
   }
 
-  // Oldest first, taken from the front, for the reason `caption_targets` gives: the
-  // resume marker is a key rather than a cursor, so which end of a thirty-thousand
-  // queue you are holding when you stop is decided by this order.
+  // Process oldest first; the answer key provides the resume marker.
   let queue = Mutex::new(VecDeque::from(targets));
   let done = AtomicUsize::new(0);
   let answered = AtomicUsize::new(0);
@@ -227,39 +165,18 @@ pub fn run(
   let unreadable = AtomicUsize::new(0);
   let lost = AtomicUsize::new(0);
   let failed = AtomicUsize::new(0);
-  // Set by the first worker that proves the endpoint useless, so the others stop
-  // pulling rather than grinding through a queue whose fate is already decided.
-  // Requests already in flight still finish.
+  // Stop taking new work after repeated endpoint failures.
   let stop = AtomicBool::new(false);
   let beat = Beat::of_total("backfilling", total);
 
-  // Requests the endpoint answered, which is what the stop is keyed on and is *not*
-  // the same as `answered`. A number that landed is a reply, a number the library
-  // already held is a reply, and a number written for a row that has since gone is a
-  // reply — `--all` over a settled library is mostly the second of those, and keying
-  // on the first alone would let eight timeouts call a healthy server useless after
-  // ten thousand good answers. `already` and `unreadable` stay out: neither is
-  // evidence about an endpoint, because neither sent a request.
-  //
-  // The closure is the rule once, rather than twice: the worker's check and the
-  // closing `stopped` have to agree or the pass reports a stop it never acted on, or
-  // the reverse.
-  //
-  // Worth knowing before changing this: `pipeline::ModelHealth` is the deciding
-  // pass's version of the same idea — a streak that re-arms, so an endpoint that dies
-  // at photo twenty thousand is seen rather than paid for three attempts at a time,
-  // per photo, forever after. This pass borrows the caption pass's rule instead; that
-  // is a choice about which eight to argue about, not an oversight.
+  // Count every reply as endpoint evidence, not only newly written answers.
   let replies = || {
     answered.load(Ordering::Relaxed)
       + unchanged.load(Ordering::Relaxed)
       + lost.load(Ordering::Relaxed)
   };
 
-  // At least one worker, whatever the caller said: a pool of zero spawns nobody, and a
-  // pass that queues thirty thousand keepers, asks none of them and returns success is
-  // the worst kind of no-op — it reads as a run that had nothing to do. The CLI turns
-  // `--workers 0` into the configured default; this is the floor under every caller.
+  // Always run at least one worker.
   let pool = workers.max(1).min(total);
   std::thread::scope(|scope| {
     let mut handles = Vec::new();
@@ -287,10 +204,7 @@ pub fn run(
           Ok(Took::Lost) => {
             lost.fetch_add(1, Ordering::Relaxed);
           }
-          // One keeper's reason, printed and gone. The endpoint not answering is the
-          // only failure that can stop the pass, and it stops it on the count below
-          // rather than by leaving here: four thousand good photos are not forfeit
-          // because one request timed out.
+          // One failure does not stop the other requests.
           Err(error) => {
             eprintln!(
               "could not ask {} about {}: {error:#}",
@@ -324,19 +238,14 @@ pub fn run(
   report.unreadable = unreadable.load(Ordering::Relaxed);
   report.lost = lost.load(Ordering::Relaxed);
   report.failed = failed.load(Ordering::Relaxed);
-  // Stopping is not finishing: the queue still had keepers on it when the pass gave
-  // up. Both halves matter — eight failures against a queue of eight is a library
-  // that was simply small, and it finished. And `replies()` rather than
-  // `report.answered`, for the reason the closure exists: a pass that got ten
-  // thousand agreements and eight timeouts proved the server works.
+  // Stop only on an unanswered-failure streak with work still queued.
   report.stopped = describe::give_up(replies(), report.failed)
     && done.load(Ordering::Relaxed) < total;
   report.still_owed = current_debt(manifest)?;
   Ok(report)
 }
 
-/// The one thing this pass refuses to do, kept where `preview` can reach it too, so
-/// the dry run cannot offer what the run would decline. See [`run`].
+/// Refuse questions that would require placement changes; ingest must decide them.
 fn refuse_an_excluding_question(
   question: &Question,
   exclude: &[String],
@@ -360,14 +269,9 @@ fn current_debt(manifest: &Manifest) -> Result<usize> {
   manifest.keepers_predating(&ids)
 }
 
-/// [`current_debt`] with one question treated as settled, which is the state a
-/// backfill of it ends in — and the only form a `--dry-run` can print without lying
-/// about the run it is quoting.
+/// Count remaining question debt with one question treated as settled.
 ///
-/// A keeper with no answers at all stays in the count either way, because
-/// [`Manifest::keepers_predating`] reads a null as "predates everything": this pass
-/// gives it one number, so it still owes the rest of them, and the next `ingest`
-/// really does take it back in full.
+/// Keepers with no answers still owe every other question.
 fn debt_besides(
   manifest: &Manifest,
   except: Option<&str>,
@@ -380,23 +284,11 @@ fn debt_besides(
   manifest.keepers_predating(&ids)
 }
 
-/// One keeper: read it, ask it, merge, write the file, write the row.
+/// Ask one question, merge its answer, rewrite the packet, then update the row.
 ///
-/// **The file goes first, deliberately, and the order is what keeps a half-done
-/// keeper honest.** A `rebuild` recovers a row's answers from the JPEG's packet, so a
-/// row carrying a number the file does not is a claim the next recovery walks back —
-/// the migration would quietly undo itself a week later, on a run whose summary line
-/// says nothing about it. The other way round costs one spent request.
-///
-/// **One disagreement the order cannot prevent, and the row takes it anyway.** When a
-/// packet runs out of room `ans` is the first field sacrificed
-/// ([`crate::provenance::Dropped::TooLong`]), and `ans` is the whole payload here — so
-/// the file can land without the number the row is about to carry. Refusing the row in
-/// that case is not the safe option: the key would be absent from file *and* row, the
-/// keeper queued again tomorrow, the request spent again, and the answer lost again,
-/// once a night for as long as the library exists. A degraded packet that says so out
-/// loud is the cheaper failure, and it is the call the caption pass makes about its
-/// `alt` for the same reason.
+/// The packet goes first so rebuild can recover the answer. If `ans` is dropped for
+/// space, the row may retain it while the file does not; the warning makes that
+/// disagreement visible and the next ingest retries it.
 fn one(
   manifest: &Manifest,
   judge: &dyn Judge,
@@ -404,9 +296,7 @@ fn one(
   all: bool,
   target: &BackfillTarget,
 ) -> Result<Took> {
-  // The queue's filter is a substring test on JSON text, so this is where the claim
-  // is checked properly — and where a keeper that already has the answer is turned
-  // away before a request is spent on it.
+  // Parse stored answers before spending a request.
   let stored = match target.answers.as_deref() {
     None => Map::new(),
     Some(text) => {
@@ -421,9 +311,7 @@ fn one(
       object
     }
   };
-  // `--all` is the case where the stored answer is precisely the thing being
-  // re-checked, so it cannot veto the request. Without it, a keeper that has the
-  // answer is turned away before its photo is even read.
+  // `--all` re-asks even when the answer is already stored.
   if !all && stored.contains_key(question.id) {
     return Ok(Took::Already);
   }
@@ -443,9 +331,7 @@ fn one(
     .with_context(|| format!("asking {}", question.id))?;
 
   let merged = overlay(&stored, &fresh.to_json())?;
-  // The packet carries `ans=` so a rebuilt library recovers the probabilities a photo
-  // was decided by, which makes a migrated row and a migrated file one change rather
-  // than two. `restamp` merges, so `sha=`, `phash=` and the caption all survive.
+  // Merge answers into the packet while preserving its other fields.
   let (stamped, rest) = provenance::restamp(&jpeg, |prov| {
     prov.answers = Some(merged.clone())
   })
@@ -466,10 +352,7 @@ fn one(
       provenance::omitted(&rest.dropped)
     );
   }
-  // "Same bytes" is the honest test of "nothing to say", taken from the caption pass:
-  // a library whose answers have not moved should come out of a pass exactly as it
-  // went in, timestamps included, and byte equality cannot be fooled by a number that
-  // merely happens to be the same length.
+  // Avoid rewriting unchanged answers, including the file's mtime.
   if stamped == jpeg
     && target.answers.as_deref() == Some(merged.as_str())
   {
@@ -478,12 +361,7 @@ fn one(
   provenance::write_stamped(path, &stamped)
     .with_context(|| format!("replacing {}", target.out_path))?;
 
-  // The row's `out_bytes` is a claim about this file, and the packet just changed it —
-  // so it goes in *ahead* of the answers, exactly as it does in `describe_one`, for
-  // exactly the reason spelled there: the size is the half nothing else corrects, and a
-  // keeper whose number landed with a stale size beside it is a disagreement that
-  // outlives the run. Best-effort either way — a size write that fails is a sentence,
-  // not a lost answer.
+  // Record the new output size before answers; size-write failures are nonfatal.
   if let Err(error) =
     manifest.set_out_bytes(&target.src_path, stamped.len() as i64)
   {
@@ -492,8 +370,7 @@ fn one(
       target.out_path
     );
   }
-  // Last, and only if there is still a row to write: the photo left the library while
-  // the request was in flight, and its answer belongs to a keeper that is gone.
+  // Update answers last in case the row disappeared during the request.
   if !manifest.set_answers(&target.src_path, &merged)? {
     return Ok(Took::Lost);
   }
@@ -507,13 +384,9 @@ fn parse(text: &str) -> Option<Map<String, Value>> {
     .and_then(|value| value.as_object().cloned())
 }
 
-/// `fresh` written over the top of `stored`, key by key.
+/// Overlay `fresh` answers on `stored`, preserving every other probability.
 ///
-/// An overlay rather than a replacement, because a keeper holds every other
-/// probability somebody paid for and the one number this pass asked about is the
-/// only part of the object it is entitled to change. A reply that will not parse is an
-/// error rather than a dropped key: a missing answer has to stay a fact about the
-/// request, not a silent gap a later run reads as "never asked".
+/// Malformed model replies are errors, not silently dropped answers.
 fn overlay(
   stored: &Map<String, Value>,
   fresh: &str,

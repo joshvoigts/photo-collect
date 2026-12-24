@@ -1,29 +1,6 @@
-//! What the two folders say, and the manifest written to agree with them.
+//! Read the output folders and reconcile them with the manifest.
 //!
-//! One read of the library, in two costs. [`claimed`] is the cheap half: one `stat`
-//! per row that claims a file and one `readdir` per folder, which is all it takes to
-//! see the gestures a person made with a file manager. [`Packets`] is the expensive
-//! half: one 64 KiB read per file, which asks each JPEG where *it* came from — the
-//! claim a filename cannot make. Between them they produce one list of [`Finding`]s
-//! and the [`Move`]s that settle them, and every caller reads the same way:
-//!
-//! - `ingest` reconciles cheaply, applies the moves, and opens only the packets of
-//!   the files no row claims by name — one read per gesture rather than one per photo.
-//! - `rebuild` writes a fresh manifest out of the folders, which is what it costs
-//!   anyway, so it reads every packet and reports the whole list.
-//! - `rebuild --dry-run` is that same read with the writing left out: the report, and
-//!   nothing else. It is what `check` used to be.
-//!
-//! **Why one reader rather than three.** `check`'s sweep, a rebuild's folder walk and
-//! the comparison between a packet and a row used to be three passes over the same
-//! block of bytes with three vocabularies for what disagreed — `Origins` and `Swap`
-//! and `Field` in one file, `Found` and `absent` in another, `Move` in a third. Two
-//! readers of one format drift, and the drift is invisible: the same library answers
-//! different questions depending on which command was asked. So there is one
-//! [`Finding`], one [`read_packets`], and one place that prints them.
-//!
-//! What it cannot recover and says so about:
-//! [docs/internals.md](../docs/internals.md#rebuild).
+//! See [the rebuild notes](../docs/internals.md#rebuild).
 
 use crate::cluster;
 use crate::config::Config;
@@ -43,19 +20,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// What `rebuild` was asked to do.
 #[derive(Debug, Default)]
 pub struct Options<'a> {
-  /// Rebuild the library rooted at this folder instead of at `[paths]`: a restored
-  /// backup, or a drive mounted somewhere else.
+  /// Rebuild at another library root.
   pub at: Option<&'a Path>,
-  /// Report what the folders say and write nothing — the old `check`.
+  /// Report disagreements without writing.
   pub dry_run: bool,
 }
 
-/// Which files a pass opened, and what each of them said about itself.
-///
-/// The whole of the expensive half of a read, and the only thing a caller hands back
-/// to [`Claimed::settle`]. A file that is not in here was not read, and is not
-/// reported on: [`Recon::reconcile`] never mistakes the absence of an answer for an
-/// answer.
+/// Provenance readings keyed by output path; unread files are not treated as absent packets.
 #[derive(Default)]
 pub(crate) struct Packets(HashMap<PathBuf, (Folder, Reading)>);
 
@@ -78,8 +49,7 @@ impl Packets {
     self.0.get(path).map(|(folder, r)| (*folder, r))
   }
 
-  /// Every file that named itself, in path order: the rows a rebuild is written
-  /// from, and the order a report's warnings come out in.
+  /// Return successfully read packets in path order.
   fn speaking(&self) -> Vec<Found<'_>> {
     let mut found: Vec<Found<'_>> = self
       .0
@@ -98,21 +68,7 @@ impl Packets {
   }
 }
 
-/// Ask each of these files where it came from.
-///
-/// Scoped threads pulling from one cursor: the reads are independent and dominated
-/// by how fast the share answers, which is the same reason `pipeline::run` hands its
-/// workers a queue rather than a slice each — a static split lets one stalled file
-/// hold up the thread that was handed it, and over SMB the tail is not uniform. No
-/// lock is involved: the cursor is an atomic, and each thread keeps its own findings
-/// until they are merged. Both shared values are borrowed out here so the `move`
-/// closures copy a reference rather than try to take the file list with them.
-///
-/// The beat knows its total, because the file list is handed in whole — and the size
-/// of that list is not the same from the two callers. A [`crate::rebuild`] hands in
-/// every JPEG in the folders, which is the pass that dominates a recovery and beats
-/// for minutes; an ingest hands in only the names no row claims, which is normally
-/// nothing, so an ordinary run never prints this line at all.
+/// Read packet provenance using scoped workers and a shared work queue.
 fn read_packets(
   files: &[(Folder, PathBuf)],
   workers: usize,
@@ -158,75 +114,32 @@ struct Found<'a> {
   prov: &'a provenance::Provenance,
 }
 
-/// One thing the folders and the rows say differently.
-///
-/// The whole vocabulary of a read, where there used to be three: what a folder sweep
-/// reported (`moves`, `missing`, `orphans`, `unfiled`), what a packet sweep reported
-/// (`swaps` by `Field`, `unstamped`, `unreadable`), and what a rebuild counted
-/// (`absent`) were the same block of bytes read three ways, with the same three
-/// failures spelled three ways. One list, in one order, printed by one loop.
+/// A disagreement between output folders, embedded packets, and manifest rows.
 #[derive(Debug)]
 pub enum Finding {
-  /// A row's JPEG is standing in a folder — or under a name — the row does not
-  /// agree with: the gesture a person made with a file manager.
-  ///
-  /// The name is not part of the claim. A hand that drags a photo into `exclude/`
-  /// when a file of that name is already there gets a numbered copy
-  /// (`IMG_1 (1).jpg`), and the *file* is still the same photo, which is what the
-  /// packet inside it says. Reconciling by name alone would call that one gesture two
-  /// findings — a file gone and an orphan — and then write the photo a second time
-  /// into the folder its row named, un-hiding what was hidden.
+  /// A row's JPEG is in a different folder or under a different name.
   Moved {
     out: PathBuf,
     src: String,
     folder: Folder,
   },
-  /// A row that claims a folder with no JPEG standing in either. A target owed, not
-  /// a folder somebody emptied on purpose: both folders are records.
+  /// A row claims an output that is not present under any name.
   Missing { src: String },
-  /// A JPEG in one of the two folders that no row stands behind, and no row's missing
-  /// file it can be: a hand-copied photo, a keeper from another library, or every
-  /// file in a library whose manifest has just been lost.
+  /// An output JPEG has no matching manifest row.
   Orphan { out: PathBuf },
-  /// The file a row claims says something about its own source that the row
-  /// disagrees with. The columns in dispute name it — `sha`, `phash`, `source`.
-  ///
-  /// The comparison a filename cannot make: a basename carries the capture second and
-  /// 32 bits of the perceptual hash, so a swapped-in file has to be a photo that still
-  /// hashes close enough to deserve the name it was given. The packet says where the
-  /// file *came from*, which is a claim the name can never carry.
+  /// Embedded source claims disagree with the row (`sha`, `phash`, or `source`).
   Disagrees {
     out: PathBuf,
     src: String,
     claims: Vec<&'static str>,
   },
-  /// A JPEG holding no packet at all: output from a build that wrote none, or
-  /// somebody else's photo under one of our names.
+  /// An output JPEG has no provenance packet.
   Unstamped { out: PathBuf },
-  /// A file that could not be read, and so is evidence about nothing. Never reported
-  /// as [`Finding::Unstamped`], which is what the refusal is for: a share that blinked
-  /// would otherwise read as a folder of unprovenanced files, and a read that believed
-  /// that is one rebuild away over a real library.
+  /// An output could not be read; this is not evidence that it lacks provenance.
   Unreadable { out: PathBuf, why: String },
-  /// A failed run's photo whose JPEG is still standing in a folder: the source path,
-  /// and the folder it is standing in.
-  ///
-  /// `mark_error` records the failure and moves nothing else, so a run that could
-  /// not reach the model leaves the JPEG a successful run placed years ago sitting
-  /// in `final/` under a row that calls the photo unfinished. Nothing merges those
-  /// and nothing should: a run that failed to ask must not re-decide the photo, and
-  /// the failure has to stay a to-do item. But `ls` says keeper, the row says
-  /// failure, and the command whose whole job is where those two disagree reporting
-  /// *nothing* would be reporting an agreement it never looked for.
-  ///
-  /// `error` is the only status that can reach this, and `gone` is deliberately not
-  /// in it: a retired row's JPEG is a keeper whose source walked off the share, which
-  /// is a pair that adds up, and reading it as a finding would print one line per
-  /// photo on an unmounted drive.
+  /// A failed row still has a keeper JPEG in an output folder.
   Unfiled { src: String, folder: Folder },
-  /// A row whose `status` column names no state, and so appears in none of the other
-  /// findings: nothing can say what such a row means, least of all a read that reads
-  /// statuses.
+  /// A manifest row has a status this build cannot parse.
   UnreadRow { src: String, status: String },
 }
 
@@ -275,9 +188,7 @@ impl Finding {
     format!("{:<11} {tail}", self.label())
   }
 
-  /// The file or source this finding is about, which is what puts a report in an
-  /// order two runs agree on — and what groups everything said about one photo
-  /// together, which the old per-kind lists could not.
+  /// Stable subject used to sort and group findings.
   fn subject(&self) -> String {
     match self {
       Finding::Moved { out, .. }
@@ -293,26 +204,12 @@ impl Finding {
     }
   }
 
-  /// Whether a run settles this. A run writes *files* out of the rows, so the
-  /// only things it can act on are the two about a file that is not where its row
-  /// points: it writes the folder's meaning into the row, and re-creates the JPEG
-  /// the row owes.
-  ///
-  /// Read this together with [`Finding::needs_a_hand`], directly below, which is
-  /// the same question about the other writer. The two sets are not equal and the
-  /// gap between them is the point: [`Recon::left`] and
-  /// [`Report::unsettled`] therefore disagree on `Orphan`, `Unfiled` and
-  /// `UnreadRow`, because a rebuild — which writes *rows* out of the files —
-  /// settles all three and a run cannot.
+  /// Whether ingest can settle this finding by updating the row or recreating output.
   fn a_run_settles(&self) -> bool {
     matches!(self, Finding::Moved { .. } | Finding::Missing { .. })
   }
 
-  /// Whether even a rebuild leaves this standing, which is what the operator's own
-  /// hands are for: `exiftool`, a source tree, a decoder. A rebuild writes the rows
-  /// the folders imply, which reaches every finding but these; a pass that still
-  /// cannot fix one says so and exits non-zero, because a report nobody can test
-  /// with a script is a report a cron job prints every night.
+  /// Whether a rebuild cannot resolve this without external evidence or repair.
   fn needs_a_hand(&self) -> bool {
     matches!(
       self,
@@ -330,9 +227,7 @@ impl Finding {
 pub struct Move {
   pub src_path: String,
   pub out_path: String,
-  /// Which folder the file was found in — the whole of the row's new status, and the
-  /// reason there is no `MoveKind`: with two folders and no queue, *where it is* is
-  /// the entire set of things a file manager can be asked to say.
+  /// Folder that determines the row's new status.
   pub folder: Folder,
   pub decision: Option<String>,
 }
@@ -360,10 +255,7 @@ pub struct Recon {
 }
 
 impl Recon {
-  /// Read the folders against the rows, opening only the packets the cheap pass said
-  /// were worth opening. The three steps `ingest` makes: [`claimed`] first, then the
-  /// packets of the names no row claims, then [`Claimed::settle`] — this function is
-  /// those three in the order a run wants them.
+  /// Reconcile folder listings first, then read packets for unclaimed names.
   pub(crate) fn reconcile(
     dirs: &Dirs,
     manifest: &Manifest,
@@ -374,19 +266,7 @@ impl Recon {
     Ok(cheap.settle(&packets))
   }
 
-  /// What a run left standing: the findings about a *file* that no write driven by
-  /// the rows reaches.
-  ///
-  /// Not the same list as [`Report::unsettled`], and the difference is the two
-  /// writers rather than a slip: a run rebuilds files out of rows, so a JPEG no row
-  /// stands behind and a failed row's JPEG outlast it, while a rebuild writes rows
-  /// out of files and settles both. See [`Finding::a_run_settles`] and
-  /// [`Finding::needs_a_hand`].
-  ///
-  /// `UnreadRow` is left out even though a run certainly does not settle it: such a
-  /// row is announced by the run's own warning before the walk starts, naming the SQL
-  /// that lists it, and counting it again in a sentence about folders reports one
-  /// problem as two.
+  /// Return folder findings ingest cannot settle, excluding already-reported unread rows.
   pub fn left(&self) -> Vec<&Finding> {
     self
       .findings
@@ -415,14 +295,7 @@ impl Recon {
     );
   }
 
-  /// What a file's packet says against the row claiming it: the count, or the
-  /// finding.
-  ///
-  /// Called for a file found under the name its row claims *and* for one found by
-  /// content, because the caller paid for the read either way. Skipping the second
-  /// is how a photo hidden under a numbered name — the one file a cheap pass
-  /// deliberately opens — ends up the one file the report asks nothing of, and how
-  /// `agreed` quietly under-counts every gesture a rename renumbered.
+  /// Compare a read packet with its row, counting agreement or recording disagreement.
   fn compare(
     &mut self,
     out: &Path,
@@ -441,10 +314,7 @@ impl Recon {
     });
   }
 
-  /// A file that spoke no packet, or spoke none this read could hear.
-  ///
-  /// The two are never merged into one another: the first is evidence about the file,
-  /// the second is a fact about the read.
+  /// Record an absent packet separately from an unreadable file.
   fn unread(&mut self, path: &Path, reading: &Reading) {
     match reading {
       Reading::Absent => {
@@ -462,17 +332,7 @@ impl Recon {
     }
   }
 
-  /// Put the findings in one order.
-  ///
-  /// The read pulls files off one cursor, and `Manifest::outputs` has no `ORDER BY`
-  /// to be stable against, so what the threads hand back is ordered by timing.
-  /// Sorting here is what makes two runs over an unchanged library print the same
-  /// thing — and a finding list nobody can diff against last run's is a list nobody
-  /// reads twice. Each finding sorts by the file or the source it is about, so all
-  /// three packet-side findings about one JPEG come out together, which the per-kind
-  /// lists `check` printed could not manage. Findings keyed by a source sort with the
-  /// sources rather than beside their photo's new path; a report is a diff, and a
-  /// diff wants one anchor per line.
+  /// Sort findings by subject for stable, grouped output.
   fn sort(&mut self) {
     self.findings.sort_by_cached_key(|a| a.subject());
   }
@@ -481,31 +341,19 @@ impl Recon {
 /// What the rows and the folder listings say between themselves, before any file has
 /// been opened: the cheap half, at one `stat` per row and one `readdir` per folder.
 pub(crate) struct Claimed {
-  /// Every row claiming a file, in source order, so a tie resolves the same way
-  /// twice.
+  /// Rows claiming outputs, sorted by source path.
   rows: Vec<Record>,
-  /// Every JPEG the folders hold, by basename: which folder it is standing in, and
-  /// where it stands. The exclusion wins a name held twice, because a veto is the
-  /// deliberate act of the two — the same precedence [`Dirs::answers`] gives.
+  /// Standing JPEGs by basename; exclusion wins duplicate names.
   standing: HashMap<String, (Folder, PathBuf)>,
-  /// The JPEGs whose basename no row claims. The only files worth opening: a name a
-  /// row does claim already has an answer, and a name nobody claims is either a
-  /// gesture to read or a photo with no row.
+  /// Outputs whose basenames no row claims.
   unclaimed: Vec<(Folder, PathBuf)>,
-  /// Rows whose `status` this build cannot read, which therefore claim nothing and
-  /// are reported as what they are.
+  /// Rows with unparseable statuses.
   unread_rows: Vec<UnreadableRow>,
 }
 
-/// Ask the rows what files they claim, and the listing what files the folders hold.
+/// Compare manifest output claims with a folder listing.
 ///
-/// `jpegs` is [`Dirs::jpegs`], passed in rather than re-read: a pass that also opens
-/// the packets walks the folders once, and "which files are the library's outputs" is
-/// one list.
-///
-/// `manifest` is `None` for a library with no database at all, which is the case
-/// `rebuild` is called for most often and the case with nothing to disagree with:
-/// every file is then owed a row, and every row it gets is a row the folders describe.
+/// A missing manifest means every output is unclaimed.
 pub(crate) fn claimed(
   jpegs: &[(Folder, PathBuf)],
   manifest: Option<&Manifest>,
@@ -519,9 +367,7 @@ pub(crate) fn claimed(
     Some(m) => m.unreadable_rows()?,
     None => Vec::new(),
   };
-  // Every claimed name, whatever the row's status: a failed rerun keeps the output
-  // path an earlier success left, and that file is accounted for even though the row
-  // no longer claims a folder.
+  // Include output paths retained by failed rows.
   let known: HashSet<String> = rows
     .iter()
     .filter_map(|r| basename(Path::new(r.out_path.as_deref()?)))
@@ -533,10 +379,7 @@ pub(crate) fn claimed(
     let Some(name) = basename(path) else {
       continue;
     };
-    // A name really can be in both folders, and then the exclusion wins: it is the
-    // deliberate act of the two, and the file left in `final/` is the one that did not
-    // move. The precedence [`Dirs::answers`] spells, repeated here only because this
-    // is the listing a reconciliation works from.
+    // Match `Dirs::answers`: exclusion wins a duplicate basename.
     let keep = standing
       .get(&name)
       .is_none_or(|(seen, _)| *seen != Folder::Exclude);
@@ -556,19 +399,12 @@ pub(crate) fn claimed(
 }
 
 impl Claimed {
-  /// Settle the two against each other, with the packets the caller managed to read.
+  /// Reconcile rows and standing files using whichever packets were read.
   ///
-  /// A file missing from `packets` was not opened, and nothing is said about it: the
-  /// cheap pass reads the packets of the names no row claims and no more, so a run
-  /// that bought one read per gesture does not report on the thirty thousand files it
-  /// did not open. `rebuild` hands this every packet in the library, which it is
-  /// reading anyway to write rows from, and gets the whole list — including the
-  /// [`Finding::Disagrees`] a cheap pass cannot see.
+  /// Unread or unopened files are not treated as provenance disagreements.
   fn settle(self, packets: &Packets) -> Recon {
     let mut recon = Recon::default();
-    // A row that claims a folder and cannot find its file under the name it claims may
-    // still find it by content, below. Keyed by the bytes its own row says they are,
-    // and a row with no hash has nothing a packet could answer to.
+    // Index rows owed an output by content hash for renamed-file recovery.
     let mut owes: HashMap<String, Vec<&Record>> = HashMap::new();
     for r in &self.rows {
       let Some(out) = r.out_path.as_deref() else {
@@ -579,12 +415,9 @@ impl Claimed {
       match standing {
         Some((folder, path)) => {
           let out_path = path.to_string_lossy().into_owned();
-          // Only a folder's row has a folder-decided state, so only one can be out of
-          // step with where its file is standing.
+          // Only folder-backed statuses can disagree with the output folder.
           let Some(row_folder) = Folder::of_status(r.status) else {
-            // A failed rerun keeps both the JPEG an earlier success placed and the
-            // row's claim to it, so the file sits in a folder its row no longer names.
-            // Said out loud, and settled by nothing here: [`Finding::Unfiled`].
+            // Failed rows retain earlier outputs and report them as unfiled.
             if r.status == Status::Error {
               recon.findings.push(Finding::Unfiled {
                 src: r.src_path.clone(),
@@ -593,18 +426,11 @@ impl Claimed {
             }
             continue;
           };
-          // A folder says something the manifest does not already know only when the
-          // file is not where the row says it is. Comparing the *derived* decision as
-          // well — the rule this used to settle on — re-opens a photo that never
-          // moved: a decision the folder would re-derive differently is a `move`, the
-          // move rewrites the row, and an overwritten decision is a record of a
-          // gesture nobody made. It cost the whole review pile a model call every run,
-          // until there was no pile left to re-ask. What a folder can say is where the
-          // file is.
+          // Folder location, not a re-derived decision, determines a move.
           if *folder != row_folder || out != out_path {
             recon.moved(r, &out_path, *folder);
           }
-          // The claim a name cannot make, when the caller paid for it.
+          // Compare embedded claims when this packet was read.
           match packets.said(path) {
             Some((_, Reading::Provenanced(prov))) => {
               recon.compare(path, r, prov);
@@ -612,8 +438,6 @@ impl Claimed {
             Some((_, reading)) => {
               recon.unread(path, reading);
             }
-            // Not opened, so nothing is known: the cheap pass has no opinion about a
-            // file it did not read, and never pretends one.
             None => {}
           }
         }
@@ -646,16 +470,8 @@ impl Claimed {
           continue;
         }
       };
-      // The row that is owed a file and whose bytes these are. A cluster shares one
-      // sha across its keeper and the copies folded into it, which is why only the
-      // rows that *owe* are candidates: a photo copied into `exclude/` beside its own
-      // keeper is a copy and not a move, and the row that still has its file
-      // elsewhere is not this file's row.
-      //
-      // Two owing rows can share one sha — the two frames of a burst whose keeper has
-      // gone — and then one standing file cannot say which it came off. Taking the
-      // last in source order is arbitrary and honest: the other keeps its `missing`
-      // finding, so the ambiguity is reported rather than resolved into silence.
+      // Match by packet hash only among rows still owed outputs. If several rows
+      // share a hash, pop one deterministically and leave the others missing.
       let owed = prov
         .sha256
         .as_deref()
@@ -664,11 +480,7 @@ impl Claimed {
       match owed {
         Some(r) => {
           recon.moved(r, &path.to_string_lossy(), *folder);
-          // The read was bought to find this row; ask it the same questions the
-          // name-matched files get answer. A packet's `sha=` is what identified it,
-          // so `sha` cannot disagree here — but `phash=` and where the file says it
-          // came from are still open claims, and this is the file a file manager
-          // renamed out from under its row.
+          // Also compare the remaining embedded claims for renamed files.
           recon.compare(path, r, prov);
         }
         None => {
@@ -693,42 +505,19 @@ impl Claimed {
   }
 }
 
-/// The basename of a path, as the folders spell a name.
-///
-/// Lossy on purpose: a file manager can drop a name in here this build cannot decode,
-/// and that photo is still one the folders hold — one to report, not one to walk past.
-/// Decoding strictly made such a file neither standing nor unclaimed, which is to say
-/// invisible.
+/// Return a lossy basename so non-UTF-8 output names remain visible to reconciliation.
 fn basename(path: &Path) -> Option<String> {
   path.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
-/// Which of a file's claims about its source the row does not agree with.
+/// Return row/packet fields that disagree; missing claims are not contradictions.
 ///
-/// A disagreement needs two claims, so a field present on one side only is never
-/// one: an undersized photo carries no `phash` on either side, a file written in
-/// `none` mode says nothing about where it came from, and a row whose `format` this
-/// build cannot read has a packet full of hashes and no hashes on the row to compare
-/// them with. Reading an absent column as a contradiction is how a sweep ends up
-/// reporting ten thousand keepers as swapped out from under their rows, which is the
-/// one finding this command must never manufacture: it is what teaches an operator to
-/// ignore the report.
-///
-/// The answer is a list of column names and not a type, because nothing routes on it:
-/// it is printed, and it is the same spelling `exiftool -UserComment` and `sqlite3`
-/// show the operator, which is where they go next.
-///
-/// The source claim is made only about a file that makes one: a packet in the `none`
-/// form says nothing about where its photo came from, so there is nothing here to
-/// disagree with, and reading an absent identity as a contradiction would report every
-/// photo in a published library as swapped.
+/// Pending source rows and packets without an identity form are exempt from source comparison.
 fn disagrees(
   prov: &provenance::Provenance,
   row: &Record,
 ) -> Vec<&'static str> {
   let mut claims = Vec::new();
-  // Both spellings come out of the same `hex` helper, so this is a string
-  // comparison — between two claims, or nothing at all.
   for (column, in_row, in_file) in [
     ("sha", row.sha256.as_deref(), prov.sha256.as_deref()),
     ("phash", row.phash.as_deref(), prov.phash.as_deref()),
@@ -741,17 +530,7 @@ fn disagrees(
       claims.push(column);
     }
   }
-  // Which form a file is written in is told by the keys inside it and never by
-  // config, so the row is rendered into *the file's* form rather than the file
-  // being read as though it agreed with whatever `[output] identity` says today.
-  // The one function that knows how that form is spelled is what renders it.
-  //
-  // A row keyed by a `provenance::pending` placeholder is exempt, and it is the same
-  // exemption one level up: such a row is a keeper `rebuild` wrote for a file whose
-  // packet names no source, and it says so in its own key. Rendering a placeholder
-  // through `src=` would report every one of them as a swapped file, which is the
-  // noise that teaches an operator to skip the report — and the placeholder is not
-  // wrong, it is waiting for the run that meets the source by content hash.
+  // Render the row in the packet's identity form; never compare an absent identity.
   if provenance::is_pending(&row.src_path) {
     return claims;
   }
@@ -764,9 +543,7 @@ fn disagrees(
   claims
 }
 
-/// A hex field in a packet against the one the row holds — `sha=` or `phash=`, both
-/// lowercase out of the same `hex` helper. The tolerance is for the packet somebody
-/// re-wrote with another tool.
+/// Compare hexadecimal packet and row values case-insensitively.
 fn same_hex(in_row: &str, in_file: &str) -> bool {
   in_row.eq_ignore_ascii_case(in_file)
 }
@@ -779,46 +556,20 @@ pub struct Report {
   /// Rows written from a JPEG in `final/`.
   pub keepers: usize,
   pub excluded: usize,
-  /// Rows written out of the `dup=` lines of other files: the photos with no JPEG of
-  /// their own, remembered by the keeper that stands in for them.
+  /// Duplicate rows restored from keepers' `dup=` lists.
   pub duplicates: usize,
-  /// Rows *written* under a [`provenance`] placeholder because their files could not
-  /// name a source: the `none` form, which says nothing about where a photo came from,
-  /// so its rows are keyed by content hash until an ingest meets the sources again.
-  ///
-  /// This is a property of the form and not of what happens to be mounted — which is
-  /// what step 6 changed. Before it, a `name` library's keys moved between a rebuild
-  /// with the sources mounted and one without, and this count was how the report said
-  /// which of the two had run. Now it says only how much of the library is keyed by
-  /// content, and a `plain` library reports 0 whatever the machine has plugged in.
-  ///
-  /// How much, and not merely how many keepers: it is read back off the finished
-  /// database, so the duplicate rows a keeper's list accounts for are in it too. A
-  /// `--dry-run` reports 0 because it writes no rows at all, the same reason its
-  /// duplicate count prints a dash rather than a number.
+  /// Rows keyed by content hash because their packets have no source identity.
   pub unnamed: usize,
   /// Files whose packet agreed with the row claiming them.
   pub agreed: usize,
-  /// Where the database this rebuild replaced was moved to. `None` for a report that
-  /// wrote nothing.
+  /// Location of the preserved pre-rebuild database, if any.
   pub preserved: Option<PathBuf>,
-  /// Whether this report describes a pass that wrote nothing, which is what decides
-  /// whether the remedies say *run rebuild* or *run it again*.
+  /// Whether this report came from a pass that wrote nothing.
   pub dry_run: bool,
 }
 
 impl Report {
-  /// The line the command prints: one shape for one library, so two rebuilds can be
-  /// diffed by eye and `0 unstamped` reads as a claim rather than a default.
-  ///
-  /// No failure count, because a rebuild cannot have one: the two folders are the
-  /// only thing it reads, and a failure owns no file. What it says is what the library
-  /// holds and what the read left the operator to fix.
-  ///
-  /// The one number a `--dry-run` cannot claim is the duplicate count: duplicates are
-  /// rows, and a pass that writes no rows only ever sees them listed inside other
-  /// files. It prints a dash rather than the zero that would read, by this line's own
-  /// rule, as a measurement of an empty column.
+  /// Format rebuild totals; dry runs show duplicate count as unavailable.
   pub fn line(&self) -> String {
     let left = self.unsettled();
     let of = |kind: fn(&Finding) -> bool| {
@@ -841,15 +592,7 @@ impl Report {
     )
   }
 
-  /// What this pass found and did not settle.
-  ///
-  /// A report that wrote nothing has settled nothing, so it is the whole list. A
-  /// rebuild writes the rows the folders imply, which reaches every finding except the
-  /// ones that need a hand: a file that disagrees about its own source, a file with no
-  /// packet, a file that would not open. An orphan is settled by that write, which is
-  /// what a lost manifest is — every file in the library is an orphan to a manifest
-  /// that has never seen it, and a recovery that reported each one as a finding would
-  /// print thirty thousand lines to say it had done its job.
+  /// Return findings left after this pass; dry runs leave every finding unsettled.
   fn unsettled(&self) -> Vec<&Finding> {
     self
       .findings
@@ -858,16 +601,12 @@ impl Report {
       .collect()
   }
 
-  /// Whether the library is now what the folders say. What `--dry-run` answers with an
-  /// exit code, and what a rebuild answers with one too: a nightly run that fixed three
-  /// moves and found one packet that contradicts its row is a run worth alerting on.
+  /// Whether no findings remain unresolved.
   pub fn is_settled(&self) -> bool {
     self.unsettled().is_empty()
   }
 
-  /// The unsettled findings as lines, capped the way `stats` caps its failures: a
-  /// `--dry-run` over a library whose manifest has just been lost has one finding per
-  /// photo in it, and a list that hides the top of itself is a list nobody reads.
+  /// Format up to 20 unresolved findings, followed by the remaining count.
   pub fn unresolved(&self) -> Vec<String> {
     const SHOWN: usize = 20;
     let lines: Vec<String> =
@@ -884,8 +623,7 @@ impl Report {
     shown
   }
 
-  /// What the pass could not do, printed apart from the line above because neither
-  /// half is a failure and both are a to-do with a named remedy.
+  /// Return follow-up actions for unresolved findings and preserved state.
   pub fn pending(&self) -> Vec<String> {
     let mut parts = Vec::new();
     if self.unnamed > 0 {
@@ -902,12 +640,6 @@ impl Report {
         aside.display()
       ));
     }
-    // The remedies, spelled by what was found rather than by whoever is printing. A
-    // write fixes what the *folders* disagree about and nothing the *files* do, so the
-    // two halves name different commands and printing both for one finding would send
-    // the operator to the wrong one. Note that the first is a `--dry-run` line in
-    // practice: a rebuild has already applied everything it can reach, so the only
-    // findings still in front of it are the second kind.
     let left = self.unsettled();
     if left.iter().any(|f| !f.needs_a_hand()) {
       parts.push(
@@ -926,9 +658,6 @@ impl Report {
       );
     }
     if left.iter().any(|f| matches!(f, Finding::UnreadRow { .. })) {
-      // The vocabulary spelled by the type rather than here: this is the same list a
-      // row is parsed against, and a remedy naming statuses this build does not have
-      // would send a reader off to fix the wrong thing.
       let known = Status::ALL
         .iter()
         .map(|s| format!("'{}'", s.as_str()))
@@ -944,9 +673,7 @@ impl Report {
     parts
   }
 
-  /// The number that says the sweep read the library rather than skipping past it: 0
-  /// agreed out of a 33000-photo folder is its own finding. Apart because it is not a
-  /// finding — it is the evidence that the findings are complete.
+  /// Report how many claimed packets agreed with their rows.
   pub fn agreed_line(&self) -> Option<String> {
     (self.agreed > 0).then(|| {
       format!("{} files' provenance agrees with its row", self.agreed)
@@ -954,71 +681,21 @@ impl Report {
   }
 }
 
-/// Rebuild the manifest from the files inside the two output folders, or report what
-/// they say and write nothing.
+/// Rebuild the manifest from output folders and their embedded packets.
 ///
-/// `opts.at` re-roots the library at a folder holding `final/` and `exclude/` — a
-/// restored backup, a drive mounted somewhere else — instead of the configured paths.
-/// `opts.dry_run` is the old `check`: the same read, the same report, no database
-/// written.
-///
-/// There are no other arguments, and that is the claim this command exists to make.
-/// Step 6 deleted the one value a recovery needed handed to it, so a `rebuild` run
-/// against a machine that has never seen this library, with the sources unmounted and
-/// the manifest gone, does the whole job.
-///
-/// The two folders are the whole input. Nothing beside them is read — not the
-/// sources, not a record file, not a second database — because nothing beside them is
-/// left to read: every exclusion has a JPEG, every duplicate rides on its keeper's
-/// list, and a failure wrote no file and so is not a decision a recovery could make —
-/// the next ingest re-attempts it, which is the retry rather than a gap.
-///
-/// The old database is renamed aside rather than deleted, and only after the new one
-/// has been written whole: this is the tool reached for when a manifest has gone wrong,
-/// so the one failure it is not allowed to have is destroying the thing it is
-/// rebuilding from.
-///
-/// The two `meta` values go with the old database, because a new one has no rows: the
-/// criteria the library was last read under, and the prompt its captions were written
-/// under. Neither is recovered, and neither wants to be. The next `ingest` finds no
-/// criteria on record and takes the one path that cannot wrong a library — record the
-/// current ones, move nothing — which is correct here rather than a gap, because a
-/// rebuilt row's `decision` is what its folder said and a recovery has no business
-/// second-guessing that. Captions come back out of the JPEGs, so a missing prompt is
-/// read as "nothing on record to have moved" rather than as a reason to pay for thirty
-/// thousand generations.
-///
-/// `writer` is `[describe].url`, and it is only reached with `[occasions].name` on: a
-/// rebuilt library names its own occasions out of the categories and captions that came
-/// back with the rows, which is what makes a lost database cost a read pass rather than
-/// two things. `None` is normal — the key is off by default — and a write with the key
-/// on and no writer is refused below rather than left as a silently unnamed library.
+/// Folders determine status and decisions; packets supply the remaining metadata and
+/// source files are not read. Dry runs write nothing. A successful write replaces the
+/// database only after the fresh one is complete and preserves the old one aside.
+/// Occasion naming uses `writer` when `[occasions].name` is enabled.
 pub fn run(
   cfg: &Config,
   state_path: &Path,
   opts: Options<'_>,
   writer: Option<&dyn Writer>,
 ) -> Result<Report> {
-  // Checked here as well as in `ingest`, because this is the other command that
-  // *writes*, and the two read the same keys to mean the same things: `row` turns a
-  // packet's probabilities into a `decision` through `[model]`, `floor_note` re-says
-  // the size rule through `[output]`, and the refresh at the end regroups occasions
-  // through `[occasions]`. A recovery is the last place to discover a typo, because
-  // its output is the library the next run trusts: an out-of-range `review_lo` makes
-  // every rebuilt exclusion come back `decision = keep`, which is the one state the
-  // reclassification guard protects, so a bad number stops being visible and starts
-  // being load-bearing. `occasions --refresh` has refused these numbers for the same
-  // reason since it was a listing; a rebuild that names occasions can spend a
-  // generation per photo on one, so the same refusal belongs here.
-  //
-  // Before the folders are resolved and before any packet is read: this command is
-  // reached for when something has already gone wrong, and the last thing it should
-  // do is discover a config problem four hundred occasions into naming.
+  // Validate before reading packets or spending generation requests.
   cfg.validate()?;
-  // Refused before a packet is read, because this command is what an operator runs
-  // when something has already gone wrong, and a recovery that got three quarters of
-  // the way through a library before discovering it had nobody to ask for the labels
-  // would be a recovery they have to trust twice.
+  // Require a writer before a naming rebuild starts.
   if cfg.occasions.name && !opts.dry_run && writer.is_none() {
     bail!(
       "[occasions].name is on, so a rebuild names the occasions it writes, and \
@@ -1029,10 +706,7 @@ pub fn run(
     Some(root) => Dirs::from_root(root, cfg),
     None => Dirs::resolve(cfg)?,
   };
-  // A database that is not there is not a thing to disagree with: this is the library
-  // being written for the first time. And `Manifest::open` *creates* one, so a pass
-  // that only reports must not open it — a `--dry-run` that left a database behind on
-  // the way out is a report that changed the library it was reporting on.
+  // Open an existing manifest for reconciliation without creating one for a dry run.
   let prior = state_path
     .exists()
     .then(|| Manifest::open(state_path))
@@ -1049,10 +723,7 @@ pub fn run(
     return Ok(Report {
       findings: recon.findings,
       agreed: recon.agreed,
-      // The counts of what the folders hold, which is what a rebuild would have
-      // written: the fresh manifest is a pure function of the two folders, and this
-      // pass has already read them. `duplicates` is the one number that is a write's
-      // own, and a dry run says so rather than printing a zero.
+      // Count folder contents; duplicate rows require an actual write.
       keepers: in_folder(Folder::Final),
       excluded: in_folder(Folder::Exclude),
       dry_run: true,
@@ -1075,26 +746,15 @@ pub fn run(
     );
   }
 
-  // Nothing else is read. Step 2 put an answer inside every file that has one, so
-  // the two folders are the whole library: an exclusion is a JPEG in `exclude/`, a
-  // duplicate is a name on its keeper's list, and a failure wrote no file and so is
-  // not a decision anything can recover — the next ingest re-attempts it, which is
-  // the retry rather than a gap.
   let fresh = state_path.with_extension("sqlite3.rebuilding");
-  // A killed rebuild leaves `.rebuilding` behind; the next one starts over rather than
-  // appending to a half-written database. The write-ahead log goes with it — the
-  // manifest is opened in WAL mode, so a stale `-wal` beside a brand-new database is a
-  // log describing a file it no longer belongs to, and the next rebuild should not have
-  // to out-argue one.
+  // Discard stale temporary database files before starting the fresh manifest.
   for suffix in ["", "-wal", "-shm"] {
     let _ = std::fs::remove_file(with_suffix(&fresh, suffix));
   }
   let manifest = Manifest::open(&fresh)?;
 
   let mut report = Report::default();
-  // Every source this rebuild has written a row for, which is also the answer to
-  // "did a JPEG already speak for this photo" — the check that keeps a keeper's own
-  // file and a `dup=` line naming the same source from writing two rows.
+  // Track sources already written so keepers and duplicate lists cannot duplicate rows.
   let mut written: HashSet<String> = HashSet::new();
 
   for found in &found {
@@ -1108,14 +768,7 @@ pub fn run(
       );
       continue;
     }
-    // Counted *after* the insert, as `duplicates` is below: the report prints what
-    // the rebuilt library carries, not what the files were handed. A photo refused a
-    // row is reported where it was refused, and the keepers and excluded counts
-    // follow this rule by being taken off the folder a written row came from.
     let record = row(found, &src, cfg);
-    // Counted off the folder rather than the status it was turned into: the two
-    // are the same fact, and the two folders are the whole list, so there is no
-    // leftover case to guess an answer for.
     match found.folder {
       Folder::Final => report.keepers += 1,
       Folder::Exclude => report.excluded += 1,
@@ -1125,30 +778,15 @@ pub fn run(
       stamp_duplicates(&manifest, found.prov, &src, &mut written)?;
   }
 
-  // Read back off the database rather than added up as the two writers went: a
-  // placeholder key is a fact about a *row*, and both of them make rows — the
-  // keeper loop and the duplicate pass — so counting it in either one is a count of
-  // part of the library. This is also why a `--dry-run` reports 0 for it, as it does
-  // for `duplicates`: it writes no rows, so no row is waiting on anything.
+  // Count pending source keys across both keeper and duplicate row writes.
   report.unnamed = manifest.pending_sources()?;
 
-  // Occasions are derived from `taken_at`, which every stamped file carries, so a
-  // rebuilt library groups itself without waiting for some later ingest to notice.
+  // Regroup occasions from packet capture times.
   occasion::refresh(&manifest, &cfg.occasions)?;
-  // …and names itself, from the categories and captions that came back with the rows.
-  // This is the half that makes a lost database cost a read pass rather than a loss:
-  // the labels used to be the one thing in the manifest nothing could recompute, and
-  // they are now derived out of the same JPEGs the rows were written from, so a
-  // recovery ends with a library that reads like the one that went away.
-  //
-  // Before the database is swapped in, so the names are part of what a rebuild
-  // writes rather than a second pass somebody owes it — and a rebuild that could not
-  // reach the model fails here, with the old manifest still in place, rather than
-  // leaving the new one unnamed and nobody the wiser.
+  // Name occasions before replacing the old manifest so naming failures preserve it.
   if cfg.occasions.name {
     let pass = occasion::name(
       &manifest,
-      // Checked at the top of this function: a write that means to name has a writer.
       writer.expect("checked above"),
       cfg.model.category_min,
     )?;
@@ -1158,24 +796,14 @@ pub fn run(
   }
   drop(manifest);
 
-  // The findings the write settled, and the ones it did not: a fresh manifest is
-  // written from the files, so a row that disagreed with its folder is now a row that
-  // does not — but a packet that contradicts itself, or a file that would not open, is
-  // still standing there with the same story.
+  // Carry forward findings that the fresh rows did not resolve.
   report.findings = recon.findings;
   report.agreed = recon.agreed;
   report.preserved = swap(state_path, &fresh)?;
   Ok(report)
 }
 
-/// Write one rebuilt row, plus the caption by the statement that owns the column.
-///
-/// `upsert` deliberately leaves `alt` out of its `SET` list, because a re-encode must
-/// not throw away a caption. That rule is written for the ingest, and it means a
-/// rebuild — the one caller holding the caption in its hand, out of the file, with no
-/// database left to read it from — has to put it in here. `landmark` stays NULL: it is
-/// a small model's guess about a place, it is not in a JPEG, and inventing one is not
-/// what a recovery is for.
+/// Write a rebuilt row and restore its alt text without inventing a landmark.
 fn write_row(manifest: &Manifest, record: &Record) -> Result<()> {
   manifest.upsert(record)?;
   if let Some(alt) = record.alt.clone() {
@@ -1184,24 +812,8 @@ fn write_row(manifest: &Manifest, record: &Record) -> Result<()> {
   Ok(())
 }
 
-/// The row one stamped JPEG describes.
-///
-/// The folder is the record: `final/` holds photos still in the library,
-/// `exclude/` holds photos out of it. That mapping is the one [`Folder::decision`]
-/// gives a folder sweep, so a rebuild and a run cannot disagree about what a folder
-/// means — and neither can the folder and the packet, because the answers inside the
-/// file never overrule the folder a person has just rearranged.
-///
-/// What is *not* a parameter anywhere, in either reader: deriving the decision from
-/// the answers instead of from the folder. That is not a cosmetic difference — it
-/// rewrites every hand overrule in a library back into the model's own opinion: a
-/// receipt somebody rescued into `final/` comes back as a keeper the model wanted
-/// excluded, which is (i) exactly the disagreement the reclassification pass is built
-/// to tell apart — see [`crate::pipeline`], whose guard reads the folder against the
-/// criteria recorded when it was filled, (ii) the difference between `exclude(blur)`
-/// and `keep` in the row's `decision` column, and (iii) a keeper that drops out of the
-/// caption queue, whose `alt` is then sitting on a row nothing describes any more. A
-/// recovery is not allowed to edit the decisions it was sent to preserve.
+/// Build a row from one stamped JPEG, using its folder rather than re-derived answers
+/// to determine status and decision so hand-made placements survive recovery.
 fn row(found: &Found<'_>, src: &str, cfg: &Config) -> Record {
   let prov = found.prov;
   let said = prov
@@ -1212,18 +824,11 @@ fn row(found: &Found<'_>, src: &str, cfg: &Config) -> Record {
   let decision = found
     .folder
     .decision(said.map(|decision| decision.as_str()));
-  // A rule's text belongs in `error` exactly when nothing else on the row explains
-  // it. Writing a reason beside a `decision` the column is already going to spell
-  // would be the same sentence twice, and the second copy is the one a later reader
-  // would start distrusting.
+  // Reserve `error` for exclusions a decision does not already explain.
   let explained = decision.is_some();
   Record {
     src_path: src.to_string(),
-    // From the packet, not from the JPEG: the row's cache key is about the *source*,
-    // and these are the two numbers v3 step 1 wrote into the file so that a rebuild —
-    // which reads no source tree at all — would still produce rows the next run
-    // agrees with. Zero would make every file in the library look changed, and re-pay
-    // a hashing pass for the privilege.
+    // Preserve source cache keys from the packet for future change detection.
     size: prov.size.unwrap_or(0),
     mtime_ns: prov.mtime_ns.unwrap_or(0),
     sha256: prov.sha256.clone(),
@@ -1244,31 +849,9 @@ fn row(found: &Found<'_>, src: &str, cfg: &Config) -> Record {
   }
 }
 
-/// Why the size floor put this photo out, re-said from the pixels in its packet.
+/// Explain a size-floor exclusion from original dimensions in the packet.
 ///
-/// [`crate::config::Output::floor_note`] is the one owner of the test and the
-/// sentence; this is the second caller, and the reason the pair `w=`/`h=` is in the
-/// packet at all. `[output].long_side` has already shrunk the picture by the time it
-/// is on disk, so the file standing in `exclude/` is the wrong thing to measure — a
-/// 2048px keeper that came off a 600×800 original would come back calling itself big.
-///
-/// **It speaks on one row only, and only because nothing else can.** `explained` in
-/// [`row`] is `decision.is_some()`, and a `decision` already names who acted, so a
-/// hand veto and an `exclude(blur)` are never overwritten by a rule's text. What that
-/// leans on is a rule about the write side: *the size floor is the only thing that
-/// puts a photo in `exclude/` without asking it anything* — no answers, no word. A
-/// second rule that did the same would arrive here as a row with no `answers` and get
-/// called a thumbnail.
-///
-/// **The floor is the one this run is configured with, not the one that spoke.** The
-/// packet holds the measurement and not the verdict, so this says what *today's*
-/// `min_long_side` makes of those pixels: lower or switch off the floor between a run
-/// and a recovery and a genuine floor exclusion comes back with no reason; raise it
-/// and a row the run left reasonless can gain one. Either way the sentence is true of
-/// the library as configured — but it is the one place a recovery consults config
-/// about a photo instead of reading it. Checking the measurement against the floor is
-/// also what stops a photo whose `ans=` was dropped for length from being called a
-/// thumbnail it never was, and that is the failure worth paying the first two for.
+/// Uses the current floor and is called only when no decision already explains the row.
 fn floor_note(
   prov: &provenance::Provenance,
   cfg: &Config,
@@ -1278,31 +861,10 @@ fn floor_note(
   cfg.output.floor_note(w, h)
 }
 
-/// The rows for the sources this keeper says it stands in for.
+/// Restore duplicate rows from a keeper's embedded `dup` list.
 ///
-/// Without this pass a rebuild would lose every duplicate in the library — ten to
-/// thirty percent of it — and losing them is not merely a smaller count: the next
-/// ingest would re-meet those sources, find nothing answering to their hashes, and
-/// re-encode copies of photos that are already in the folders. Step 4 wrote the list
-/// into the JPEG so that this function could exist, and this is what it is for.
-///
-/// **An exact copy is the one thing `none` cannot read back, and that is the mode's
-/// cost rather than a bug here.** A duplicate's name in that form is its content hash,
-/// which for an exact copy *is* the keeper's hash — that is what "exact" means — so the
-/// name and the keeper collide on one placeholder key and the copy gets no row. Nothing
-/// is invented to break the tie, because two photos that differ only in where they came
-/// from cannot be told apart by a library that refused to record where they came from.
-/// The collision is quiet: this is the ordinary "already a row" branch, not the
-/// two-keepers warning, which is about one photo claiming a row twice and would print a
-/// line for every copy in a published library if it fired here.
-///
-/// A *near* copy is not caught by this and does come back. Its own hash is its own, and
-/// its `d=<hamming>` is written ahead of the identity in every form, so a `none` keeper
-/// still names it well enough to key a row by content. So a `none` rebuild loses the
-/// exact half of a library's duplicates and keeps the near half — which is worth stating
-/// precisely because the count is the mode's advertised price, and `0` would be a
-/// cheaper story than the true one. The next ingest re-meets what was lost and re-files
-/// it by hash, which is the cheap half of the work.
+/// With `identity = "none"`, exact copies can share the keeper's content key and be
+/// skipped; near copies retain their own hash and distance.
 fn stamp_duplicates(
   manifest: &Manifest,
   prov: &provenance::Provenance,
@@ -1312,27 +874,19 @@ fn stamp_duplicates(
   let mut n = 0;
   for line in &prov.dup {
     let Some(named) = cluster::parse_name(line) else {
-      // The `+N more` marker, which is a counted gap rather than a source. An
-      // unlisted photo looks new, gets read, and is caught by its perceptual hash:
-      // there is nothing to write and nothing to guess at.
+      // Ignore truncated duplicate-list markers.
       continue;
     };
     let Some(src) = named.identity.row_key(Some(&named.sha)) else {
-      // A name with no identity and no sha is not a name. The writer cannot make
-      // one; a hand-edited packet might.
       continue;
     };
     if !written.insert(src.clone()) {
-      // Already a row — including the case of a duplicate whose own keeper JPEG
-      // survived alongside this one, which is a cluster with two keepers.
       continue;
     }
     manifest.upsert(&Record {
       src_path: src,
       sha256: Some(named.sha),
-      // `d=` is what tells the two kinds apart and the only place the distance
-      // survives, so a library deduped under `near = "keep"` keeps saying which
-      // copies were near rather than exact.
+      // Preserve near-duplicate distance from `d=`.
       status: if named.dist.is_some() {
         Status::DupNear
       } else {
@@ -1347,25 +901,13 @@ fn stamp_duplicates(
   Ok(n)
 }
 
-/// The key the row for one packet is written under.
-///
-/// `row_key` is the resolution, and it lives with the identities it reads: a `plain`
-/// packet's answer is the path in it, and a `none` packet's is a key that admits it
-/// holds none. The only thing left to decide here is the last resort for the one
-/// packet with neither a path nor a content hash: `#out=<file>`, the JPEG itself,
-/// which at least keeps two such photos apart.
-///
-/// A key and nothing else — not a key plus a flag saying whether the key resolved.
-/// "Is this row waiting for a source" is one `starts_with` on the answer
-/// ([`provenance::is_pending`]), and the report asks it of the finished database at
-/// once rather than collecting it from the two passes that write rows.
+/// Resolve a packet's row key, falling back to a pending output key when neither a
+/// source path nor content hash is available.
 fn source_of(prov: &provenance::Provenance, out: &Path) -> String {
   prov
     .identity
     .row_key(prov.sha256.as_deref())
     .unwrap_or_else(|| {
-      // A file that names no path and no content hash: the last thing that can make
-      // a row unique is the JPEG it came from.
       let name = out
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1374,13 +916,7 @@ fn source_of(prov: &provenance::Provenance, out: &Path) -> String {
     })
 }
 
-/// Move the database this rebuild replaces aside, and put the new one in its place.
-///
-/// Both renames happen after the new database is written and closed, so the failure
-/// this is designed against — a rebuild that dies halfway — leaves the old manifest
-/// exactly where it was plus a `.rebuilding` file to delete. The `-wal` and `-shm`
-/// sidecars go with the database they belong to; a stray write-ahead log beside a file
-/// it no longer describes is the sort of thing that makes a recovery look cursed.
+/// Preserve the old database and sidecars, then install the fresh manifest.
 fn swap(state_path: &Path, fresh: &Path) -> Result<Option<PathBuf>> {
   if !state_path.exists() {
     std::fs::rename(fresh, state_path).with_context(|| {
@@ -2209,13 +1745,7 @@ mod tests {
     }
   }
 
-  /// `[occasions].name` on means a rebuild names the occasions it writes, so it needs
-  /// somebody to ask. Refused at the top, before a packet is read: this is the
-  /// command an operator reaches for when something has already gone wrong, and a  /// recovery that got four hundred occasions into a new database before discovering it
-  /// had nobody to ask is one they would have to trust twice.
-  ///
-  /// A `--dry-run` with the same config is not refused: it writes no rows, so it has
-  /// no occasions to name and nothing to require.
+  /// Require a writer for a naming rebuild; dry runs do not require one.
   #[test]
   fn a_rebuild_that_means_to_name_refuses_without_a_writer() {
     let fx = Fixture::new("naming-no-writer");

@@ -1,17 +1,6 @@
-//! Occasions: the runs of photos that came off one camera in one afternoon.
+//! Derive photo occasions and their labels from capture times and captions.
 //!
-//! Derived from `taken_at`, never asked: the pass rewrites `occasion_id` from
-//! scratch every run, so nothing goes stale. An occasion is metadata on a row that
-//! is already placed — no photo changes folder or decision because of what it
-//! landed next to.
-//!
-//! Its label is derived too, out of the categories and captions the occasion's own
-//! photos already carry, which is what lets a lost database lose the names with it:
-//! [`name`] fills in whatever is missing at the end of a run and asks about nothing
-//! that already has a label.
-//!
-//! Why the `occasion` question cannot answer any of this:
-//! [docs/internals.md](../docs/internals.md#occasion).
+//! See [the occasion notes](../docs/internals.md#occasion).
 
 use crate::config::Occasions;
 use crate::describe;
@@ -23,24 +12,16 @@ use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::time::Instant;
 
-/// One placed photo as the grouper sees it. Everything is read off the row —
-/// including which clock the timestamp came from, so no column has to record it.
-///
-/// Borrows rather than owns: a refresh touches every placed row, and a path
-/// copied into the points, again into its occasion, and a third time into the
-/// change list is what turns a few tens of megabytes into a few hundred.
+/// One placed photo used for occasion grouping.
 struct Point<'a> {
   src_path: &'a str,
-  /// As the manifest stores it, and as the JPEG in `final/` was named from it.
+  /// Stored capture timestamp.
   taken_at: &'a str,
-  /// `taken_at` read as if it were UTC. `None` when it will not parse.
+  /// Capture timestamp read as UTC, if parseable.
   raw: Option<i64>,
-  /// The source file's mtime, UTC by construction: the other half of what
-  /// [`naming::offset`] measures and the whole position of a photo with no EXIF.
+  /// Source mtime for photos without EXIF.
   mtime_ns: i64,
-  /// True when `taken_at` is exactly what the mtime fallback would have written.
-  /// That equality is how a row admits it has no EXIF — and so how the library's
-  /// offset can be measured against rows that do.
+  /// Whether the stored timestamp equals the mtime fallback.
   from_mtime: bool,
 }
 
@@ -59,8 +40,7 @@ impl<'a> Point<'a> {
     }
   }
 
-  /// Where the photo sits on the one axis grouping happens on: EXIF stamps
-  /// pulled back to UTC by the library's offset, everything else already there.
+  /// Timestamp on the grouping axis after offset correction.
   fn at(&self, offset: i64) -> Option<i64> {
     if self.from_mtime {
       Some(self.mtime_ns.div_euclid(naming::NANOS))
@@ -70,13 +50,7 @@ impl<'a> Point<'a> {
   }
 }
 
-/// Split into occasions: photos no further apart than `gap_hours`, in runs of at
-/// least `min_photos`.
-///
-/// Returns `(id, src_paths)` sorted by id. The id is the earliest member's
-/// `taken_at`, spelled exactly as the JPEGs were named, so an occasion id and the
-/// filenames under it read the same and the id can be reproduced from the data
-/// by anyone with a shell.
+/// Group photos into time-ordered occasions.
 fn group<'a>(
   points: &[Point<'a>],
   offset: i64,
@@ -87,8 +61,7 @@ fn group<'a>(
     .iter()
     .filter_map(|p| p.at(offset).map(|t| (t, p)))
     .collect();
-  // `src_path` breaks a tie so two photos taken in the same second cannot trade
-  // places between runs and change an occasion id.
+  // Break equal timestamps deterministically.
   moments.sort_unstable_by(|a, b| {
     a.0.cmp(&b.0).then_with(|| a.1.src_path.cmp(b.1.src_path))
   });
@@ -96,8 +69,7 @@ fn group<'a>(
   let mut occasions: HashMap<&str, Vec<&str>> = HashMap::new();
   let mut run: Vec<(i64, &Point)> = Vec::new();
   for entry in moments {
-    // A gap of exactly `gap_hours` still belongs to the run; only a longer one
-    // says the afternoon ended.
+    // Only gaps greater than the limit start a new occasion.
     if !run.is_empty() && entry.0 - run[run.len() - 1].0 > gap {
       close(&run, cfg, &mut occasions);
       run.clear();
@@ -127,9 +99,7 @@ fn close<'a>(
   if run.len() < cfg.min_photos {
     return;
   }
-  // Two runs that start in the same second are the same moment however they got
-  // separated, so they share an id and merge on the way out rather than
-  // producing two occasions a `GROUP BY` cannot tell apart.
+  // Merge runs that start at the same timestamp.
   occasions
     .entry(first.taken_at)
     .or_default()
@@ -141,37 +111,22 @@ fn close<'a>(
 pub struct Refresh {
   pub occasions: usize,
   pub photos: usize,
-  /// Rows whose `occasion_id` actually changed. Zero means the library already
-  /// looked like this, which is worth knowing before a run claims to have done
-  /// something.
+  /// Rows whose occasion id changed.
   pub changed: usize,
-  /// Labels that went because the id they were stored at stopped existing: an
-  /// occasion that gains an earlier photo is the same afternoon under a new key, and
-  /// one that drops under `min_photos` is no afternoon at all.
-  ///
-  /// This is the one number on the line that can report a *loss* rather than a
-  /// change, and with `[occasions].name` off it is the only place in the tool where
-  /// a person's own typing can be destroyed — by `occasions --refresh`, which is a
-  /// listing, and which an operator reaches for to see what a new `gap_hours` would
-  /// do. So `refresh` carries it and both printers say it ([`label_note`]) rather
-  /// than leaving the rule to three paragraphs of prose.
+  /// Labels removed because their occasion id no longer exists.
   pub dropped_labels: usize,
-  /// The offset EXIF stamps were pulled back by, and how many photos agreed it
-  /// was right.
+  /// Inferred offset and agreeing photo count.
   pub offset: i64,
   pub agreed: usize,
 }
 
-/// Recompute `photos.occasion_id` from `taken_at`. One pass over the placed
-/// rows: milliseconds at library size, which is what lets it run at the end of
-/// every ingest rather than needing to be clever about what changed.
+/// Recompute occasion ids from capture timestamps.
 pub fn refresh(
   manifest: &Manifest,
   cfg: &Occasions,
 ) -> Result<Refresh> {
   let rows = manifest.occasion_rows()?;
-  // Only photos still in the library are grouped. A row that left keeps its
-  // timestamp, and a timestamp is not a reason to stay in the occasion.
+  // Group only photos still in the library.
   let points: Vec<Point<'_>> = rows
     .iter()
     .filter(|r| r.placed)
@@ -187,9 +142,7 @@ pub fn refresh(
       owner.insert(src, id);
     }
   }
-  // Write only the rows that moved. The first refresh after an upgrade is the
-  // expensive one; after that it is the new photos and whatever a hand move
-  // just joined or left.
+  // Update only changed rows.
   let mut changes: Vec<(String, Option<String>)> = Vec::new();
   for row in &rows {
     let want = owner.get(row.src_path.as_str()).copied();
@@ -209,9 +162,7 @@ pub fn refresh(
   })
 }
 
-/// How the offset reads next to a listing: the skew it corrected, or nothing
-/// when there was no skew to correct (a library that is all EXIF, or all mtime,
-/// groups the same either way and does not need to be told about it).
+/// Describe a nonzero inferred EXIF offset.
 pub fn offset_note(offset: i64, agreed: usize) -> String {
   if agreed == 0 || offset == 0 {
     return String::new();
@@ -225,16 +176,7 @@ pub fn offset_note(offset: i64, agreed: usize) -> String {
   )
 }
 
-/// How the labels a refresh dropped read next to the row count: nothing when
-/// nothing went, which is every ordinary run, and the number when something did.
-///
-/// A count on its own would be half a sentence, because whether a lost label comes
-/// back is a config key's business: `naming` is `[occasions].name`, and the two
-/// answers are different enough that printing the same clause either way would be
-/// saying *nothing happened* to someone who just lost a name for good, or *you are
-/// covered* to someone whose listing is not going to re-name anything. Note that the
-/// `true` branch does not promise this command does it — `occasions --refresh` names
-/// nothing, and only a run does.
+/// Explain labels dropped by a refresh.
 pub fn label_note(dropped: usize, naming: bool) -> String {
   if dropped == 0 {
     return String::new();
@@ -254,8 +196,7 @@ pub fn label_note(dropped: usize, naming: bool) -> String {
   )
 }
 
-/// `gap_hours` as it should be printed: `4h`, not `4h`'s floating-point
-/// trailing zero, and not `1.5h` rounded away to 1.
+/// Format hours without a trailing `.0`.
 pub fn fmt_gap(hours: f64) -> String {
   if hours.fract() == 0.0 {
     format!("{}h", hours as i64)
@@ -264,18 +205,7 @@ pub fn fmt_gap(hours: f64) -> String {
   }
 }
 
-/// Turn a `--since` value into the prefix that compares against an occasion id.
-///
-/// Ids are `YYYYMMDD-HHMMSS`, so a prefix filter does the right thing on its
-/// own: `2024` takes the year, `2024-06-15` takes from that day on. Accepted
-/// with the punctuation a human types and compared with none.
-///
-/// Cut to the day, and that is not a limitation papered over: a longer prefix
-/// would be silently wrong rather than merely ignored, because an id has a `-`
-/// in the ninth place and `-` sorts before every digit — `20240615-180000 >=
-/// 202406151430` is false for every photo ever taken, so a time of day would
-/// drop the whole day it names. An occasion is a day-scale thing; ask it for a
-/// Tuesday and it answers about that Tuesday.
+/// Convert a date prefix to an occasion-id prefix.
 pub fn since_filter(raw: &str) -> Result<String> {
   let stripped: String = raw
     .chars()
@@ -290,20 +220,11 @@ pub fn since_filter(raw: &str) -> Result<String> {
       "--since wants a date like 2024, 202406 or 2024-06-15, got {raw}"
     );
   }
-  // Slicing by byte index is safe here: everything above is ASCII digits.
+  // The filtered value is ASCII digits.
   Ok(stripped[..stripped.len().min(8)].to_string())
 }
 
-/// Turn a `--occasion` value into an occasion id.
-///
-/// Tolerant of the punctuation a human types from memory in the one case where
-/// it cannot be wrong: an occasion is an exact id, not a range, so `2024-06-15
-/// 18:00`, `20240615_180000` and `20240615-180000` are all safe to spell alike.
-/// `--since` has to *cut* its punctuation because a longer prefix sorts wrong;
-/// nothing here can sort wrong, so nothing here discards a minute.
-///
-/// Anything that is not fourteen digits comes back trimmed and unchanged, so the
-/// "no occasion" error still quotes what was typed rather than a mangling of it.
+/// Normalize an occasion id supplied by the user.
 pub fn occasion_filter(raw: &str) -> String {
   let stripped: String = raw
     .chars()
@@ -320,17 +241,7 @@ pub fn occasion_filter(raw: &str) -> String {
   raw.trim().to_string()
 }
 
-/// The prompt an occasion's label is asked for with.
-///
-/// A `const` for the same reason [`crate::describe::PROMPT`] is one: two runs over
-/// the same library have to say the same thing, and a change of wording belongs in
-/// a diff rather than in somebody's config file.
-///
-/// It asks for a note in a calendar rather than a title, and it refuses proper
-/// nouns on purpose. The model is told what the photos are of and never who was
-/// there — nothing in this tool knows that, by design — and a label that invents a
-/// name is worse than one that says `birthday, backyard`: an operator adds
-/// "Anna's" from memory, but not once the field already claims to know.
+/// Fixed prompt for deriving an occasion label.
 pub const NAME_PROMPT: &str = concat!(
   "These photos were all taken in one stretch of time. Give that stretch one \
    short label, the way someone would jot it in a calendar.\n",
@@ -342,84 +253,58 @@ pub const NAME_PROMPT: &str = concat!(
   "NAME: <the label>",
 );
 
-/// The line restated, because both refusals end the same way: a model shown only
-/// a complaint fixes the complaint and leaves the format broken.
+/// Format reminder for label refusals.
 const SHAPE: &str = concat!(
   "Reply with exactly one line and no other text:\n",
   "NAME: <at most 6 words, no full stop>",
 );
 
-/// The rule that broke, with the line restated under it. A refusal that only
-/// complains gets the complaint fixed and the format left broken.
+/// Add the expected label format to a refusal.
 fn refused(why: &str) -> String {
   format!("{why}\n{SHAPE}")
 }
 
-/// Sent back to a model whose label ran on — checked in `read_label`, because a
-/// request ceiling is a fuse on a runaway generation and cannot tell one from a
-/// model that thought at length before answering six words.
+/// Explain an overlong label.
 fn too_long() -> String {
   refused("Your label is too long.")
 }
 
-/// Sent back to a model that wrote prose, or a decline, or nothing.
+/// Refuse a response that is not a label.
 fn not_a_label() -> String {
   refused("That is not a label.")
 }
 
-/// How many of an occasion's captions go into one prompt.
-///
-/// Twelve is a few hundred words, which is a comfortable share of a small model's
-/// context — and twelve is plenty in the only way that matters: a label needs a
-/// sense of the afternoon, not the four hundredth description of the same cake.
+/// Captions included in one label prompt.
 const CAPTIONS_PER_LABEL: usize = 12;
 
-/// Ceiling on the landmark claims quoted beside them. Lower than the caption count
-/// because those are the least reliable words in the database, and a prompt that
-/// recites four of them has started to read like evidence.
+/// Landmark claims included in one label prompt.
 const LANDMARKS_PER_LABEL: usize = 4;
 
-/// Ceiling on the categories. The whole question set is small enough to name, all
-/// of them at once is a photo of everything and nothing, and the top few by
-/// count is the shape of the afternoon anyway.
+/// Categories included in one label prompt.
 const CATEGORIES_PER_LABEL: usize = 8;
 
-/// A label is a handful of words. The reply over this is refused and sent back to
-/// the model — see `read_label` and the note in `parse_label`.
+/// Maximum label length before a reply is refused.
 const MAX_LABEL_CHARS: usize = 60;
 
-/// What a naming pass did.
+/// Results of one naming pass.
 #[derive(Debug, Default)]
 pub struct Names {
   pub named: usize,
-  /// Occasions asked about that produced nothing usable. Their rows are untouched,
-  /// so the next run asks again — the same reason a failed caption is a retry
-  /// rather than a dead end.
+  /// Labels that failed and can be retried.
   pub failed: usize,
-  /// Labels made for an occasion with no captions at all, so the name is a guess off
-  /// two category names and nothing else. Counted because it predicts which labels
-  /// to distrust, and said out loud because on those occasions a thin label is the
-  /// most the library had to offer rather than the model's doing.
+  /// Labels derived without any captions.
   pub bare: usize,
-  /// The pass stopped early because nothing was working (`describe::give_up`).
+  /// Stopped after repeated endpoint failures.
   pub stopped: bool,
 }
 
 impl Names {
-  /// Whether the pass is worth a line under a run's summary.
-  ///
-  /// Naming nothing is the ordinary state of a library that has been named once,
-  /// and a line printed on every run is a line that stops being read. What is not
-  /// quiet is a pass that *failed*: a run that spent eight requests and wrote no
-  /// labels has to say so, because the alternative reading of a silent naming pass
-  /// is "there was nothing to name", which is the one thing that was not true.
+  /// Whether the pass has nothing to report.
   pub fn is_quiet(&self) -> bool {
     self.named == 0 && self.failed == 0 && !self.stopped
   }
 
-  /// The line a naming pass prints. `bare` is in it because a thin label is not
-  /// the model's fault on those occasions, and `stopped` because a pass that bailed
-  /// after eight failures wrote one name and did not cover the library.
+  /// Format the naming pass summary.
   pub fn line(&self) -> String {
     let mut parts = vec![format!("names: {} derived", self.named)];
     if self.bare > 0 {
@@ -443,20 +328,7 @@ impl Names {
   }
 }
 
-/// Walk the queue, asking `writer` for each label and storing whatever comes
-/// back.
-///
-/// Split from the transport for the reason `describe::drain` is: the interesting
-/// part here is which rows a success writes, what a failure leaves, and when the
-/// whole thing gives up — and none of that should need a server, a port, or a
-/// sandbox that allows `bind`. The brief is assembled on this side of the seam
-/// too, so what a test reads is the words the model was shown.
-///
-/// Sequential on purpose. `[describe].workers` exists because a caption backfill
-/// is tens of thousands of requests sharing one inference box; a library's
-/// occasions number in the hundreds, and one by one keeps the requests arriving in
-/// the order the queue is in and makes the giving-up rule a loop counter rather
-/// than two atomics.
+/// Ask for and store each occasion label sequentially.
 fn ask_each(
   manifest: &Manifest,
   queue: &[Occasion],
@@ -464,15 +336,12 @@ fn ask_each(
 ) -> Result<Names> {
   let mut out = Names::default();
   let total = queue.len();
-  // The line below counts two things, which is why it is not a `Beat` — but the
-  // clock it adds is spelled the way every other pass spells one.
+  // Track progress for this sequential pass.
   let started = Instant::now();
   for (n, s) in queue.iter().enumerate() {
     let n = n + 1;
     let text = manifest.occasion_text(&s.id)?;
-    // An occasion with no captions is a label guessed off two category names, which
-    // is the one to distrust — but only once there is a label to distrust, so this
-    // is remembered here and counted where the write happens.
+    // Note labels derived without captions.
     let bare = text.captions.is_empty();
     match label_of(writer, &brief(s, &text)) {
       Ok(label) => {
@@ -482,9 +351,7 @@ fn ask_each(
           out.bare += 1;
         }
       }
-      // Nothing is written, so the occasion still has no row in `occasion_names`
-      // and the next run asks it again: a failure is provisional here in the same
-      // way a failed caption is, and never a verdict about the afternoon.
+      // Failed labels remain queued for the next run.
       Err(e) => {
         eprintln!("could not name {}: {e:#}", s.id);
         out.failed += 1;
@@ -506,19 +373,12 @@ fn ask_each(
   Ok(out)
 }
 
-/// One ask, one label: the brief in, six usable words out — or a second ask that
-/// shows the model its own answer and says which rule it broke.
-///
-/// A reply that says nothing is a failure rather than an empty label, and it is
-/// one here rather than in the transport because *this* is where six words are
-/// what was asked for. A stored nothing would retire the occasion from every later
-/// pass, since having a name is what the queue asks about.
+/// Generate one occasion label.
 fn label_of(writer: &dyn Writer, brief: &str) -> Result<String> {
   ask(writer, "label", &Prompt::text(brief), read_label)
 }
 
-/// Read one reply as a label, or say which rule it broke — and that sentence is
-/// what goes back to the model with its own answer attached.
+/// Parse a label and reject invalid shape or length.
 fn read_label(reply: &str) -> Result<String, String> {
   let label = parse_label(reply).ok_or_else(not_a_label)?;
   if label.chars().count() > MAX_LABEL_CHARS {
@@ -527,24 +387,7 @@ fn read_label(reply: &str) -> Result<String, String> {
   Ok(label)
 }
 
-/// Name the occasions the library has no label for, and leave the ones it has.
-///
-/// This is `[occasions].name`, run at the end of every `ingest` and every
-/// `rebuild` that writes. It is a cache-miss handler, not a ceremony: the queue is
-/// [`Manifest::unnamed`], so an afternoon already labelled is not asked about twice,
-/// a pass interrupted by a kill resumes by itself, and a library that has been
-/// named costs one query and no requests.
-///
-/// And the same rule is the hand's protection. Nothing here overwrites a label that
-/// stands, so the one way to change an afternoon's name — a word you like better, or
-/// a regroup that produced a label nothing agrees with — is to delete the row and
-/// let the next pass answer again, or to write the word yourself and have every later
-/// pass walk past it. `upsert` leaving `alt` alone is the same shape.
-///
-/// `category_min` is the model's, not the occasions' — the same floor that decides
-/// whether a photo *has* a category is the one that decides whether an occasion's
-/// brief mentions it, so a brief and `stats` cannot disagree about what a photo was
-/// called.
+/// Name occasions that do not have labels.
 pub fn name(
   manifest: &Manifest,
   writer: &dyn Writer,
@@ -554,11 +397,7 @@ pub fn name(
   if queue.is_empty() {
     return Ok(Names::default());
   }
-  // Said up front because this is the pass that costs a generation each time, and
-  // because nobody asked for it by name this run: `[occasions].name` was already on.
-  // One occasion is not worth a line of its own — the pass prints what it did when it
-  // is done — but a library meeting itself for the first time is about to make four
-  // hundred requests, and that number wants to be on the screen before they happen.
+  // Announce the generation cost before starting.
   if queue.len() > 1 {
     println!(
       "names: {} occasions queued · one request each",
@@ -568,19 +407,7 @@ pub fn name(
   ask_each(manifest, &queue, writer)
 }
 
-/// The text a label is made of: the prompt, and what the library already
-/// knows about one occasion.
-///
-/// The order is the order of trustworthiness. Categories first, because they are
-/// always there and they say what kind of afternoon it was. Captions next, because
-/// they are what separates `people, food` from `birthday party, backyard, ~20
-/// people`. Landmarks last and named as guesses, because they are claims off the
-/// same model that wrote the captions and a brief that presents them as facts gets
-/// them back as answers.
-///
-/// An occasion nobody has described still gets a label — a thin one, counted in
-/// [`Names::bare`] rather than skipped, because "portrait, child" is still more
-/// than a timestamp and the operator can see why it is thin.
+/// Build the label prompt from existing occasion metadata.
 fn brief(s: &Occasion, text: &OccasionText) -> String {
   let mut out = String::from(NAME_PROMPT);
   out.push_str("\n\n");
@@ -632,18 +459,7 @@ fn brief(s: &Occasion, text: &OccasionText) -> String {
   out
 }
 
-/// An even spread across an occasion, capped at `max`, first and last included.
-///
-/// The captions of a wedding, in capture order, are the cake, the cake, and the
-/// cake: "the first twelve" describes the first ten minutes of the day. Taking
-/// every n-th is what says what the whole afternoon looked like.
-///
-/// `i * (n - 1) / (max - 1)` rather than `i * n / max`, and that is not pedantry:
-/// the second one stops at 91 out of 100, so the sample never contains the last
-/// photo — which is exactly the end of the afternoon a span-sensitive label needs.
-/// The first form is strictly increasing whenever `n > max` (the step is larger
-/// than one, so the floors differ), which means exactly `max` items, no
-/// repetitions, and both ends present.
+/// Sample items evenly, including both ends.
 fn spread(items: &[String], max: usize) -> Vec<&str> {
   let n = items.len();
   if max == 0 {
@@ -652,7 +468,7 @@ fn spread(items: &[String], max: usize) -> Vec<&str> {
   if n <= max {
     return items.iter().map(String::as_str).collect();
   }
-  // One is not a spread, it is a pick: the first photo stands for the occasion.
+  // A single sample is the first item.
   if max == 1 {
     return vec![items[0].as_str()];
   }
@@ -661,30 +477,14 @@ fn spread(items: &[String], max: usize) -> Vec<&str> {
     .collect()
 }
 
-/// Which word a line is labelling, and the text after it.
-///
-/// Tolerant of the markdown a chat model dresses a label in — `**Name:**`, a
-/// leading `- `, a stray backtick — for the same reason `describe::field` is:
-/// losing a good label over formatting is a bad trade. A line that merely contains
-/// a colon is not a label, so the word before it has to be one a model plausibly
-/// heads the answer with: `NAME:` is what the prompt spells, `label` is the word in
-/// the prompt's own last line.
-///
-/// `suggestion` is a word this tool no longer has a meaning for, and it stays
-/// because of what dropping it would do rather than out of sentiment: an
-/// unrecognised heading is not a field, so `Sure!\nSuggestion: a beach day` would
-/// fall through to the first line and store `Sure` — the preamble-as-name
-/// [`parse_label`] goes out of its way to avoid, and the worse of the two here
-/// because a stored label retires the afternoon from every later pass. The word is
-/// cheap; a name nobody chose, kept for good, is not.
+/// Parse a label field, tolerating common formatting.
 fn name_field(line: &str) -> Option<&str> {
   let head = line.trim_start_matches([
     ' ', '\t', '*', '#', '>', '`', '"', '\'', '-', '\u{2022}',
   ]);
   let at = head.find(':')?;
   let word = head[..at].trim().to_ascii_lowercase();
-  // `eq_ignore_ascii_case` rather than a lowercased `match`, so the offset that
-  // follows stays a valid byte index into the original line.
+  // Preserve the original string's byte offsets.
   if ["name", "label", "suggestion"].iter().any(|w| word == *w) {
     Some(&head[at + 1..])
   } else {
@@ -692,39 +492,7 @@ fn name_field(line: &str) -> Option<&str> {
   }
 }
 
-/// The label out of whatever the model replied.
-///
-/// The `NAME:` line wins, and only because that is what the prompt asked for.
-/// Preferring it over "the first line" is what survives a chatty reply from either
-/// end: a model that prefaces itself puts the label second, one that tacks on an
-/// explanation puts it first, and a preamble is not a label in either case. With
-/// no labelled line anywhere the first non-empty one is taken, so a model that
-/// ignores the format still gets a usable label rather than a failure — same
-/// direction `describe::parse` reads captions in.
-///
-/// **A labelled line is the answer, or there is no answer.** The fallback above is
-/// for a model that ignored the format, and it must not fire for a model that
-/// followed the format and wrote nothing: `Sure!\nNAME:` would otherwise save
-/// `Sure!` as the afternoon's name. That is worse than the failure it avoids,
-/// because a name is what the queue filters on — a saved `Sure!` retires the
-/// occasion from every later pass and prints as the library's own word for the day.
-/// So once a labelled line is seen, the unlabelled lines stop being candidates.
-///
-/// A decline is not a label either. `describe::no_claim` is the caption step's list
-/// of the ways a small model says no (`none`, `N/A`, `none visible.`) and the naming
-/// model declines in the same ones; storing one would spend the same retirement on
-/// nothing. Failing instead counts it and asks again next run.
-///
-/// Length is checked one level up, in `read_label`, and a reply over it is refused
-/// rather than trimmed.
-///
-/// This used to cut at the last word boundary that fit and keep `a birthday party
-/// in the…`, on the theory that an over-long label is edited by hand either way.
-/// That underestimated what a stored label *is*: having one is what takes an
-/// occasion off the naming queue, so the truncation was the one outcome no later
-/// run would revisit, while a refusal is precisely what a later run fixes — and a
-/// refusal now costs the model one more ask with its own reply in front of it
-/// (`crate::model::ask`) before it costs the occasion anything.
+/// Extract a label without inventing one from a decline or preamble.
 fn parse_label(reply: &str) -> Option<String> {
   let mut labelled = None;
   let mut first = None;
@@ -756,17 +524,10 @@ fn parse_label(reply: &str) -> Option<String> {
   (!label.is_empty() && !describe::no_claim(&label)).then_some(label)
 }
 
-/// An occasion's time spelled the way a person reads it: `2024-06-15, 18:00 to
-/// 21:10`.
-///
-/// Not the compact id: the model needs the season as well as the hour, and
-/// `20240615-180000` is a filename to it. An occasion that ran past midnight prints
-/// its end with that end's own date, because "18:00 to 02:10" reads as three hours
-/// rather than eight.
+/// Format an occasion's time for a human-readable prompt.
 fn spoken(id: &str, last: Option<&str>) -> String {
   let Some((date, start)) = date_and_clock(id) else {
-    // A stamp the grouper produced but this cannot read is still worth quoting
-    // verbatim rather than replacing with a hole.
+    // Quote an unreadable timestamp verbatim.
     return id.to_string();
   };
   let end =
@@ -785,8 +546,7 @@ fn spoken(id: &str, last: Option<&str>) -> String {
   }
 }
 
-/// `20240615-180000` to `("2024-06-15", "18:00")`. `None` for anything that does
-/// not look like a stamp, which `spoken` handles by saying so verbatim.
+/// Parse a compact occasion timestamp.
 fn date_and_clock(stamp: &str) -> Option<(String, String)> {
   let (date, time) = stamp.split_once('-')?;
   Some((
@@ -800,18 +560,9 @@ fn date_and_clock(stamp: &str) -> Option<(String, String)> {
   ))
 }
 
-// The listing `photo-collect occasions` prints. The rows come out of the manifest
-// already formatted; what lives here is the only spelling a human ever sees of an
-// occasion — which is also the id a label is stored against, so a person correcting
-// one with `sqlite3` is typing the string on their screen.
+// Format occasions for the CLI listing.
 
-/// One occasion as a line: id, how many, when it ran, what anyone has called it,
-/// what the photos in it are of, and the filenames inside the folder.
-///
-/// The span starts at the id because the id *is* the start — the occasion's first
-/// photo, spelled as its file was named. `MIN(taken_at)` would be the other
-/// choice, and in an occasion that mixes EXIF stamps with mtime stamps it names a
-/// time on the wrong clock, sometimes before the occasion began.
+/// Format one occasion for the CLI listing.
 pub fn occasion_line(
   s: &Occasion,
   label: &str,
@@ -841,22 +592,12 @@ pub fn occasion_line(
   )
 }
 
-/// The occasion's label as the listing prints it: the derived label, or nothing
-/// where there is none.
-///
-/// There is no marker in front of it, and that is the point of step 5. A `?` used to
-/// be the difference between a label somebody agreed to and a guess nobody had read,
-/// and it was the only place in the listing that claim was made; with one source for
-/// both there is nothing left to distinguish, and a marker would have to mean
-/// "guessed" about every row on the page — which is true of all of them and therefore
-/// worth saying once, in the docs, rather than repeating down a column.
+/// Return the derived label, or an empty string.
 pub fn label(s: &Occasion) -> String {
   s.name.clone().unwrap_or_default()
 }
 
-/// `14:30` for a photo on the day its occasion id names, `06-16 02:10` for one
-/// after midnight: an occasion that ran into the next day should say so rather
-/// than look like it happened twice.
+/// Format a capture time for an occasion listing.
 pub fn when(id: &str, taken_at: Option<&str>) -> String {
   let Some((date, time)) = taken_at.and_then(|t| t.split_once('-'))
   else {
@@ -874,8 +615,7 @@ pub fn when(id: &str, taken_at: Option<&str>) -> String {
   }
 }
 
-/// The occasion's categories, strongest first, cut where the line stops being
-/// readable and the remainder counted rather than dropped.
+/// Format dominant categories with an overflow count.
 pub fn dominant(categories: &[(String, i64)], max: usize) -> String {
   let head: Vec<&str> = categories
     .iter()
@@ -908,13 +648,12 @@ mod tests {
 
   const HOUR: i64 = 3600;
 
-  /// 2024-06-15 13:00 UTC.
+  /// Base fixture time.
   fn base() -> i64 {
     naming::epoch_from_taken_at("20240615-130000").unwrap()
   }
 
-  /// A photo whose only clock is its mtime: `taken_at` is exactly what the
-  /// fallback writes, which is how a row admits it has no EXIF.
+  /// Photo timestamp derived from mtime.
   fn shot(src: &str, utc: i64) -> (String, String, i64) {
     (
       src.into(),
@@ -923,8 +662,7 @@ mod tests {
     )
   }
 
-  /// The same instant off a camera that stamps local time. `drift` is the few
-  /// seconds between a shutter and a file write.
+  /// Photo with a local-time EXIF stamp and mtime drift.
   fn exif_shot(
     src: &str,
     utc: i64,
@@ -942,8 +680,7 @@ mod tests {
     rows.iter().map(|(s, t, m)| Point::new(s, t, *m)).collect()
   }
 
-  /// The clock vote over the rows a test built — the same call `refresh` makes,
-  /// on the two stamps a row carries rather than on anything this module adds.
+  /// Evaluate the offset vote for fixture rows.
   fn offset_of(rows: &[(String, String, i64)]) -> (i64, usize) {
     naming::offset(
       rows.iter().map(|(_, taken, ns)| (taken.as_str(), *ns)),
@@ -977,7 +714,7 @@ mod tests {
       .and_then(|r| r.occasion_id)
   }
 
-  /// The newest 30 occasions: what `occasions` prints when nothing narrows it.
+  /// Unfiltered listing fixture.
   fn page() -> Listing {
     Listing {
       limit: 30,
@@ -985,8 +722,7 @@ mod tests {
     }
   }
 
-  /// The same page from one date on, given the cut prefix `since_filter`
-  /// produces rather than the date an operator typed.
+  /// Listing from a date prefix.
   fn since(prefix: &str) -> Listing {
     Listing {
       since: Some(prefix.to_string()),
@@ -995,7 +731,7 @@ mod tests {
     }
   }
 
-  /// One occasion by id, which is also what a write is aimed at.
+  /// Single-occasion listing fixture.
   fn one(id: &str) -> Listing {
     Listing {
       occasion: Some(id.to_string()),
@@ -1008,8 +744,7 @@ mod tests {
   fn a_gap_ends_a_run_and_a_short_run_gets_no_id() {
     let cfg = Occasions::default();
     let b = base();
-    // Thirteen to thirteen-forty, then five more starting at exactly the
-    // four-hour mark.
+    // Include a gap of exactly the configured limit.
     let mut rows: Vec<(String, String, i64)> = (0..5)
       .map(|i| shot(&format!("/p/{i:02}.jpg"), b + i * 600))
       .collect();
@@ -1031,7 +766,7 @@ mod tests {
       "the far end of the afternoon is the same occasion"
     );
 
-    // One second past the limit and the afternoon is over.
+    // One second past the limit ends the run.
     let last_a = b + 4 * HOUR + 2400; // 17:40
     rows.push(shot("/p/late.jpg", last_a + 4 * HOUR + 1));
     let pts = to_points(&rows);
@@ -1040,7 +775,7 @@ mod tests {
       1,
       "a lone shot after the gap is nobody's occasion"
     );
-    // Four more with it and it is.
+    // Add enough photos to form another occasion.
     for i in 1..5 {
       rows.push(shot(
         &format!("/p/m{i}.jpg"),
@@ -1053,8 +788,7 @@ mod tests {
     assert_eq!(grouped[1].0, "20240615-214001");
     assert_eq!(grouped[1].1.len(), 5);
 
-    // The other lever: raise the minimum past this run's length and there is
-    // nothing left to list — and nothing to undo, either.
+    // Raising the minimum above the run length produces no occasions.
     assert!(group(
       &pts,
       0,
@@ -1077,9 +811,7 @@ mod tests {
       when("20240615-230000", Some("20240616-002000")),
       "06-16 00:20"
     );
-    // A row that never got a timestamp is a hole in the span, not a crash and
-    // not a silent `00:00`; a half-written one shows the gap rather than a time
-    // that was never in the file.
+    // Missing or malformed timestamps remain visible as gaps.
     assert_eq!(when("20240615-230000", None), "?");
     assert_eq!(when("20240615-230000", Some("20240615")), "?");
     assert_eq!(when("20240615-230000", Some("20240615-1")), "--:--");

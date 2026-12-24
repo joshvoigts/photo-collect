@@ -1,17 +1,6 @@
-//! Heartbeats for the passes that read the whole library before they have a number to
-//! report: the two folders listed, their packets read, the sources walked. Each owns a
-//! [`Beat`], which says nothing for the first `PACE` and one line per pace after that.
+//! Progress heartbeats and duration formatting for long-running passes.
 //!
-//! A beat is built by the pass itself rather than handed in, so no pass can run
-//! unannounced and the wording stays here rather than at three call sites.
-//!
-//! **A beat speaks when a thing *finishes*, which sets what it can promise.** A run
-//! wedged on one `stat` that never returns — a share asleep under a folder — ticks no
-//! more and so says nothing more, and its last line names the folder the pass was last
-//! *in* rather than the one it stopped in. That is still the useful thing to know: it is
-//! where a search starts. Closing the gap — a beat that outlives the item blocking it —
-//! costs a clock of its own, which is a trade worth revisiting only if wedged runs turn
-//! out to be a thing people hit.
+//! See [the progress notes](../docs/internals.md#progress).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -20,17 +9,7 @@ use std::time::{Duration, Instant};
 /// How long a pass may go without saying it is still going.
 const PACE: Duration = Duration::from_secs(5);
 
-/// Elapsed time: `0.4s`, `12s`, `3m41s`, `23h05m`.
-///
-/// Shared rather than private to this module because the passes that do not own a
-/// `Beat` — the caption pool counts its own queue and prints its own counts — have
-/// the same thing to say about time, and two spellings of it in one run's output
-/// reads as two different quantities.
-///
-/// The hour shape is here for the passes that run overnight, and it changes one
-/// reading that used to be minutes-only: 3725 seconds says `1h02m` rather than
-/// `62m05m`, which is the difference between a number you can place and one you have
-/// to work out.
+/// Format elapsed time as seconds, minutes, or hours.
 pub(crate) fn elapsed(d: Duration) -> String {
   let secs = d.as_secs();
   if secs < 10 {
@@ -44,21 +23,7 @@ pub(crate) fn elapsed(d: Duration) -> String {
   }
 }
 
-/// The parenthesis a count-and-clock line ends with: how long it has been going, and
-/// — while there is anything left to do — what one thing has been costing and how long
-/// the rest will take at that cost. `(1m04s)` at the end of a queue,
-/// `(1m04s · 2.6s each · ~23h38m left)` in the middle of one.
-///
-/// Owned by this module rather than spelled at each call site for the same reason the
-/// durations are: the two generation passes count different things — keepers,
-/// occasions — and a forecast they disagreed about would be read as one of them being
-/// wrong.
-///
-/// Both numbers come out of one mean over the work already done, which is why the
-/// estimate carries a tilde. It is a forecast, not a countdown: a caption backfill
-/// starts on whichever end of the library the queue holds, those photos are not a
-/// sample of the whole, and `workers` threads finishing unevenly move the mean more
-/// than any single slow photo does. The first lines are the least true ones.
+/// Format elapsed time and, when work remains, an approximate per-item cost and ETA.
 pub(crate) fn clock(
   spent: Duration,
   done: usize,
@@ -73,9 +38,6 @@ pub(crate) fn clock(
     "({} · {} each · ~{} left)",
     elapsed(spent),
     elapsed(Duration::from_secs_f64(each)),
-    // In seconds, not `each * left`, which is a `Duration` multiplication and
-    // panics on overflow — and 40 billion keepers is not worth a panic in a log
-    // line over a float's range being larger than a `u32`'s.
     elapsed(Duration::from_secs_f64(each * left as f64))
   )
 }
@@ -89,9 +51,7 @@ pub struct Beat {
   total: Option<usize>,
   done: AtomicUsize,
   started: Instant,
-  /// Next allowed line, in milliseconds since `started`. An integer because a beat is
-  /// shared, and it is the handing out of the window that has to be single: the
-  /// threads race on a compare-exchange and exactly one prints per pace.
+  /// Next print time; compare-exchange lets one thread claim each pacing window.
   next: AtomicU64,
   /// `PACE`, except in the pacing tests.
   pace: Duration,
@@ -103,9 +63,7 @@ impl Beat {
     Self::new(what, None, Some(total))
   }
 
-  /// A beat for a pass that only learns its size as it ends: counts and names things,
-  /// prints no total. `unit` is the singular — `photo`, `JPEG` — because a pass that
-  /// says `1 photos` is reporting a number it does not have.
+  /// Create a count-only heartbeat with a singular unit name.
   pub fn counting(what: &'static str, unit: &'static str) -> Self {
     Self::new(what, Some(unit), None)
   }
@@ -127,10 +85,9 @@ impl Beat {
     }
   }
 
-  /// One thing done, at `at` if the pass has a position worth naming: the folder the
-  /// pass was in when it spoke, which is where an operator looks when a run goes quiet.
-  /// Whether it printed is the return value the tests read; the line goes to stdout
-  /// beside the report lines.
+  /// Record one item and print at most once per pacing window.
+  ///
+  /// Return whether a line was printed.
   pub fn tick(&self, at: Option<&Path>) -> bool {
     let n = self.done.fetch_add(1, Ordering::Relaxed) + 1;
     let spent = self.started.elapsed();
@@ -153,11 +110,7 @@ impl Beat {
     true
   }
 
-  /// The whole line: the pass, the folder it is in, how far it got, how long it has
-  /// been at it. Spelled out here rather than inside [`Beat::tick`] so the sentence is
-  /// assertable without capturing stdout — three pairs of shapes meet in it (a folder
-  /// named or not, a count on its own or out of a total, seconds or minutes), and
-  /// stdout is a poor place to discover that one of them came out wrong.
+  /// Format the heartbeat line without writing to stdout.
   fn line(
     &self,
     n: usize,
@@ -201,9 +154,7 @@ fn millis(d: Duration) -> u64 {
   d.as_millis() as u64
 }
 
-/// A counted unit, agreeing with its number: `1 photo`, `12410 photos`. Both units
-/// this module is given take a plain `s`, so that is the whole rule; a unit that did
-/// not would arrive here already spelled for the plural case.
+/// Pluralize a count and its singular unit.
 fn counted(n: usize, unit: &str) -> String {
   if n == 1 {
     unit.to_string()

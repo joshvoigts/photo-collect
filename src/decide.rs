@@ -1,56 +1,28 @@
-//! The sixteen questions, and the arithmetic that turns sixteen probabilities
-//! into one folder.
+//! Decision questions and classification.
 //!
-//! Nothing here talks to a server. The questions are data, the answers are a map,
-//! and what sits between them — [`classify`] — is arithmetic over numbers with a
-//! name attached, which is why every rule in this
-//! file has a test and why none of them needs a port. Asking is `model`'s job: it
-//! is handed [`questions`] to put in a request, and hands a reply back to
-//! [`parse_answers`].
-//!
-//! The one thing to keep out of this file is an opinion about what a photo should
-//! be. A question describes; only `[model] exclude_categories` discards.
+//! See [the decision design](../docs/design.md#the-decision-model) for the question set.
 
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
-/// What the answer is about. A **category** describes the photo — it is the
-/// metadata a human browses. A **condition** judges the photo itself, and is
-/// kept as a probability only: nobody browses for `blur`.
-///
-/// Neither role decides anything on its own. What throws a photo out of the
-/// library is `[model] exclude_categories`, because which answers count as bad
-/// is the operator's call about their own library, not a property of the
-/// question. `blur`, `sensitive`, `document` and `screenshot` are the default
-/// list, and the only reason those four are grouped here is that they are what
-/// most people want gone without looking at each one.
+/// Whether an answer describes the photo or its condition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
   Category,
   Condition,
 }
 
-/// The questions excluded by default, when `[model] exclude_categories` is
-/// unset: the two conditions and the two ways a file is content rather than a
-/// photograph. Anything on that list the model says a confident yes to goes to
-/// `exclude/`.
+/// Default content exclusions.
 pub const DEFAULT_EXCLUDE: [&str; 4] =
   ["blur", "sensitive", "document", "screenshot"];
 
-/// Is `id` one of the questions? Config validation uses this so a typo in
-/// `exclude_categories` fails at startup instead of quietly excluding nothing.
+/// Whether `id` names a question.
 pub fn exists(id: &str) -> bool {
   find(id).is_some()
 }
 
-/// The question named `id`, with a lifetime long enough to put in a request.
-///
-/// This is why [`QUESTIONS`] is a `static` and not a `const`: a `const` array is
-/// copied into a temporary at every use, so nothing handed out of one lives beyond
-/// the statement. A pass that asks one question of an already-placed photo
-/// ([`crate::backfill`]) needs to name that question to [`crate::model::Prompt`]
-/// and have the name outlive the call.
+/// Find a question by id.
 pub fn find(id: &str) -> Option<&'static Question> {
   QUESTIONS.iter().find(|q| q.id == id)
 }
@@ -60,52 +32,12 @@ pub struct Question {
   pub role: Role,
   /// The question the model is shown.
   pub ask: &'static str,
-  /// What a yes means and what a no means. The criteria are what keep a small
-  /// model answering the question we asked rather than a nearby one.
+  /// Criteria for a yes or no answer.
   pub yes: &'static str,
   pub no: &'static str,
 }
 
-/// The sixteen questions asked of every unique photo, in the order they are
-/// shown and listed.
-///
-/// This replaces the original three (`keep`, `sensitive`, `blur`). One `keep`
-/// question could say *this is not worth keeping* but not *because it is a
-/// screenshot*, so the reasoning was thrown away on every photo. A set of
-/// categories says both, and the metadata is the answer itself. Nothing here
-/// answers "keep" either: exclusion is driven by `[model] exclude_categories`,
-/// and anything not on that list stays.
-///
-/// Every question has to be answerable from the frame alone, by someone who has
-/// never met the photographer. That is why there is no `travel` (the same beach
-/// is a holiday or a Tuesday, and only the photographer knows which) and why
-/// `occasion` asks about the celebration being *visible* rather than about the
-/// photo having been taken at one. The rest of an occasion — the four hundred
-/// shots of a stranger's elbow by the buffet — is not in any frame; it comes out
-/// of capture times clustering, which is derived rather than asked (see the
-/// occasions step in docs/archive/plan-v2.md). The same rule shapes `golden_hour`, which
-/// is named for the *light* rather than for sunset: no frame says whether the sun
-/// is coming up or going down, and the sun itself is often out of the picture, so
-/// what a stranger can actually answer from the photo is whether the light is low
-/// and warm.
-///
-/// Categories overlap on purpose. A child's birthday is `child`, `occasion` and
-/// probably `food` at once, which is what makes independent yes/no questions
-/// worth more than one multiple-choice question: a `choice`'s options are
-/// softmaxed against each other, so it would have had to pick one and silently
-/// discard the rest.
-///
-/// `buildings` is two questions that were always one. It used to be `urban` — a
-/// street, a skyline, "with no single building the point" — beside `architecture`,
-/// one building or a room, and the boundary between them was a *count*. Answering
-/// them correctly meant enumerating, which is the kind of question a 2B model gets
-/// wrong photo after photo and on the same photo twice. Merging costs nothing the
-/// overlap was not already paying for: a lighthouse on a coast fires `nature` too, so
-/// "one building, out in the world" was never this pair's to lose.
-///
-/// A `static` rather than a `const` for one reason: [`find`] can hand out a
-/// question that outlives the expression it was found in, which is what lets a
-/// request carry a subset of the set.
+/// Questions asked of each unique photo, in request order.
 pub static QUESTIONS: [Question; 16] = [
   // Categories: what the photo is of, or what it is.
   Question {
@@ -223,12 +155,7 @@ pub static QUESTIONS: [Question; 16] = [
   },
 ];
 
-/// P(true) for each question, keyed by question id.
-///
-/// One map rather than one column per question: the question set will change as
-/// the library is calibrated, and a map makes that a code change instead of a
-/// migration every time. It also means a row asked under an older set is simply
-/// not read for the retired questions, rather than needing somewhere to rot.
+/// Probabilities for each question, keyed by question id.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Answers(BTreeMap<String, f64>);
 
@@ -241,19 +168,7 @@ impl Answers {
     self.0.insert(id.to_string(), p);
   }
 
-  /// The answers a fake model gives: the questions named, every other question a
-  /// confident zero.
-  ///
-  /// Test-only, and the only shape a fake that stands where the decision endpoint
-  /// stands may return. A real response cannot be partial — [`parse_answers`]
-  /// refuses one missing any question — so a fake that answered two and had *those*
-  /// stored would leave a library whose every row predates fourteen of the
-  /// questions, and [`Answers::covers_current`] would send each one back to the
-  /// model on every later run. That presents as a fixture bug rather than as what it
-  /// is, which is how the scenario fakes came to be written through here.
-  ///
-  /// Tests that want the sparse shape — a row that predates the question set — say
-  /// so with the JSON they store, not with a fake that under-answers.
+  /// Complete answers for a fake model, with unspecified questions set to zero.
   #[cfg(test)]
   pub(crate) fn complete(pairs: &[(&'static str, f64)]) -> Answers {
     let mut out = Answers::default();
@@ -268,10 +183,7 @@ impl Answers {
     out
   }
 
-  /// The answers to the questions named in `exclude`, in question order: the
-  /// only numbers the decision reads. An id that is not a question contributes
-  /// nothing, and config validation rejects those at startup, so by here the
-  /// list is either real or empty — it can never silently exclude nothing.
+  /// Answers to the configured exclusion questions, in question order.
   fn judged(&self, exclude: &[String]) -> Vec<(&'static str, f64)> {
     QUESTIONS
       .iter()
@@ -280,10 +192,7 @@ impl Answers {
       .collect()
   }
 
-  /// The categories this photo is being called, strongest first: every category
-  /// at or above `min`. Conditions are never listed, because nobody browses for
-  /// `blur`. Derived from the same probabilities the decision came from, so the
-  /// two cannot disagree.
+  /// Category ids at or above `min`, strongest first.
   pub fn categories(&self, min: f64) -> Vec<&'static str> {
     let mut hits: Vec<(&'static str, f64)> = QUESTIONS
       .iter()
@@ -296,26 +205,12 @@ impl Answers {
     hits.into_iter().map(|(id, _)| id).collect()
   }
 
-  /// Whether this answer set covers every question asked now.
-  ///
-  /// The test that decides whether a row still has an answer to be read. A row
-  /// asked before a question joined [`QUESTIONS`] does not, and owes that question
-  /// to the model; a row that was never asked at all — the size floor excludes
-  /// without asking — is `None` on the row rather than an empty map, and is
-  /// deliberately *not* the same case. Reading a null `answers` as "covers nothing"
-  /// would put every thumbnail back in the queue on every run for a question it
-  /// can never be given, which is why the caller checks for answers before it
-  /// asks this.
+  /// Whether this answer set covers every current question.
   pub fn covers_current(&self) -> bool {
     QUESTIONS.iter().all(|q| self.0.contains_key(q.id))
   }
 
-  /// The questions the model failed to answer — the ones whose answer is not a
-  /// number. That is a response that never arrived rather than an unsure answer about
-  /// this photo, so it excludes whatever the exclusion list says: a photo this tool
-  /// could not read is not a photo it can vouch for. Only current questions count,
-  /// which is why a row asked under an older set is silent rather than pinned out of
-  /// the library by a gap in a question nobody asks any more.
+  /// Current questions whose answers are not numbers.
   fn unanswered(&self) -> Vec<&'static str> {
     QUESTIONS
       .iter()
@@ -324,14 +219,7 @@ impl Answers {
       .collect()
   }
 
-  /// The JSON kept in the manifest. Rounded to four decimals: more precision
-  /// than a small model has earns nothing at 75k photos, and it keeps the file
-  /// readable with a plain `sqlite3` prompt.
-  ///
-  /// A non-number is stored as `null` rather than dropped. Dropping it is
-  /// indistinguishable from never having asked, so the row would lose the only
-  /// evidence of why it was excluded — and a photo that cannot explain itself is a
-  /// photo a human files back into `final/` on a guess.
+  /// Serialize answers, rounding probabilities and preserving missing numbers as `null`.
   pub fn to_json(&self) -> String {
     let mut map = Map::new();
     for (id, p) in &self.0 {
@@ -347,13 +235,7 @@ impl Answers {
     Value::Object(map).to_string()
   }
 
-  /// A row the model was never asked about — the size floor is the only rule that
-  /// excludes without a request — has no JSON at all, and that is `None`, not an
-  /// error.
-  ///
-  /// A stored `null` is the opposite case — asked, and no probability came back
-  /// — so it reads back as NaN, which everything here already treats as "not a
-  /// number". JSON has no NaN of its own, hence the pair.
+  /// Parse stored answers; JSON has no NaN, so non-numbers become NaN here.
   pub fn from_json(text: &str) -> Option<Answers> {
     let raw: BTreeMap<String, Value> =
       serde_json::from_str(text).ok()?;
@@ -366,15 +248,7 @@ impl Answers {
   }
 }
 
-/// Turn the probabilities in a `/v1/systemone` response into `Answers`, one per
-/// question in `asked`. Called by [`crate::model`]: reading a response is
-/// arithmetic over the questions, not a fact about sockets.
-///
-/// `asked` is the list that was *sent* rather than the global one, and that is the
-/// whole reason it is a parameter: a backfill asks a single question of a photo it
-/// has already decided, and a reply carrying only that answer is a complete reply.
-/// Read against all sixteen it would be a server error, and a good number would
-/// land on the floor.
+/// Parse a System One response for exactly the questions that were requested.
 pub(crate) fn parse_answers(
   resp: &Value,
   asked: &[Question],
@@ -394,8 +268,7 @@ pub(crate) fn parse_answers(
   Ok(out)
 }
 
-/// A response is quoted into an error message shortened rather than in full: both
-/// models reply with JSON a per-photo error would otherwise dump whole.
+/// Shorten a response for an error message.
 pub(crate) fn brief(value: &Value) -> String {
   let text = value.to_string();
   let mut shown: String = text.chars().take(300).collect();
@@ -446,26 +319,13 @@ impl Criteria {
     Self { exclude, lo }
   }
 
-  /// The criteria spelled out, for the `meta` row that says what a library's stored
-  /// answers were read under.
+  /// Serialize readable criteria, including the full question list.
   ///
-  /// Not a digest. The row has to answer a second question besides "did the criteria
-  /// move", which is "*what were they* — re-run them over these answers", because
-  /// that is the only way to tell a photo a hand rescued from a photo a moved
-  /// threshold would now throw out ([`crate::pipeline`]'s reclassification pass). A
-  /// hash would settle the first question and be mute on the one that matters.
-  ///
-  /// Spelled as named fields rather than position so a person can read it with a
-  /// plain `sqlite3` prompt and see what their library was decided by. The
-  /// [`QUESTIONS`] list rides along even though it is not a knob: a build that asks
-  /// one more question has different criteria whether or not the operator changed a
-  /// setting, and what was recorded before that question existed is not an answer
-  /// about it.
+  /// Stored criteria distinguish config changes from hand moves and detect new questions.
   pub fn fingerprint(&self) -> String {
     let mut ids: Vec<&str> =
       self.exclude.iter().map(String::as_str).collect();
-    // Sorted, so excluding the same four in another order is the same criteria and
-    // costs nobody a pass over thirty thousand rows.
+    // Normalize exclusion order and duplicates before fingerprinting.
     ids.sort_unstable();
     ids.dedup();
     format!(

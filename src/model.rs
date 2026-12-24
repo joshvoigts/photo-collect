@@ -1,35 +1,6 @@
-//! The two models, and the one kind of thing either of them is shown.
+//! Model traits and the sanitized image prompt sent to them.
 //!
-//! `[model]` and `[describe]` are two config sections because they are two models.
-//! The first is asked sixteen yes/no questions and reads a calibrated probability
-//! off one token — zero generated tokens per photo, and no way to say anything that
-//! is not one of those sixteen. The second is a vision-language model with a
-//! generative head, served on the ordinary OpenAI-compatible
-//! `/v1/chat/completions`. So this module holds *two* traits rather than one: a
-//! judge generates nothing and a writer decides nothing, and no call site needs
-//! both. Neither one is an authority either way — a judge's answers become a folder
-//! through [`decide::classify`], and a writer's become two columns on a row that is
-//! already placed.
-//!
-//! [`Prompt`] is where "the models never see provenance" stops being a habit. It
-//! used to be true because two request builders each remembered to call
-//! [`provenance::strip_app1`]. Now a `Prompt` can only be built out of a JPEG by a
-//! constructor that takes the packet off first, so there is no value to hand a
-//! request that *has* a stamped photo in it. What the tests below assert on is the
-//! bytes that reach the socket rather than the bytes a builder was supposed to
-//! sanitize.
-//!
-//! The promise is exactly as wide as the packet: `strip_app1` removes the
-//! `Exif\0\0` APP1 this tool writes and leaves any other segment — a camera's or a
-//! DAM's XMP — alone. Nothing in a photo this program sends carries one, because
-//! every JPEG a model sees came out of `encode`'s clean JFIF header. Should an
-//! encoder or a `restamp` ever learn to carry somebody else's metadata, that
-//! sentence stops being true and the stripping has to widen with it.
-//!
-//! Two implementations of each trait exist in total: [`Http`], which is what ships,
-//! and the `#[cfg(test)]` fakes at the bottom of this file — which is what every
-//! decision a test has an opinion about rests on, with no server, no port, and no
-//! sandbox that allows `bind`.
+//! See [the model notes](../docs/internals.md#model).
 
 use crate::config::{Describe, DEFAULT_MAX_TOKENS};
 use crate::decide::{self, Answers, Question};
@@ -43,55 +14,28 @@ use ureq::Agent;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The first answer, and the sentence about it, on a second ask. See
-/// [`Prompt::pushed_back`].
+/// Previous answer and refusal shown on a retry.
 #[derive(Clone)]
 struct Pushback {
   said: String,
   why: String,
 }
 
-/// A photo, plus whatever words go with it: the whole of what a model is shown.
-///
-/// Nothing else can be put in front of a model — which is the point. A provenance
-/// packet is the one thing in this tool that must never leave the machine, and it
-/// travels *inside* the JPEGs this program writes, so the request type takes the
-/// packet off in its constructor rather than trusting a caller to. That covers the
-/// caption pass in particular, whose bytes come off `out_path`: a stamped file is
-/// exactly what is sitting there, and a request built from it would carry a source
-/// path and hand the model its own previous answer to copy.
+/// Sanitized photo and instructions for one model request.
 pub struct Prompt {
-  /// Already stripped of any `Exif\0\0` APP1. Owned, so a prompt outlives the
-  /// buffer it was made from — a worker builds one and hands it across a trait
-  /// object, and the `Cow` `strip_app1` returns would not survive that.
+  /// Owned JPEG bytes without the provenance APP1 segment.
   image: Option<Vec<u8>>,
   instruction: String,
-  /// The model's own first answer, and the sentence saying what was wrong with
-  /// it, when this request is the second ask. `None` for a first ask.
-  ///
-  /// It belongs to the prompt rather than to a retry loop because it *is* part of
-  /// what the model is shown — and because a retry that repeats the first request
-  /// byte for byte cannot help: both writer passes are greedy, so the same bytes
-  /// get the same reply. Making the ask change is the only way round it.
+  /// Previous answer and reason when retrying a generation.
   pushed: Option<Pushback>,
-  /// What a retry line calls this request, so "model request failed" and "caption
-  /// request failed" stay tellable apart in a log that interleaves them.
+  /// Request kind used in log messages.
   what: &'static str,
-  /// Which questions this request asks, in the order they are sent, and the list
-  /// the reply is read back against. Usually all of [`decide::QUESTIONS`]; one
-  /// out of it for a pass revisiting a photo that already answered the rest
-  /// ([`Prompt::asking_one`], [`crate::backfill`]).
-  ///
-  /// Empty for the two prompts a *writer* answers: a caption and an occasion label
-  /// generate, they are not asked a question, and this field never reaches the
-  /// body they are built into.
+  /// Questions sent and parsed for this request.
   asking: &'static [Question],
 }
 
 impl Prompt {
-  /// A photo and nothing else: what the decision model is shown. The sixteen
-  /// questions *are* the ask, and they are `decide`'s to render, not the
-  /// transport's, so there is no instruction carried here.
+  /// Build a decision request for one JPEG.
   pub fn photo(jpeg: &[u8]) -> Result<Self> {
     Ok(Self {
       image: Some(bare(jpeg)?),
@@ -102,14 +46,7 @@ impl Prompt {
     })
   }
 
-  /// A photo and exactly one question about it.
-  ///
-  /// For the case where a photo has already been decided and one question has
-  /// joined the set since: the picture is re-shown, one number comes back, and the
-  /// reply is complete rather than missing every other answer. Cheaper than the full
-  /// ask only in the words it sends — the picture is prefilled either way, so a
-  /// single question costs about what the whole set does — which is why this exists
-  /// for *one* photo at a time rather than as a way to spread a decision out.
+  /// Build a request for exactly one question.
   pub fn asking_one(
     question: &'static Question,
     jpeg: &[u8],
@@ -123,7 +60,7 @@ impl Prompt {
     })
   }
 
-  /// A photo and the words that say what to write about it.
+  /// Build a generation request for one JPEG.
   pub fn image(instruction: &str, jpeg: &[u8]) -> Result<Self> {
     Ok(Self {
       image: Some(bare(jpeg)?),
@@ -135,9 +72,7 @@ impl Prompt {
     })
   }
 
-  /// Words and no photo: what the naming pass is shown. The frames were already
-  /// looked at, by the pass that wrote the captions a brief quotes, which is what
-  /// makes naming cheap enough to run over a whole library.
+  /// Build a text-only generation request.
   pub fn text(instruction: impl Into<String>) -> Self {
     Self {
       image: None,
@@ -148,13 +83,7 @@ impl Prompt {
     }
   }
 
-  /// This ask again, over the top of the answer that was refused.
-  ///
-  /// The photo and the instruction ride along unchanged, because the second
-  /// request is the same question; what is added is the model's own words and one
-  /// sentence about them. The reply is shown rather than described because a
-  /// model told "too long" with no way to see *which* answer is being talked about
-  /// is being asked to guess.
+  /// Retry with the previous answer and refusal included.
   fn pushed_back(&self, said: &str, why: String) -> Self {
     Self {
       image: self.image.clone(),
@@ -168,19 +97,17 @@ impl Prompt {
     }
   }
 
-  /// The photo, packet-free, or `None` for a text-only ask.
+  /// Packet-free JPEG, or `None` for a text-only request.
   pub fn jpeg(&self) -> Option<&[u8]> {
     self.image.as_deref()
   }
 
-  /// The words: the caption prompt, or an occasion's brief. Empty for a photo the
-  /// decision model is asked about on its own.
+  /// Caption prompt or occasion brief; empty for decision-only requests.
   pub fn instruction(&self) -> &str {
     &self.instruction
   }
 
-  /// A base64 data URL, which is the only way a JPEG reaches a server on another
-  /// box: a path is not something it can open.
+  /// Encode a JPEG as a data URL.
   fn data_url(jpeg: &[u8]) -> String {
     format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg))
   }
@@ -195,87 +122,38 @@ fn bare(jpeg: &[u8]) -> Result<Vec<u8>> {
   )
 }
 
-/// Ask about a photo. Answered with probabilities, never with prose.
-///
-/// `Send + Sync` because one judge is shared by every worker of a run rather than
-/// cloned per thread: the answers are a property of the photo, so there is nothing
-/// a second client would need to hold for itself.
+/// Ask a decision question and return probabilities.
 pub trait Judge: Send + Sync {
   fn ask(&self, prompt: &Prompt) -> Result<Answers>;
 }
 
-/// Write about a photo, or about what a run already knows of one. Answered with
-/// prose, never with a decision.
+/// Generate text for a photo or text-only prompt.
 pub trait Writer: Send + Sync {
   fn say(&self, prompt: &Prompt) -> Result<String>;
 }
 
-/// One `llama-server` (or anything else speaking its protocol), named by the
-/// config section that points at it.
-///
-/// The same type implements both traits, and a run holds two of them: `Http` is
-/// what `[model]` and `[describe]` already say they are. The two differ in how
-/// they were built — see [`Http::deciding`] and [`Http::writing`] — because what
-/// they are willing to wait for is a fact about generating versus reading.
+/// HTTP transport for either model protocol.
 pub struct Http {
   agent: Agent,
   url: String,
   name: String,
-  /// The `max_tokens` fuse, from `[describe].max_tokens`. See
-  /// [`crate::config::Describe::max_tokens`].
+  /// Generation ceiling for writing requests.
   max_tokens: u32,
 }
 
 impl Http {
-  /// The decision model's transport. A decision request generates nothing, so the
-  /// patience here is a stalled box, not a long answer.
-  ///
-  /// A body timeout as well as a connect one: without it one inference server that
-  /// stops mid-reply parks a worker forever. Statuses are turned into errors by
-  /// [`post_json`] so the server's own text reaches the operator.
+  /// Build the decision-model transport.
   pub fn deciding(url: &str, name: &str) -> Self {
-    // The fuse is a fact about `[describe]`, and a judge generates nothing, so
-    // this is the default rather than a configured number. The type has one
-    // shape either way, which is what lets `Http` answer both traits.
+    // Judges use the default generation ceiling.
     Self::new(url, name, 60, 300, DEFAULT_MAX_TOKENS)
   }
 
-  /// The writing model's transport, shared by both passes that use it — captions
-  /// over the keepers and labels over the occasions.
-  ///
-  /// Patient because everything this one does generates: a caption is hundreds of
-  /// tokens once a thinking model's reasoning is counted, and with
-  /// `[describe].workers` requests sharing one inference slot a request waits
-  /// behind its neighbours before it starts. An occasion label is a shorter
-  /// generation, and short requests still queue behind long ones on the same
-  /// server, so it inherits the same patience rather than carrying its own.
-  ///
-  /// Private, and [`Http::wanted`] the only way to one: a pass that needs this model
-  /// has to say which setting needs it, or the error it produces on a machine with no
-  /// `[describe].url` tells nobody what to edit.
+  /// Build the generation-model transport.
   fn writing(url: &str, name: &str, max_tokens: u32) -> Self {
     Self::new(url, name, 120, 900, max_tokens)
   }
 
-  /// The writing model, if this run needs one — or the reason it cannot have it.
-  ///
-  /// Two settings ask for a model that can generate: `[describe].enabled`, and
-  /// `[occasions].name`. Both are opt-in precisely because of what they cost, and
-  /// neither works with `[model].url`, which is a d1-2B that reads probabilities and
-  /// has no generative head to answer with. So the check is one function called by
-  /// both commands that can reach either pass — `ingest` and `rebuild` — rather than
-  /// two copies that agree until one of them is edited.
-  ///
-  /// `wanted_by` names what is asking, in the spelling the operator typed or the key
-  /// they set, because the missing line is in a *different* section: being told
-  /// "`[occasions].name` needs `[describe].url`" is the fix, and being told "no model
-  /// configured" is a search. Everything on the `&[..]` is named when several ask at
-  /// once, since one of them being satisfied does not answer the other.
-  ///
-  /// `wanted_by` empty is `Ok(None)`, and that is the ordinary library: nothing is
-  /// captioned and nothing is named unless a setting says so. A dry run belongs here
-  /// too — it asks nothing of anybody, so it has nothing to require, and pricing a
-  /// library before a server is standing up is the first thing anyone does with it.
+  /// Build a writer when captions or occasion naming requires one.
   pub fn wanted(
     cfg: &Describe,
     wanted_by: &[&str],
@@ -319,11 +197,7 @@ impl Http {
 }
 
 impl Judge for Http {
-  /// One request, one read per question, zero output tokens.
-  ///
-  /// The reply is read against the questions *this prompt sent*, so a request that
-  /// carried one question is answered in full by one answer rather than reported as
-  /// missing every answer it never asked for.
+  /// Send one decision request and parse its answers.
   fn ask(&self, prompt: &Prompt) -> Result<Answers> {
     let body = systemone_body(&self.name, prompt)?;
     let resp = post_json(
@@ -338,19 +212,7 @@ impl Judge for Http {
 }
 
 impl Writer for Http {
-  /// One request, one generated answer back. The reply's text and nothing else:
-  /// what it *means* — a caption's two lines, an occasion's six words — belongs to
-  /// whoever asked, and parsing it is not this module's business.
-  ///
-  /// A completion with no words in it, and one cut off mid-sentence, are both
-  /// refused here rather than passed up to those parsers. An empty completion is
-  /// not a blank caption: it is a server that answered properly and generated
-  /// nothing, and the reply already holds the numbers that say why
-  /// ([`stopped_short`]). A cut one is worse than an empty one, because it looks
-  /// like an answer: `parse` cannot tell a two-line reply from a reply whose
-  /// second line stopped at a comma, and a stored label is never revisited.
-  /// `finish_reason` is the only place the server says it ran out, and this is
-  /// the only layer that reads it.
+  /// Send one generation request and validate its response.
   fn say(&self, prompt: &Prompt) -> Result<String> {
     let body = chat_body(&self.name, prompt, self.max_tokens);
     let resp = post_json(
@@ -360,10 +222,7 @@ impl Writer for Http {
       &body,
       prompt.what,
     )?;
-    // Three ways a reply arrives with nothing usable in it, told apart by the
-    // reply itself: no `content` field at all, a `content` that is empty or
-    // `null` — a server with nothing to generate has been seen answering that
-    // way — and words stopped at a ceiling, which is the case below.
+    // Distinguish missing, empty, and truncated content.
     let text = content(&resp).unwrap_or_default();
     if text.trim().is_empty() {
       bail!(
@@ -386,39 +245,12 @@ impl Writer for Http {
   }
 }
 
-/// Whether the server stopped this answer at a ceiling instead of letting it
-/// finish. `content` is ignored: a truncated reply is exactly the case where the
-/// text looks finished and is not.
+/// Whether the response ended at the token limit.
 fn is_cut_short(resp: &Value) -> bool {
   resp["choices"][0]["finish_reason"].as_str() == Some("length")
 }
 
-/// Why a request that was answered properly came back with nothing usable.
-///
-/// There are a handful of real reasons and each has its own fix, so the numbers in
-/// the reply are worth more here than the reply is:
-///
-/// - Words, and `finish_reason=length`: the answer was cut off part-way. Either
-///   `[describe].max_tokens` is smaller than this model's thinking, or the decoder
-///   is in a repetition loop and the fuse is the only thing that stopped it.
-/// - `completion=0 finish_reason=length`: there was no room left to generate in.
-///   The picture plus the prompt filled the server's `-c`.
-/// - `reasoning_content` full while `content` is empty: a thinking model ran out
-///   inside its chain of thought and never started the answer.
-/// - `completion=0 finish_reason=stop`: it stopped with nothing written, which is
-///   what a decision checkpoint looks like from behind a router — it has no
-///   generative head to answer with — and also what a chat template the server is
-///   not applying looks like, because the turn ends before the answer. The name the
-///   server answered under separates the two, so it is quoted when it differs from
-///   the one asked for. Aimed at a server of its own, that same mistake answers 501
-///   instead, and the server's own sentence reaches the operator from
-///   [`post_json`].
-/// - Tokens generated, none of them in `content`: the reply has the words somewhere
-///   this tool is not reading, which is a template problem rather than a model one.
-///
-/// A server that reports no numbers at all gets its reply quoted and no fix
-/// asserted: without `usage` there is nothing here to tell a server that
-/// generated nothing from one that generated and hid the words.
+/// Explain an empty or truncated response using response metadata.
 fn stopped_short(asked: &str, resp: &Value) -> String {
   let message = &resp["choices"][0]["message"];
   let written = content(resp)
@@ -479,11 +311,7 @@ fn stopped_short(asked: &str, resp: &Value) -> String {
   }
 }
 
-/// The body sent to `/v1/systemone`, built apart from the request so its shape can
-/// be asserted — a wrong part name is a 400 on every single photo.
-///
-/// The bytes in it are the bytes [`Prompt`] was built from, which is the whole
-/// reason the stripping is not here: this function has nothing to forget.
+/// Build a System One request body.
 fn systemone_body(model: &str, prompt: &Prompt) -> Result<Value> {
   let jpeg = prompt.jpeg().ok_or_else(|| {
     anyhow!(
@@ -492,34 +320,16 @@ fn systemone_body(model: &str, prompt: &Prompt) -> Result<Value> {
     )
   })?;
   Ok(json!({
-    // Required by llama-server's OpenAI-compatible layer, which rejects a
-    // request without it even though the value is never used.
+    // Required by the server protocol.
     "model": model,
-    // `lfm2-d1` — the architecture d1-2B serves as — is the one the endpoint
-    // allows a null state for: the image is the whole state.
+    // The image is the entire state.
     "state": null,
     "images": [Prompt::data_url(jpeg)],
     "questions": decide::render(prompt.asking),
   }))
 }
 
-/// The body sent to `/v1/chat/completions`, built apart from the request so the
-/// shape can be asserted: a wrong part name or an image in the wrong place is a
-/// 400 on every single photo, which is the class of mistake that should not have
-/// to be discovered by a run.
-///
-/// One builder covers both asks that go to it. A caption is typed content parts
-/// with the image *before* the text that refers to it, which is llama.cpp's
-/// multimodal format; an occasion label is text and no image, and so a plain string.
-///
-/// `max_tokens` arrives from `[describe]` rather than being settled here, because
-/// the right ceiling is a fact about the server this request is aimed at — see
-/// [`crate::config::Describe::max_tokens`] for why it is a fuse and not a budget,
-/// and [`stopped_short`] for what happens to an answer that reaches it.
-///
-/// A second ask is a transcript, not a fresh question: the original ask, the
-/// answer that was refused, and the line saying what was wrong with it. See
-/// [`ask`] for why the retry has to change what the model is shown.
+/// Build a chat completion request body.
 fn chat_body(model: &str, prompt: &Prompt, max_tokens: u32) -> Value {
   let content = match prompt.jpeg() {
     Some(jpeg) => json!([
@@ -539,16 +349,9 @@ fn chat_body(model: &str, prompt: &Prompt, max_tokens: u32) -> Value {
     messages.push(json!({ "role": "user", "content": pushed.why }));
   }
   json!({
-    // Required by llama-server's OpenAI-compatible layer, like the decision
-    // request's: a server that routes on the field 404s a name it is not
-    // serving.
+    // Required by the server protocol.
     "model": model,
-    // Greedy. Both prompts are consts and the sampling is not random either, so
-    // the same input gives the same answer: that is what makes a re-run a diff
-    // rather than a fresh roll each time. Liquid's own guidance for the VL
-    // models is temperature 0.1, which is this behaviour with the dice left in.
-    // It is also why a refused answer is asked again *differently* rather than
-    // asked again — see [`Prompt::pushed_back`].
+    // Greedy decoding makes retries deterministic.
     "temperature": 0.0,
     "max_tokens": max_tokens,
     "stream": false,
@@ -556,34 +359,7 @@ fn chat_body(model: &str, prompt: &Prompt, max_tokens: u32) -> Value {
   })
 }
 
-/// Ask a writer for something words-shaped, and ask again over its own answer
-/// when the answer is not what was asked for.
-///
-/// The retry is a transcript, not a fresh question:
-///
-/// ```text
-/// user:       the brief
-/// assistant:  the reply that was refused
-/// user:       what was wrong with it
-/// assistant:  (asked a second time)
-/// ```
-///
-/// Only what `read` makes of the reply happens here. A reply the *server* cut
-/// short never reaches `read` at all: [`Writer::say`] refuses it, because the
-/// text of a truncated answer looks finished and no parser can tell.
-///
-/// `read` is the caller's parser and it returns the sentence, because it is the
-/// only thing that knows which rule was broken: a caption runs on at forty words
-/// and an occasion label at sixty characters, and neither number means anything to a
-/// transport. Telling a model "too long" with no transcript is asking it to guess
-/// which answer is being discussed — and both writer passes are greedy, so a retry
-/// that repeats the first request byte for byte would earn the first answer back
-/// again.
-///
-/// Two asks and no more. A model that cannot answer the question twice has a bad
-/// day or a bad prompt, and the third generation buys nothing — the failure is
-/// counted, the row keeps its NULL, and the next run asks again, which is the same
-/// recovery a transport failure already gets.
+/// Generate text, retrying once with the refused answer as context.
 pub(crate) fn ask<T>(
   writer: &dyn Writer,
   what: &str,
@@ -595,9 +371,7 @@ pub(crate) fn ask<T>(
     Ok(answer) => return Ok(answer),
     Err(why) => why,
   };
-  // Said out loud, because a refusal costs a second generation and a pass that
-  // quietly doubles in length reads as a slow server. The line the operator needs
-  // is the rule, not the shape restated underneath it for the model.
+  // Report the refusal before retrying.
   let because = complaint(&why).to_string();
   eprintln!("{what} refused ({because}); asking again");
   let again = writer
@@ -616,15 +390,12 @@ pub(crate) fn ask<T>(
   })
 }
 
-/// The complaint and nothing else. By construction a refusal's first line names
-/// the rule that broke and the rest is the shape restated for the *model*, which
-/// the operator has already read once.
+/// Extract the operator-facing refusal line.
 fn complaint(refusal: &str) -> &str {
   refusal.lines().next().unwrap_or(refusal)
 }
 
-/// A reply quoted into a message shortened rather than in full, so one bad photo
-/// does not write a paragraph to stderr.
+/// Shorten text for an error message.
 pub(crate) fn brief_text(text: &str) -> String {
   let mut shown: String = text.chars().take(200).collect();
   if shown.chars().count() < text.chars().count() {
@@ -633,9 +404,7 @@ pub(crate) fn brief_text(text: &str) -> String {
   shown
 }
 
-/// The reply's text. Usually a string; some OpenAI-compatible servers hand back
-/// the content parts array instead, and joining them is three lines rather than a
-/// photo that looks like it cannot be captioned.
+/// Extract text from a response, including content-part arrays.
 fn content(resp: &Value) -> Option<String> {
   let content = &resp["choices"][0]["message"]["content"];
   match content {
@@ -659,9 +428,7 @@ struct Failure {
   worth_retrying: bool,
 }
 
-/// One request is one read per question, so a retry is cheap and a dropped photo
-/// is not. A 4xx is our payload's fault and will fail identically, so only
-/// trouble (no answer at all), 429 and 5xx are worth another go.
+/// Whether another attempt could help.
 fn retryable(status: Option<u16>) -> bool {
   match status {
     None => true,
@@ -677,10 +444,7 @@ fn retry_now(err: &str, attempt: u32, what: &str) {
   std::thread::sleep(Duration::from_secs(u64::from(attempt)));
 }
 
-/// The status is read here rather than by ureq's `http_status_as_error`, which
-/// reports the bare code: when the server rejects a photo it says why in the
-/// body ("image too large", "unknown question"), and that sentence is the only
-/// thing that makes a per-photo error actionable.
+/// POST JSON and preserve useful server error details.
 fn post(
   agent: &Agent,
   endpoint: &str,
@@ -710,17 +474,11 @@ fn post(
       worth_retrying: retryable(Some(status)),
     });
   }
-  // Only a 2xx body reaches here, so a failure is a truncated read rather
-  // than a rejected request.
+  // Treat unreadable 2xx bodies as transport failures.
   resp.body_mut().read_json::<Value>().map_err(transport)
 }
 
-/// `[model].url` and `[describe].url` are the server's base URL, but pasting
-/// llama-server's OpenAI-compatible `/v1` prefix along with it is an easy mistake
-/// and a costly one: every photo in the run comes back 404, because the path
-/// built here is `{base}/v1/{path}`. Accepting both spellings costs three lines,
-/// and both endpoints (`systemone` for the decision model, `chat/completions` for
-/// the one that writes) go through it, so neither can forget to.
+/// Build an endpoint URL, accepting an optional `/v1` suffix.
 pub(crate) fn endpoint(url: &str, path: &str) -> String {
   let mut base = url.trim_end_matches('/');
   while let Some(stripped) = base.strip_suffix("/v1") {
@@ -729,17 +487,7 @@ pub(crate) fn endpoint(url: &str, path: &str) -> String {
   format!("{base}/v1/{path}")
 }
 
-/// POST one JSON body and read one JSON reply, with the retry policy: trouble
-/// (no answer at all), 429 and 5xx are tried up to `ATTEMPTS` times, a 4xx is our
-/// payload's fault and will fail identically, so the operator hears about it once
-/// per photo instead of three times.
-///
-/// Shared by both models on purpose. The retry rule is a fact about HTTP and a
-/// stalled inference box, not a fact about decision-making versus captioning, and
-/// the two runs are otherwise slow enough that a divergent policy would go unseen
-/// for a library's worth of photos. `what` labels the retry line, so "model
-/// request failed" and "caption request failed" stay tellable apart in a log that
-/// interleaves them.
+/// POST JSON with the shared retry policy.
 fn post_json(
   agent: &Agent,
   url: &str,
@@ -765,13 +513,7 @@ fn post_json(
   }
 }
 
-/// The two fakes every test in this crate speaks to instead of a server.
-///
-/// A closure each, because what makes a test worth reading is the script in it —
-/// this photo is a blur, this occasion is called `birthday party` — and the
-/// bookkeeping a scenario needs is the scenario's own. The traits are the point:
-/// the pipeline cannot tell a fake from `Http`, so what a test drives is the code
-/// that ships, not a shim written for the test.
+/// Test judge driven by a closure.
 #[cfg(test)]
 pub(crate) struct FakeJudge<F>(pub(crate) F);
 
@@ -779,18 +521,13 @@ pub(crate) struct FakeJudge<F>(pub(crate) F);
 impl<F: Fn(&[u8]) -> Result<Answers> + Send + Sync> Judge
   for FakeJudge<F>
 {
-  /// The photo, packet-free — the same thing `Http` is handed, which is the whole
-  /// reason a fake can stand in for it.
+  /// Pass the sanitized JPEG to the fake.
   fn ask(&self, prompt: &Prompt) -> Result<Answers> {
     (self.0)(prompt.jpeg().unwrap_or_default())
   }
 }
 
-/// See [`FakeJudge`].
-///
-/// This one numbers the asks, because the naming pass's interesting failure is
-/// *which* request went wrong: a dead endpoint is eight refusals in a row with
-/// nothing written between them, and one bad occasion among nineteen is not.
+/// Test writer driven by a closure and request counter.
 #[cfg(test)]
 pub(crate) struct FakeWriter<F> {
   /// `(which call, what it was shown) -> the reply`.
@@ -809,8 +546,7 @@ impl<F: Fn(usize, &Prompt) -> Result<String> + Send + Sync>
     }
   }
 
-  /// How many asks came through. This is how a test proves a photo or an occasion
-  /// never reached a model at all.
+  /// Number of requests received.
   pub(crate) fn asked(&self) -> usize {
     self.asked.load(Ordering::Relaxed)
   }
@@ -834,8 +570,7 @@ mod tests {
   use base64::engine::general_purpose::STANDARD;
   use std::sync::Mutex;
 
-  /// A stamped JPEG: what is sitting in `final/`, and what must never reach a
-  /// server.
+  /// Build stamped and sanitized JPEG fixtures.
   fn stamped() -> (Vec<u8>, Vec<u8>) {
     let prov = provenance::Provenance {
       sha256: Some("a".repeat(64)),
@@ -854,11 +589,7 @@ mod tests {
     (stamped, unstamped)
   }
 
-  /// The preamble's invariant, stated once, for both models: a `Prompt` cannot
-  /// hold a packet, so no request can carry one. This is the assertion standing
-  /// between a config change and thirty thousand source paths leaving the machine
-  /// — and between a recaptioning and a model handed its own last answer to
-  /// copy.
+  /// Check that prompts never contain provenance packets.
   #[test]
   fn a_prompt_cannot_be_built_out_of_a_stamped_jpeg() {
     let (stamped, unstamped) = stamped();
@@ -879,8 +610,7 @@ mod tests {
     }
   }
 
-  /// The shape `/v1/systemone` needs, asserted rather than discovered by paying
-  /// for a run to find it.
+  /// Check the System One request shape.
   #[test]
   fn the_decision_body_carries_the_photo_and_every_question() {
     let jpeg = provenance::fake_jpeg();
@@ -896,8 +626,6 @@ mod tests {
       .expect("a data url")
       .to_string();
     assert_eq!(STANDARD.decode(data).unwrap(), jpeg);
-    // Every question in the set, and each with the criteria that pin down what yes
-    // means.
     let questions = body["questions"].as_object().unwrap();
     assert_eq!(questions.len(), QUESTIONS.len());
     for q in QUESTIONS.iter() {
@@ -909,12 +637,7 @@ mod tests {
     }
   }
 
-  /// The shape of a revisit: one question sent, one answer awaited.
-  ///
-  /// This is what lets a migration ask about a photo it already decided. Read
-  /// against the whole set, a reply holding one answer is a server failure — so the
-  /// request and the read have to be keyed to the same slice, and that slice is what
-  /// a `Prompt` carries rather than what the transport assumes.
+  /// Check that one question forms a complete request.
   #[test]
   fn one_question_is_a_whole_request() {
     let jpeg = provenance::fake_jpeg();
@@ -932,15 +655,14 @@ mod tests {
       questions["golden_hour"]["criteria"]["true"],
       question.yes
     );
-    // The photo is the photo, and packet-free as ever: what a backfill hands in is a
-    // stamped keeper read out of `final/`, which is the one file that must not leave.
+    // Backfill input must also be packet-free.
     let marker = b"Exif\0\0";
     let sent = prompt.jpeg().expect("the photo");
     assert!(
       !sent.windows(marker.len()).any(|w| w == marker),
       "the request carries no provenance"
     );
-    // And a reply with only this answer in it is a complete reply.
+    // One answer is a complete reply for this request.
     let resp =
       json!({ "answers": { "golden_hour": { "noul": 0.75 } } });
     let answers =
@@ -948,9 +670,7 @@ mod tests {
     assert_eq!(answers.to_json(), r#"{"golden_hour":0.75}"#);
   }
 
-  /// What the request has to get right for llama.cpp's multimodal endpoint, and
-  /// what it has to get wrong for every photo in the run to fail: the image
-  /// travels as a data URL, and it goes before the text that refers to it.
+  /// Check the multimodal request shape.
   #[test]
   fn the_caption_body_puts_the_image_before_the_question() {
     let jpeg = provenance::fake_jpeg();
@@ -968,27 +688,19 @@ mod tests {
     let got = parts[0]["image_url"]["url"]
       .as_str()
       .expect("a data url the server can decode");
-    // The JPEG itself, inline: a path is not something a server on another box
-    // can read.
+    // The server cannot read a local path.
     assert_eq!(got, want);
     assert_eq!(parts[1]["type"], "text");
     assert_eq!(parts[1]["text"], "describe it");
-    // Greedy, so a caption is comparable between runs rather than a fresh roll
-    // each time — and bounded only by a fuse.
+    // Greedy and bounded generation.
     assert_eq!(body["temperature"], 0.0);
     assert_eq!(body["stream"], false);
     assert_eq!(body["messages"].as_array().unwrap().len(), 1);
-    // The ceiling used to be sized for the answer, and a thinking model spends
-    // its budget before it answers — this server spends ~56 tokens deciding to
-    // reply `OK` — so every keeper came back with an empty `content` at HTTP 200.
+    // Check the configured generation ceiling.
     assert_eq!(body["max_tokens"], DEFAULT_MAX_TOKENS);
   }
 
-  /// The two ways to get this number wrong, one of which silently blanked a
-  /// library: too small and a thinking model never gets to answering, too large
-  /// and a greedy decoder in a repetition loop runs until the server's context is
-  /// gone, on a slot every other worker is queued behind. The default sits between
-  /// them, and an answer that reaches it is refused rather than stored.
+  /// Check the generation ceiling's bounds.
   #[test]
   fn the_fuse_sits_between_a_caption_and_a_runaway_loop() {
     assert!(
@@ -1005,10 +717,7 @@ mod tests {
     );
   }
 
-  /// An occasion label is the same endpoint with no image, which is the whole
-  /// reason naming a library costs a sentence rather than three hundred
-  /// photographs: the frames were looked at by the pass that wrote the captions
-  /// the brief quotes.
+  /// Check that text-only label requests carry no image.
   #[test]
   fn the_label_body_carries_the_name_and_no_image() {
     let body = chat_body(
@@ -1021,8 +730,7 @@ mod tests {
     assert_eq!(body["max_tokens"], DEFAULT_MAX_TOKENS);
     assert_eq!(body["stream"], false);
     assert_eq!(body["messages"][0]["role"], "user");
-    // Text, not the caption step's typed content parts: naming reads the
-    // library, and an image here would be the whole cost of the step.
+    // Text-only request.
     assert_eq!(body["messages"][0]["content"], "the finished brief");
     assert!(
       body["messages"][0]["content"].as_array().is_none(),
@@ -1030,10 +738,7 @@ mod tests {
     );
   }
 
-  /// The retry has to change the ask. Both writer passes are greedy, so a second
-  /// request that repeats the first gets the first answer back again; the only
-  /// thing that makes the retry a different question is the model's own reply
-  /// under its own ask, and one sentence about it.
+  /// Check that a retry includes the refused answer and reason.
   #[test]
   fn the_second_ask_shows_the_model_its_own_answer() {
     const TOO_LONG: &str =
@@ -1057,8 +762,7 @@ mod tests {
     );
     assert_eq!(messages[2]["role"], "user");
     assert_eq!(messages[2]["content"], TOO_LONG);
-    // The photo rides along, and packet-free: it is the same question, and a
-    // caption asked without the picture is a different one.
+    // The original image remains in the retry.
     let parts = messages[0]["content"].as_array().unwrap();
     assert_eq!(parts[0]["type"], "image_url");
     assert!(parts[0]["image_url"]["url"]
@@ -1067,8 +771,7 @@ mod tests {
       .starts_with("data:image/jpeg;base64,"));
   }
 
-  /// The punt, driven end to end: refused once, asked again once, and a second
-  /// refusal is a counted failure rather than a third generation.
+  /// Check the one-retry policy end to end.
   #[test]
   fn a_refused_answer_is_asked_again_and_then_given_up_on() {
     const TOO_LONG: &str =
@@ -1078,8 +781,7 @@ mod tests {
         .then(|| reply.to_string())
         .ok_or_else(|| TOO_LONG.to_string())
     };
-    // The second request is watched from the inside: what the model is told is
-    // the parser's own reason, not a sentence the caller had lying around.
+    // Capture the retry's transcript.
     let told = Mutex::new(None);
     let rambling = FakeWriter::new(|n, prompt| {
       if n == 1 {
@@ -1111,9 +813,7 @@ mod tests {
     );
     assert_eq!(pushed.why, TOO_LONG);
 
-    // Same reply twice: two asks is the whole policy, and the row keeps its NULL
-    // so a later run tries again — with the reason, so the line says what the
-    // model did wrong rather than only that it failed.
+    // Check the second refusal is returned.
     let stubborn = FakeWriter::new(|_, _| {
       Ok("on and on and on and on".to_string())
     });

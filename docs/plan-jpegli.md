@@ -6,7 +6,7 @@
 >
 > **So: the encoder is a binary on the machine, invoked.** `cjpegli`, the vendor's own tool. Not a wrapper around somebody's imitation of the encoder — the encoder. What that costs is named in step 1, not waved away.
 
-**Premise: what encodes a JPEG today.** `encode_jpeg` in `src/pipeline.rs:3269` — `image`'s `JpegEncoder`, baseline, standard Huffman tables, fixed 4:2:2 chroma subsampling, Annex K quant tables scaled by the quality number. Two callers and no others: `pipeline.rs:3011` (keeper or exclusion) and `thumbs.rs:126,142` (the thumbnail). `[output].quality` is 92 and `[thumbs].quality` is 72. That one function is the entire subject of this plan.
+**Premise: what encodes a JPEG today.** `encode_jpeg` in `src/pipeline.rs` — `image`'s `JpegEncoder`, baseline, standard Huffman tables, fixed 4:2:2 chroma subsampling, Annex K quant tables scaled by the quality number. Its call sites are `process_one` for keepers and exclusions, plus `thumbs::encode` and `thumbs::render` for thumbnails. `[output].quality` is 92 and `[thumbs].quality` is 72. That one function is the entire subject of this plan.
 
 ## What the swap buys, and what it costs
 

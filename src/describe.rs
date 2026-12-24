@@ -1,11 +1,6 @@
-//! Descriptions: alt text for the keepers, written by a model that can write.
+//! Generate alt text and landmark hints for keepers.
 //!
-//! A prompt and a parser. The request, the retries, and the stripping of
-//! provenance that makes a photo safe to send anywhere all live behind
-//! [`crate::model::Writer`], which this module is handed.
-//!
-//! Why a second model, why keepers only, and why a wrong caption costs nothing:
-//! [docs/internals.md](../docs/internals.md#describe).
+//! See [the caption notes](../docs/internals.md#describe).
 
 use crate::config::Describe;
 use crate::manifest::{CaptionCounts, Manifest};
@@ -19,25 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The caption prompt, fixed in the binary.
-///
-/// A `const` for the same reason the sixteen questions are code rather than
-/// config: two runs of the same photo have to be comparable, a prompt that drifts
-/// through somebody's config file makes a re-run unreviewable, and the diff is the
-/// place a change belongs.
-///
-/// It refuses three things on purpose — names, brands, relationships — because
-/// the model has no way to know them and no later step gives it one. A caption
-/// that guesses is worse than no caption: the guess is stored as fact and read
-/// aloud to someone who cannot see the photo. So the caption has to live with "a
-/// woman", and naming people stays where it belongs, in the deferred identity
-/// work.
-///
-/// Both answers come out of one generation. A landmark is not a `noul` question
-/// because a name is not a yes/no: a question can only be wrong quietly, whereas
-/// "Golden Gate Bridge" in a field called `landmark` is a claim a human can see
-/// and correct. Costing no extra request is the point of hanging it off the
-/// caption instead of asking separately. It is still a hint, never a fact.
+/// Caption prompt, kept in code so runs use the same wording.
 pub const PROMPT: &str = concat!(
   "Describe this photo for someone who cannot see it, in one or two sentences \
    and 15 to 25 words: what is in the frame, not what it means.\n",
@@ -49,24 +26,14 @@ pub const PROMPT: &str = concat!(
   "LANDMARK: <one recognisable landmark in the frame, or none>",
 );
 
-/// The shape restated, because both refusals end the same way: a model shown only
-/// a complaint fixes the complaint and leaves the format broken.
+/// Format reminder used when a reply is rejected.
 const SHAPE: &str = concat!(
   "Reply with exactly two lines and no other text:\n",
   "ALT: <one or two sentences, 15 to 25 words>\n",
   "LANDMARK: <one recognisable landmark in the frame, or none>",
 );
 
-/// Sent back to a model whose caption ran on.
-///
-/// Length is a rule of this file's, not the transport's: the request's own ceiling
-/// is a fuse sized for a runaway rather than for the answer
-/// ([`crate::config::Describe::max_tokens`]), because a thinking model spends its
-/// budget before it answers. So "too long" is a fact about the caption, decided
-/// here, and not something a byte count in a request can tell anybody.
-///
-/// The shape is a `const` shared by both refusals rather than a copy in each, so
-/// neither can drift from [`PROMPT`] above them.
+/// Explain an overlong caption and request the expected shape.
 fn too_long() -> String {
   refused("Your caption is too long.")
 }
@@ -76,48 +43,26 @@ fn not_a_caption() -> String {
   refused("That is not a caption.")
 }
 
-/// The rule that broke, with the shape restated under it.
-///
-/// Both refusals end with the same three lines, and `SHAPE` is one const rather
-/// than a copy in each so the two cannot drift from the prompt above them.
+/// Add the expected response shape to a refusal.
 fn refused(why: &str) -> String {
   format!("{why}\n{SHAPE}")
 }
 
-/// Ceiling on a caption, in words. The prompt asks for 15 to 25; this is the point
-/// where "the model went on" is a fact rather than a quibble about style.
-///
-/// Alt text is read aloud, so length is an accessibility problem and not only a
-/// tidy-data one. Over it the reply goes back to the model ([`crate::model::ask`])
-/// rather than being cut short: half a sentence is what a screen reader would get,
-/// and a refusal leaves `alt` NULL, so the next run asks again.
+/// Maximum alt-text length; overlong replies are retried.
 const MAX_ALT_WORDS: usize = 40;
 
-/// Ceiling on a landmark claim. Three words is the ask and six is the leash.
-///
-/// Longer means the model is writing *about* the place — "this appears to be the
-/// Golden Gate Bridge, which is in San Francisco" — and a paragraph in a column
-/// called `landmark` reads as something the tool knows. The parser's standing rule
-/// applies: keep the description, drop the claim.
+/// Maximum landmark claim length; longer claims are discarded.
 const MAX_LANDMARK_WORDS: usize = 6;
 
 /// One generated caption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caption {
   pub alt: String,
-  /// A recognisable place, or `None` for both "looked and nothing was
-  /// recognisable" and "never looked" — one value rather than two that can
-  /// disagree, which is why the prompt's `none` is never stored.
+  /// Recognisable place, if the model supplied one.
   pub landmark: Option<String>,
 }
 
-/// Read one reply as a caption, or say which rule it broke — and that sentence is
-/// what goes back to the model with its own answer attached.
-///
-/// Only the caption's length is a refusal here. A landmark claim that ran on is
-/// dropped inside `parse` and the reply stands: the description beside it is worth
-/// more than the claim, and asking the model again over a field nobody reads as a
-/// fact would cost a second generation to recover nothing.
+/// Parse a caption, rejecting invalid shape or excessive alt-text length.
 fn read(reply: &str) -> Result<Caption, String> {
   let shot = parse(reply).ok_or_else(not_a_caption)?;
   if shot.alt.split_whitespace().count() > MAX_ALT_WORDS {
@@ -126,33 +71,18 @@ fn read(reply: &str) -> Result<Caption, String> {
   Ok(shot)
 }
 
-/// Ask the writer about one JPEG: two lines back, or one more ask over the first
-/// answer if what came back is not two usable lines.
-///
-/// All of what is left here is the two halves of one sentence: the prompt that
-/// asks for them, and the parser that reads them out of whatever shape the reply
-/// arrived in. The request, the retry, and the stripping of provenance that makes
-/// the prompt safe to send at all are [`crate::model`]'s — which is the same
-/// division [`crate::occasion`] uses, and for the same reason: the interesting
-/// thing about a caption is what it claims, not how it was posted.
+/// Generate a caption for one JPEG.
 pub fn caption(writer: &dyn Writer, jpeg: &[u8]) -> Result<Caption> {
   ask(writer, "description", &Prompt::image(PROMPT, jpeg)?, read)
 }
 
-/// Which field a line opens, if any.
-///
-/// Tolerant of the markdown a chat model dresses a label in — `**Alt:**`,
-/// `- landmark:`, a stray backtick — because the alternative is losing a good
-/// caption over formatting. A line that merely happens to contain a colon ("Two
-/// people: a woman and a child") is not a field: only a name the prompt asked for
-/// counts.
+/// Parse a prompt label, tolerating common Markdown formatting.
 fn field(line: &str) -> Option<(Field, &str)> {
   let head = line.trim_start_matches([
     ' ', '\t', '*', '#', '>', '`', '"', '\'', '-', '\u{2022}',
   ]);
   let at = head.find(':')?;
-  // The label has to be a label. A 40-character word before the colon is a
-  // sentence with a colon in it.
+  // A long label is prose, not a field.
   if at > 16 {
     return None;
   }
@@ -173,14 +103,7 @@ enum Field {
   Landmark,
 }
 
-/// The two lines the prompt asked for, out of whatever the model sent.
-///
-/// The safe direction is always the same one: keep the description, drop the
-/// claim. An unlabelled reply never yields a landmark, because inventing a place
-/// name out of a paragraph that never made one is the failure this step cannot
-/// afford — the plan's gate for this model is *reading captions for invented
-/// detail*, and storing invented detail in a column called `landmark` dresses it
-/// up as something the tool knows.
+/// Extract alt text and an optional landmark from a reply.
 fn parse(reply: &str) -> Option<Caption> {
   let mut alt: Vec<&str> = Vec::new();
   let mut landmark: Option<&str> = None;
@@ -196,16 +119,13 @@ fn parse(reply: &str) -> Option<Caption> {
         saw_alt = true;
         alt.push(rest);
       }
-      // The first answer stands: a model that second-guesses itself into a second
-      // `LANDMARK:` line is offering a guess on top of a claim.
+      // Keep the first landmark claim.
       Some((Field::Landmark, rest)) if landmark.is_none() => {
         landmark = Some(rest)
       }
       Some(_) => {}
       None => {
-        // An unlabelled line after `ALT:` and before `LANDMARK:` is the caption
-        // carrying over another line. Anywhere else it is prose nobody labelled,
-        // which becomes the whole description when there is no `ALT:` at all.
+        // Continue alt text within its section; otherwise collect prose.
         if saw_alt && landmark.is_none() {
           alt.push(line);
         } else {
@@ -220,39 +140,27 @@ fn parse(reply: &str) -> Option<Caption> {
   let alt = clean(&alt.join(" "))?;
   let landmark = landmark
     .and_then(clean)
-    // A claim the length of a sentence is the model talking *about* a place
-    // rather than naming one, and a paragraph sitting in a column called
-    // `landmark` reads like something the tool knows.
+    // Discard sentence-length place claims.
     .filter(|claim| {
       claim.split_whitespace().count() <= MAX_LANDMARK_WORDS
     })
-    // `none` and its spellings are NULL, so "looked, no claim" and "never
-    // looked" stay one value.
+    // Treat all decline spellings as no landmark.
     .filter(|claim| !no_claim(claim));
   Caption { alt, landmark }.separated()
 }
 
 impl Caption {
-  /// Split a claim out of a caption when the model put both answers on one line.
-  ///
-  /// The prompt asks for two lines and most models obey; one that does not still
-  /// separates the two halves with the word `LANDMARK`, and leaving that in place
-  /// puts "landmark none" at the end of a sentence a screen reader reads aloud.
-  /// Only reached when there was no `LANDMARK:` line to read, so the labelled case
-  /// never passes through here.
+  /// Separate a landmark embedded in the alt text.
   fn separated(self) -> Option<Self> {
     if self.landmark.is_some() {
       return Some(self);
     }
-    // `to_ascii_lowercase` maps byte for byte, so the offset it finds is a valid
-    // one in the original — and the nine bytes of the label are ASCII, so cutting
-    // there cannot land inside a character.
+    // The ASCII label offset is valid in the original string.
     let lower = self.alt.to_ascii_lowercase();
     let Some(at) = lower.find("landmark:") else {
       return Some(self);
     };
-    // A reply that is nothing but a label is a claim with no description: a
-    // failure, so the photo keeps its NULL and the next run asks again.
+    // A label without description is not a caption.
     let head = clean(&self.alt[..at])?;
     let claim = clean(&self.alt[at + "landmark:".len()..])
       .filter(|claim| !no_claim(claim));
@@ -263,19 +171,12 @@ impl Caption {
   }
 }
 
-/// Collapse the whitespace and take off the wrapping a chat model adds: `**`
-/// bold, surrounding quotes, a code fence's backticks. Shared with the naming
-/// pass, which reads the same kind of reply off the same kind of model.
+/// Normalize whitespace and remove common chat formatting.
 pub(crate) fn clean(text: &str) -> Option<String> {
   let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
-  // Bold markers go from *inside* the sentence as well as around it, because alt
-  // text is read aloud: a screen reader says "asterisk asterisk", and a model that
-  // emphatically captions **a woman** is not putting markdown there on purpose. A
-  // lone `*` stays, since that may be a real character someone typed.
+  // Remove bold markers so screen readers do not announce them.
   let one = one.replace("**", "");
-  // Whitespace is in the pattern rather than a separate pass, because the
-  // wrapping nests: `** "**a caption** "` has a space *between* two kinds of
-  // decoration, and trimming the spaces afterwards would leave the quotes on.
+  // Trim nested wrapping in one pass.
   let bare = one.trim_matches(|c: char| {
     c.is_whitespace()
       || matches!(
@@ -293,21 +194,7 @@ pub(crate) fn clean(text: &str) -> Option<String> {
   (!bare.is_empty()).then(|| bare.to_string())
 }
 
-/// Whether a landmark answer is really `none`.
-///
-/// The prompt asks for the word, and a small model declines in whichever way felt
-/// right: `none visible.`, `N/A`, `No landmark.`, `not recognisable`. Every one of
-/// them means NULL, because a stored "none" and a NULL would be two spellings of
-/// the same fact, and the second would need its own filter in every query
-/// downstream.
-///
-/// The first word decides, and that is deliberately narrow: `Notre Dame` begins
-/// with the letters of a decline and is exactly the answer worth keeping.
-///
-/// Shared with the naming pass, which needs the same judgement for the same
-/// reason — and pays more for getting it wrong, because having a label is what
-/// takes an occasion off the naming queue, so a stored decline quietly retires the
-/// afternoon from every later pass as well as mislabelling it.
+/// Whether text is a decline rather than a place name.
 pub(crate) fn no_claim(text: &str) -> bool {
   let lower = text.to_ascii_lowercase();
   let bare = lower
@@ -329,38 +216,23 @@ pub(crate) fn no_claim(text: &str) -> bool {
   )
 }
 
-/// What a caption pass did.
+/// Results of one caption pass.
 #[derive(Debug)]
 pub struct Pass {
   /// Captions written this run.
   pub described: usize,
-  /// Keepers whose file already said exactly what the model said, so no JPEG was
-  /// rewritten. A recaptioning over a prompt nobody changed is all of these and
-  /// none of the writing, which is the number that proves it: the pass that can
-  /// rewrite the library is the one that should never change it without meaning
-  /// to.
+  /// Files whose contents already matched.
   pub unchanged: usize,
-  /// Photos whose generation failed. Their rows are untouched — `alt` is still
-  /// NULL — so the next run with `[describe].enabled` tries them again, which is
-  /// the only reason a failure here is recoverable rather than permanent.
+  /// Failed generations; their rows remain retryable.
   pub failed: usize,
-  /// Captions generated for a photo that left the library while it was being
-  /// described. The write found no row: nothing is wrong, but the GPU time was
-  /// spent on nothing and it is worth one number.
+  /// Photos that left the library during generation.
   pub abandoned: usize,
-  /// Where the library stands when the pass finishes, keepers included.
+  /// Current library counts.
   pub counts: CaptionCounts,
 }
 
 impl Pass {
-  /// The line a caption pass prints, in the middle of which the operator decides
-  /// whether to let it run overnight.
-  ///
-  /// `of N keepers` is the part that has to be on the line: "312 described" alone
-  /// reads like a finished library, and at 8900 keepers it is a quarter of the
-  /// way through an afternoon of inference. `failed` is hidden at zero and never
-  /// hidden otherwise, because the failure is provisional and the operator needs
-  /// to know the next run will try again.
+  /// Format caption progress and failure counts.
   pub fn line(&self) -> String {
     let mut parts = vec![
       format!("captions: {} written", self.described),
@@ -389,45 +261,25 @@ impl Pass {
   }
 }
 
-/// How many keepers may fail before the pass stops, so long as nothing has
-/// succeeded.
-///
-/// The rule asks nothing about *why* a caption failed, which is what makes it
-/// safe to act on: a captioner that is genuinely up does not fail on eight
-/// different JPEGs while succeeding on none of them. When it does, the fault is
-/// the pairing rather than the photos — a `[describe].url` pointing at nothing,
-/// a host that is merely routable, or a `[describe].name` that a server routing
-/// on the field answers 404 to. Spent one photo at a time that is days of
-/// inference producing nothing, and every one of those failures leaves `alt`
-/// NULL, so the next run queues the entire library again.
-///
-/// `pub(crate)` rather than private because the deciding model's pass in
-/// [`crate::pipeline`] stops on the same count: two passes, two rules, one number
-/// worth arguing about in one place.
+/// Stop a caption pass after eight failures with no successes.
 pub(crate) const ABORT_AFTER: usize = 8;
 
-/// Whether the pass has proved the endpoint useless rather than merely unlucky.
-///
-/// Shared by both passes that speak to the writing model — captions over keepers
-/// and labels over occasions — because they are guarding the same failure: a server
-/// that cannot answer, discovered one request at a time, with nothing written in
-/// between.
+/// Whether the writing endpoint has failed without a success.
 pub(crate) fn give_up(succeeded: usize, failed: usize) -> bool {
   succeeded == 0 && failed >= ABORT_AFTER
 }
 
-/// How one keeper turned out, as far as the queue is concerned.
+/// Outcome for one caption target.
 enum Outcome {
   /// A caption reached a row.
   Described,
-  /// A caption was generated and had nowhere to go: the photo left the library
-  /// while the model was writing it.
+  /// The photo left the library during generation.
   Abandoned,
-  /// No caption. Provisional — `alt` is still NULL, so the next run asks again.
+  /// No caption; the next run can retry.
   Failed,
 }
 
-/// What a finished pool did, before anyone asks how the library looks.
+/// Results from a drained caption pool.
 #[derive(Debug)]
 struct Drained {
   described: usize,
@@ -435,14 +287,7 @@ struct Drained {
   abandoned: usize,
 }
 
-/// One line of the pool's progress, spelled out apart from the worker loop so the
-/// shape is assertable the way [`crate::progress::Beat::line`] is: stdout is a poor
-/// place to discover that the counts and the clock came out in the wrong order.
-///
-/// The clock, the rate and the forecast are the pass's own and averaged across
-/// `workers` threads, which is the number that predicts when this finishes. A
-/// per-photo timing would be the more interesting thing to print and the less useful
-/// one, since a pool of threads is never working on one photo.
+/// Format one pool progress line.
 fn progress_line(
   n: usize,
   total: usize,
@@ -456,26 +301,7 @@ fn progress_line(
   )
 }
 
-/// Hand `targets` to `workers` threads and report what came back.
-///
-/// The work is a parameter so that the interesting part of this — a queue taken
-/// from the front, a shared flag that makes every worker stop as soon as one of
-/// them proves the endpoint useless, and the two counters the stop is keyed on —
-/// can be *driven* rather than provisioned. Testing it through `run` means
-/// handing the pass a server that refuses every request, which means binding a
-/// port, which a sandboxed build host refuses with EACCES; a test written that
-/// way reports green while checking nothing. The stopping rule is a state
-/// machine, and a state machine should be tested by moving it, not by standing up
-/// infrastructure behind it.
-///
-/// The stop is checked before taking the next item, so at most one request per
-/// worker is in flight when it goes up. That is the right shape rather than
-/// sloppiness: an in-flight generation is already paid for, and its result is
-/// counted like any other.
-///
-/// Workers take one item at a time rather than a static slice of the list:
-/// captions vary more in cost than decision requests do, and handing out chunks
-/// leaves one thread finishing a minute after the rest went idle.
+/// Run caption work across a worker pool.
 fn drain<T, Work>(
   targets: Vec<T>,
   workers: usize,
@@ -486,26 +312,15 @@ where
   Work: Fn(&T) -> Outcome + Sync,
 {
   let total = targets.len();
-  // Read at every progress line, so the count on those lines has something to be
-  // divided by. Not a `Beat`: this pool has counts of its own to show, which is what
-  // makes its lines. But the clock is spelled the same way everywhere else.
+  // Track progress for this pool's own progress lines.
   let started = Instant::now();
   let described = AtomicUsize::new(0);
   let failed = AtomicUsize::new(0);
   let abandoned = AtomicUsize::new(0);
   let done = AtomicUsize::new(0);
-  // Set by the first worker that proves the endpoint useless (see `give_up`), so
-  // the others stop pulling instead of grinding through a queue whose fate is
-  // already decided. Requests already in flight still finish.
+  // Stop taking new work after repeated endpoint failures.
   let stop = AtomicBool::new(false);
-  // Scoped, so the workers borrow the queue and the counters instead of each
-  // needing its own `Arc`: this pool outlives none of them. Nothing is `move`d —
-  // every worker takes a shared borrow, which is what `thread::scope` allows and
-  // plain `thread::spawn` would not.
-  //
-  // Taken from the *front*: the queue arrives oldest first, and popping the back
-  // would caption the library in reverse — which matters, because `alt` is the
-  // resume marker and this decides which end of it you hold when a run stops.
+  // Scoped workers share the queue and counters; take targets oldest first.
   let queue = Mutex::new(VecDeque::from(targets));
   std::thread::scope(|scope| {
     let mut handles = Vec::new();
@@ -533,8 +348,7 @@ where
           described.load(Ordering::Relaxed),
           failed.load(Ordering::Relaxed),
         );
-        // A worker that gives up prints its own line whatever the stride is, so
-        // the reason for stopping lands under a count that already shows it.
+        // Report a stop immediately.
         if stopping || n.is_multiple_of(25) || n == total {
           println!(
             "{}",
@@ -566,17 +380,7 @@ where
   })
 }
 
-/// Describe every keeper that has never been described — or, with `all`, every
-/// keeper at all, which is what a changed prompt produces: the sentences on record
-/// are answers to a question nobody is asking any more.
-///
-/// The rows are already placed and already in a folder by the time this runs, and it
-/// writes two columns plus the caption into the JPEG itself — the only pass in the
-/// tool that revisits a finished file. Placement stays the folders' business: nothing
-/// changes folder because of what a caption said.
-///
-/// It gives up after `ABORT_AFTER` failures with no successes: a wrong server is
-/// worth eight requests and an error, not the library.
+/// Describe keepers that need captions.
 pub fn run(
   manifest: &Manifest,
   writer: &dyn Writer,
@@ -595,29 +399,16 @@ pub fn run(
     });
   }
 
-  // The pool's whole job, one keeper at a time: read the JPEG we wrote, ask for
-  // a caption, put it in the file, put it on the row. Failures are reported here
-  // rather than returned, because one unreadable photo is not a reason to stop the
-  // pass — only `give_up` is. The file is written inside `describe_one`, ahead of
-  // the column, so a failure between the two re-pays a generation rather than
-  // losing a caption.
+  // Keep per-photo failures local to the pass.
   let workers = cfg.workers.min(targets.len());
-  // Not a fourth `Outcome`: the queue's three states are about the row and the
-  // generation, and whether the *file* changed is a fact about the JPEG beside
-  // them, so `drain` stays about the queue. Counted on the arm that says the row
-  // took the caption, so a keeper that went away mid-generation is not in both
-  // numbers and the counts a pass prints still add up to the keepers it worked on.
+  // Count unchanged files separately from queue outcomes.
   let unchanged = AtomicUsize::new(0);
   let drained = drain(targets, workers, |target| {
     match describe_one(writer, &target.out_path) {
       Ok(out) => {
         let rewrote = out.bytes.is_some();
         note_packet(&target.out_path, &out.rest);
-        // The row's `out_bytes` is a claim about this file, and the caption
-        // just changed it. It goes in ahead of the caption for the same reason
-        // the file does: a keeper whose sentence landed and whose size did not
-        // is a half-written update, and the size is the half nothing else
-        // corrects.
+        // Keep the recorded output size in sync.
         if let Some(bytes) = out.bytes {
           if let Err(error) =
             manifest.set_out_bytes(&target.src_path, bytes)
@@ -639,9 +430,7 @@ pub fn run(
             }
             Outcome::Described
           }
-          // The row went away mid-generation: nothing is broken, but the caption
-          // was written for a photo that is no longer here. It is in the JPEG too
-          // now, which is the better of the two places to have left it.
+          // The photo left during generation.
           Ok(false) => Outcome::Abandoned,
           Err(e) => {
             eprintln!(
@@ -662,14 +451,9 @@ pub fn run(
     }
   })?;
 
-  // Re-checked here rather than inside the pool: a request already in flight
-  // when the stop went up may still have succeeded, and then the endpoint works
-  // and the pass merely got out of its own way. Nothing is claimed here that the
-  // counters printed above don't support.
+  // Recheck after in-flight requests finish.
   if give_up(drained.described, drained.failed) {
-    // Echoed, not checked: whoever built `writer` is the one that refuses a run
-    // asking for captions with no model that can write them, and the address is
-    // still the first thing an operator needs to see when nothing answered.
+    // Name the model settings to check.
     let url = cfg.url.as_deref().unwrap_or("(unset)");
     bail!(
       "nothing could be described: {} keepers failed and none \
@@ -692,33 +476,7 @@ pub fn run(
   })
 }
 
-/// Read the JPEG we wrote, get it described, and put the caption into the file.
-///
-/// The output, not the original: it is already resized and oriented, which is what
-/// makes a backfill over a library whose source drive is asleep a plain read of the
-/// destination.
-///
-/// Those bytes are stamped, so two things follow, and they are the reason this
-/// function does more than ask a question. The packet has to come *off* before the
-/// request — which [`Prompt`]'s constructor does, not this function, because the
-/// invariant belongs to the type a request is built from rather than to whoever
-/// happened to read a file — and the caption has to go back *in*, merged with what
-/// the file already said, or the most expensive fact in the library lives in one
-/// database nobody can read without the tool.
-///
-/// The file lands before the caller writes the `alt` column, and that order is the
-/// point: a run killed in between costs one re-paid generation on the next pass,
-/// where the opposite order loses a caption forever and quietly, because the column
-/// would already say the photo had been described. It is the same instinct as
-/// `try_process` discarding an old output only once the new one has landed.
-///
-/// And the bytes are compared before they are written, which is the cluster pass's
-/// rule adopted here: the whole reason a prompt is recorded on the library is to
-/// push a changed one through it, and a library whose prompt has *not* changed
-/// should come out of a pass exactly as it went in. Restamping a packet that
-/// already says this produces the same bytes, so "same bytes" is the honest test of
-/// "nothing to say", and the one that cannot be fooled by a caption that merely
-/// looks the same length.
+/// Generate a caption and merge it into an existing JPEG packet.
 fn describe_one(
   writer: &dyn Writer,
   out_path: &str,
@@ -740,21 +498,15 @@ fn describe_one(
   Ok(Described { shot, bytes, rest })
 }
 
-/// One keeper the caption pass finished with.
+/// Result of describing one keeper.
 struct Described {
   shot: Caption,
-  /// The keeper's size, when the caption changed it at all. `None` is the caption
-  /// the file already carried, which is a generation spent and no write owed — so
-  /// the one field answers both "does the row's `out_bytes` need moving" and "was
-  /// this keeper already described", and the two cannot disagree.
+  /// New file size, or `None` when the JPEG was unchanged.
   bytes: Option<i64>,
   rest: provenance::Restamped,
 }
 
-/// The one line per keeper worth telling the operator about, and only when there is
-/// something to tell: a file that had no packet to merge into, or fields the caption
-/// crowded out of it. Silent otherwise, because the ordinary keeper produces neither
-/// and 30000 lines of nothing is not a report.
+/// Report packet merge problems for one keeper.
 fn note_packet(out_path: &str, rest: &provenance::Restamped) {
   if !rest.merged {
     eprintln!(
@@ -781,8 +533,7 @@ mod tests {
   use std::net::{TcpListener, TcpStream};
   use std::time::Duration;
 
-  /// The prompt is the whole safety argument for storing a sentence about
-  /// someone's family, so the three refusals are asserted, not assumed.
+  /// Check the prompt's safety and response-format requirements.
   #[test]
   fn the_prompt_refuses_guessing_and_asks_for_two_lines() {
     for want in [
@@ -799,13 +550,11 @@ mod tests {
         "the prompt has to say {want:?}: {PROMPT}"
       );
     }
-    // What is in the frame, not what it means: the difference between alt text
-    // and an interpretation someone cannot verify.
+    // Require visible content rather than interpretation.
     assert!(PROMPT.contains("what is in the frame"));
   }
 
-  /// The format the prompt asks for, which is the case every other rule below is
-  /// a fallback from.
+  /// Parse the expected two-line response.
   #[test]
   fn two_labelled_lines_are_the_easy_case() {
     let shot = parse(
@@ -820,8 +569,7 @@ mod tests {
     assert_eq!(shot.landmark.as_deref(), Some("Golden Gate Bridge"));
   }
 
-  /// A chat model that dresses the labels in markdown still gets its caption,
-  /// because losing a generation over `**` is a stupid way to lose a generation.
+  /// Accept Markdown around response labels.
   #[test]
   fn markdown_around_the_labels_is_not_part_of_the_answer() {
     let shot = parse(
@@ -836,8 +584,7 @@ mod tests {
     assert_eq!(shot.landmark.as_deref(), Some("Eiffel Tower"));
   }
 
-  /// `none` and the ways a model spells declining are all NULL, so "looked, no
-  /// claim" is one value and not two that can disagree.
+  /// Treat decline spellings as no landmark.
   #[test]
   fn every_way_of_declining_a_landmark_is_no_landmark() {
     for declined in [
@@ -862,9 +609,7 @@ mod tests {
     }
   }
 
-  /// A place name is only ever stored when the model put it in the field that
-  /// says it is a place name. Prose is prose, and prose about a beach does not
-  /// become a landmark.
+  /// Do not infer a landmark from unlabelled prose.
   #[test]
   fn an_unlabelled_reply_is_a_caption_and_never_a_claim() {
     let shot = parse(
@@ -883,9 +628,7 @@ mod tests {
     );
   }
 
-  /// Two lines with no labels at all: the first is the description, and the
-  /// second is *not* promoted to a landmark — that guess is exactly the invented
-  /// detail this step is supposed to refuse to store.
+  /// Keep unlabelled lines in the caption, not as a landmark.
   #[test]
   fn an_unlabelled_second_line_stays_part_of_the_prose() {
     let shot = parse(
@@ -900,7 +643,7 @@ mod tests {
     );
   }
 
-  /// A description that carries over a line is one description, joined.
+  /// Join wrapped caption lines.
   #[test]
   fn a_caption_that_wraps_is_still_one_caption() {
     let shot = parse(

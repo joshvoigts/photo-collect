@@ -1,37 +1,6 @@
-//! Clusters: the keeper names every source folded into it.
+//! Record duplicate source names in the keeper's JPEG.
 //!
-//! Duplicates get no file of their own. So "read the JPEGs" would leak ten to
-//! thirty percent of a library back into every run — every burst frame, every
-//! re-encode, every copy that came off a second drive. The fix is not a record for
-//! each of them; it is the keeper carrying the list. One `dup=` line per source
-//! folded into it, in the one JPEG that stands there for all of them, and a
-//! duplicate needs no record of its own because the keeper *is* its record.
-//!
-//! Nothing here decides anything. This is the pass most easily tempted to: it walks
-//! every duplicate in the library. It places nothing, moves nothing, reopens no
-//! decision. It writes a list of names into files whose fate was settled by other
-//! means hours earlier.
-//!
-//! Three shapes make it what it is.
-//!
-//! **A post-pass, never a worker.** A worker creates its own new file and touches
-//! nobody else's; appending a name to a keeper would be a concurrent
-//! read-modify-write on a file another worker may be writing at that moment. So the
-//! clusters are assembled from the manifest — one query — and written
-//! single-threaded at the end of the run, beside the occasion refresh. A
-//! forty-frame burst rewrites its keeper once per run rather than thirty-nine.
-//!
-//! **Bytes are compared before any are written.** The list is built, then compared
-//! against the list already in the file — one 64 KiB read, no pixel decode — and the
-//! write, when there is one, is the same splice that would have produced those
-//! bytes. A run that learned nothing touches nothing, which is what makes it safe to
-//! run on *every* run rather than a command somebody has to remember.
-//!
-//! **The list is a cache of identity, not the authority on it.** Capped at
-//! [`MAX_NAMES`] names plus a `+N more`, and what truncation costs is nothing but a
-//! read: an unlisted source looks new, gets hashed, and is caught by the perceptual
-//! hash, with no encode and no model call. That is the difference between a cache and
-//! a record, and it is why giving a name up is a degradation rather than a hole.
+//! See [the cluster notes](../docs/internals.md#cluster) for the cache and write rules.
 
 use crate::dirs::Folder;
 use crate::manifest::{ClusterRow, Manifest, Status};
@@ -41,89 +10,39 @@ use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-/// The most names one keeper carries.
-///
-/// Sixteen is a burst, not a library. Past that the list is doing nothing a query
-/// could not do, and every name is bytes in a JPEG segment out of the same envelope
-/// that holds the caption. What gives a name up is reported, and what it costs is
-/// one source that looks new, gets read, and is caught by its perceptual hash.
+/// Maximum duplicate names stored in one keeper.
 pub const MAX_NAMES: usize = 16;
 
-/// The byte budget on the block of names: a quarter of the packet's ceiling.
-///
-/// [`MAX_NAMES`] is the limit an ordinary library ever reaches and this is the one
-/// only long paths reach — and it has to exist, because names are the last thing
-/// v3 step 1 gives up when a payload will not fit, and a keeper whose list was
-/// quietly shortened that way disagrees with the manifest on every later run and
-/// rewrites itself forever.
-///
-/// The quarter is not roundness, it is the charset: `charset_wrap` doubles *the
-/// whole payload* to UTF-16 the moment one non-ASCII byte appears anywhere in it,
-/// so half the ceiling spent on names would leave nothing for the doubling of the
-/// rest, and a quarter survives that twice over. The rest of the packet is bounded
-/// independently — `src=` by `PATH_MAX`, `alt` by the captioner's 128-token limit,
-/// and `ans` by the question set: sixteen answers at their full four decimals is
-/// under 300 bytes, so a question joins the packet for about twenty of them and a
-/// question written as a paragraph buys the packet a good deal more than that —
-/// around 3 KiB of text in total against the 8 KiB left here.
-///
-/// That `ans` figure is a floor rather than a ceiling, and worth saying plainly
-/// because a rename is how it grows: retired ids are never deleted from a stored
-/// answer object ([`crate::decide`] reads them for nothing, which is the point), and a
-/// `backfill` writes the whole merged object back into the packet. A library that has
-/// been through several renames therefore carries several keys more than the set asks.
-/// Nothing routes a photo on them and they cost ~20 bytes each, so it is a slow drift
-/// rather than a cliff — but it is a `Dropped::TooLong` away from being a real one, and
-/// `ans` is the first field that goes when a packet will not fit.
-///
-/// One way to break that arithmetic, worth knowing before it happens: make that
-/// token limit configurable. It would fail as a keeper rewritten on every run, not
-/// as a test failure.
+/// Byte budget for duplicate names, including UTF-16 expansion.
 const MAX_BYTES: usize = provenance::MAX_PAYLOAD / 4;
 
 /// The payload key names are written under, counted when budgeting the block.
 const KEY: &str = "dup";
 
-/// A cluster longer than the caps says so, in the place a name would go.
-///
-/// Nothing on the write side has to tell the marker from a name — the compare that
-/// saves the write is over whole lists, marker included. Whatever reads a cluster
-/// back does, and cannot be confused: a name always leads with sixty-four hex
-/// digits of sha, because a source with no sha is not nameable at all.
-///
-/// There is exactly one such reader today — [`crate::rebuild`]'s duplicate pass,
-/// through [`parse_name`], which is the function that skips the marker — and any
-/// future one that matches a source against these lines has to skip it the same
-/// way. That is why the skip lives in the parser rather than at the call site.
+/// Marker for names omitted by the caps.
 fn more(count: usize) -> String {
   format!("+{count} more")
 }
 
-/// What one cluster pass did.
+/// Results of one cluster pass.
 #[derive(Debug, Default)]
 pub struct Pass {
-  /// Keepers whose packet now names a cluster it did not name before.
+  /// Keepers whose packet changed.
   pub stamped: usize,
-  /// Keepers whose packet already named exactly this cluster. The number that says
-  /// a run which learned nothing touched nothing.
+  /// Keepers whose packet already named this cluster.
   pub unchanged: usize,
-  /// Clusters that end with no live keeper anywhere: sources with no JPEG standing
-  /// for them, which is worth hearing about rather than guessing at.
+  /// Clusters with no live keeper.
   pub orphaned: usize,
-  /// Clusters that gave a name up to one of the caps.
+  /// Clusters truncated by a cap.
   pub truncated: usize,
-  /// Sources this pass could not name at all.
+  /// Sources without a usable identity.
   pub unnamed: usize,
-  /// Keepers left alone because their bytes could not be read, or could not be
-  /// written, each with the reason on stderr. Never a keeper written blind: a share
-  /// that timed out is not a file whose provenance should be replaced.
+  /// Keepers left alone because their bytes could not be read or written.
   pub left_alone: usize,
 }
 
 impl Pass {
-  /// Whether this is a run worth telling anyone about. Quiet otherwise, on the rule
-  /// every other end-of-run pass follows: a line that prints on every run is a line
-  /// that stops being read.
+  /// Whether the pass has nothing to report.
   pub fn is_quiet(&self) -> bool {
     self.stamped == 0
       && self.orphaned == 0
@@ -131,7 +50,7 @@ impl Pass {
       && self.left_alone == 0
   }
 
-  /// The line a cluster pass prints.
+  /// Format the cluster pass summary.
   pub fn line(&self) -> String {
     let mut parts = Vec::new();
     if self.stamped > 0 {
@@ -160,18 +79,9 @@ impl Pass {
   }
 }
 
-/// Name every duplicate's source in the JPEG that stands in for it.
+/// Refresh duplicate names in keeper JPEGs.
 ///
-/// `configured` is `[output] identity`, and it is used for exactly one kind of
-/// keeper: one with no packet at all, which has nothing on disk saying which form it
-/// wants. Every keeper that has a packet is written in the form that packet is in —
-/// see [`names_for`] — and the one that has none gets its own source written in with
-/// the names so it stops being the exception, for the reason [`Seed`] gives.
-///
-/// This runs on the path where a run had nothing to process as well as the one where
-/// it did, for the same reason the occasion refresh does: the first run since this
-/// pass existed over an already-ingested library is exactly such a run, and a pass
-/// that only ran behind new work would never reach the files it exists to write.
+/// Existing packets keep their identity form; new packets use `configured`.
 pub fn refresh(
   manifest: &Manifest,
   configured: IdentityForm,
@@ -182,16 +92,11 @@ pub fn refresh(
     .map(|row| (row.src_path.as_str(), row))
     .collect();
 
-  // Every source that produced no file of its own, gathered under the keeper that
-  // stands for it. A `BTreeMap`, so the order the warnings below come out in is the
-  // same on two runs over one library: a report nobody can diff against last run's
-  // is a report nobody reads twice.
+  // Group duplicates by their live keeper in deterministic order.
   let mut clusters: BTreeMap<&str, Vec<&ClusterRow>> =
     BTreeMap::new();
-  // Worked-out chain answers, kept for the rest of this function: see `dest_of`.
   let mut known: HashMap<&str, Dest> = HashMap::new();
-  // Where the chains that led nowhere stopped, deduplicated, because three hundred
-  // duplicates of one retired keeper is one finding and not three hundred.
+  // Deduplicate dead ends so one finding is reported per chain, not per source.
   let mut dead_ends: HashSet<&str> = HashSet::new();
   for row in rows.iter().filter(|row| is_duplicate(row.status)) {
     match dest_of(&row.src_path, &by_path, &mut known) {
@@ -210,16 +115,12 @@ pub fn refresh(
   };
   for (keeper, members) in clusters {
     let Some(out) = by_path[keeper].out_path.as_deref() else {
-      // Unreachable on these rules — a chain only ends at a row with a live
-      // `out_path` — and a keeper that turned out to have no file is one left
-      // alone, not one written to a path nobody knows.
+      // A chain without a live keeper is left alone, not written blindly.
       pass.left_alone += 1;
       continue;
     };
     let path = Path::new(out);
-    // One 64 KiB read and no decode, and no second read unless the list turns out
-    // to be different: an unchanged library is read at the cost of its headers and
-    // never at the cost of its pixels.
+    // Compare packet headers without decoding pixels.
     let (form, already, seed) =
       match provenance::read_provenance(path) {
         Reading::Unreadable(why) => {
@@ -231,18 +132,12 @@ pub fn refresh(
           continue;
         }
         Reading::Provenanced(prov) => (
-          // A packet that names nothing about itself is the `none`
-          // form on purpose, and writing the keeper's path into it
-          // because config has since moved on is the one direction a
-          // config change is not free to take: `none` is the form for
-          // a library you publish.
+          // Preserve the packet's identity form.
           prov.identity.form().unwrap_or(IdentityForm::None),
           prov.dup.clone(),
           None,
         ),
-        // No packet at all: output from a build that wrote none. The
-        // list still belongs in it, and it goes in alongside the
-        // source the *row* names, for the reason [`Seed`] gives.
+        // Seed identity when an older output has no packet.
         Reading::Absent => (
           configured,
           Vec::new(),
@@ -263,9 +158,7 @@ pub fn refresh(
       pass.left_alone += 1;
       continue;
     };
-    // The file just changed size, and the row's `out_bytes` is a claim about
-    // it: leave it stale and a `rebuild` reads the keeper off disk and hands
-    // back a row that disagrees with the library it replaced.
+    // Keep the manifest's recorded output size in sync.
     if let Err(error) = manifest.set_out_bytes(keeper, bytes) {
       eprintln!(
         "wrote the cluster into {out} but could not record its size \
@@ -448,26 +341,10 @@ fn names_for(members: &[&ClusterRow], form: IdentityForm) -> Names {
   }
 }
 
-/// One source as its keeper names it: its content hash, the distance when it was a
-/// near-duplicate, and where it came from — in that order.
+/// Encode content hash, optional near distance, then source identity.
 ///
-/// `None` for a source this pass cannot name. No sha256 means nothing to match on
-/// when the file turns up again, and a path holding a newline is not something a
-/// line-oriented payload can carry, which is the same rule
-/// `walk::WalkResult::non_utf8` applies to a path the manifest cannot key on. Both
-/// are counted rather than assumed away, and neither is a reason to refuse the
-/// keeper.
-///
-/// The order is the codec. A `dup=` line's value is everything after the first `=`,
-/// and the fields inside it are split on `;` from the left — so the one field that
-/// can contain anything at all, a whole source path, is written *last* and takes the
-/// rest of the line. That is what lets `dup=<sha>;src=/mnt/share/one;two=three.jpg`
-/// come back out whole, which is what the byte-compare that keeps this pass quiet
-/// rests on.
-///
-/// The identity may also be absent entirely, which is the `none` form — and that is
-/// why the sha leads: with no path to write the content hash is the whole handle, and
-/// matching a source back to this file is exactly what a duplicate's name is for.
+/// Identity is last because plain paths may contain `;` and `=`; content-only identity
+/// may be empty. Missing hashes and newline-containing paths return `None`.
 fn name(form: IdentityForm, member: &ClusterRow) -> Option<String> {
   let mut line = member.sha256.clone()?;
   if let Some(dist) = member.near_dist {
@@ -497,23 +374,16 @@ pub struct Named {
   pub identity: Identity,
 }
 
-/// [`name`]'s inverse, for the one reader that has to have it: `rebuild`, which
-/// turns the names on a keeper back into rows for the photos that have no file of
-/// their own. Without it, "read the files" would lose ten to thirty percent of a
-/// library on the way back in, which is the exact hole v3 step 4 exists to close.
+/// Parse a duplicate name back into its hash, distance, and identity.
 ///
-/// `None` for the `+N more` marker and for anything that does not lead with a
-/// content hash. That is the rule the writer states rather than a heuristic invented
-/// here, and it is what lets whatever reads a cluster back skip the marker without
-/// guessing: the marker has no sixty-four hex digits in front of it.
+/// Reject truncated markers and values without a full sha; source identity is parsed
+/// from the final `;src=` so plain paths may contain `;` and `=`.
 pub fn parse_name(line: &str) -> Option<Named> {
   let sha = line.split(';').next()?;
   if !is_sha(sha) {
     return None;
   }
-  // Found by its leading `;` rather than by splitting the line: the value of the
-  // last field is the rest of the line, and a `plain` path is allowed to contain
-  // both `=` and `;`.
+  // Split at `;src=` so plain paths may contain both delimiters.
   let (between, identity) = match line.find(";src=") {
     Some(at) => (&line[sha.len()..at], &line[at + 1..]),
     // The `none` form: a sha is the whole handle, so there is nothing after it.
@@ -544,14 +414,9 @@ fn field(line: &mut String, key: &str, value: &str) {
   line.push_str(value);
 }
 
-/// Put the list into the keeper, through the same splice that wrote the file in the
-/// first place and the same `.part` rename that replaces a caption.
+/// Restamp a keeper with its duplicate list and return the new size.
 ///
-/// `Some` is the size the keeper is now, which the caller owes the row; `None` when
-/// the file could not be read whole or written at all, after saying so once: one
-/// keeper a share dropped is not a reason to abandon the four hundred clusters this
-/// run still has to write, and it is not a reason to write over a file whose
-/// contents nobody has seen, either.
+/// Read, splice, and write failures are reported and skipped without stopping other clusters.
 fn write(
   path: &Path,
   lines: Vec<String>,

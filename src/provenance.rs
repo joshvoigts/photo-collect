@@ -1,13 +1,6 @@
-//! Provenance: what a stamped JPEG says about where it came from.
+//! Read, write, and strip JPEG provenance packets.
 //!
-//! This module owns both ends of the packet: building it, splicing it into a file,
-//! stripping it off on the way out to a model, and reading it back. Nothing else
-//! writes a stamped byte.
-//!
-//! It decides nothing, and the model never sees any of it. Why the packet is
-//! spliced into finished bytes rather than handed to the encoder, and the order
-//! fields are given up in when a payload will not fit:
-//! [docs/internals.md](../docs/internals.md#provenance).
+//! See [the provenance notes](../docs/internals.md#provenance).
 
 use crate::naming;
 use anyhow::{anyhow, bail, Context as _, Error, Result};
@@ -21,10 +14,7 @@ use std::path::Path;
 use std::result::Result as StdResult;
 use std::str::FromStr;
 
-/// Lowercase hex, the spelling every digest in this tool takes: the source sha
-/// that keys a manifest row and the perceptual hash written beside it. `sha2`
-/// 0.11's digest is a plain byte array with no `LowerHex`, and a two-push loop
-/// beats a `hex` dependency.
+/// Encode bytes as lowercase hexadecimal without another dependency.
 pub(crate) fn hex(bytes: &[u8]) -> String {
   const DIGITS: &[u8; 16] = b"0123456789abcdef";
   let mut out = String::with_capacity(bytes.len() * 2);
@@ -35,23 +25,10 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
   out
 }
 
-/// The tag, written as `pc=1`, that says a `UserComment` is ours at all.
-///
-/// `kamadak-exif` hands back whatever comment a file happens to carry, and most of
-/// them are somebody's note about the photo. A `pc=` this build does not know is
-/// refused rather than parsed over, so the day the payload changes shape there is
-/// something to bump.
+/// Version tag for this tool's provenance payload.
 pub const PAYLOAD_VERSION: u32 = 1;
 
-/// Our own ceiling on the payload: half the real one, with room for fields nobody
-/// has asked for yet.
-///
-/// The real one is narrower than it looks. A JPEG segment's length field is 16
-/// bits and counts itself, and `image`'s `write_segment` computes it as
-/// `data.len() as u16 + 2`, so past 65533 bytes of segment the length wraps and
-/// the result is a corrupt JPEG — silently in a release build, an arithmetic
-/// overflow panic in a debug one. `UserComment` is the one field that can plausibly
-/// reach it, because it carries the source path and sixteen duplicate lines.
+/// Payload ceiling, leaving room below the JPEG segment limit.
 pub const MAX_PAYLOAD: usize = 32 * 1024;
 
 // JPEG markers, as named in the part of the standard this file cares about.
@@ -64,8 +41,7 @@ const APP1: u8 = 0xE1;
 /// The identifier that says an APP1's payload is a TIFF block [EXIF23 4.7.2].
 const EXIF_ID: &[u8; 6] = b"Exif\0\0";
 
-/// The most EXIF an APP1 can carry: `u16::MAX` counts the length field itself,
-/// and `EXIF_ID` rides inside the payload.
+/// Maximum EXIF payload after the segment length and identifier.
 const MAX_SEGMENT_EXIF: usize = u16::MAX as usize - 2 - EXIF_ID.len();
 
 /// TIFF types, and only the three this file writes: ASCII and UNDEFINED are byte
@@ -74,43 +50,21 @@ const T_ASCII: u16 = 2;
 const T_UNDEFINED: u16 = 7;
 const T_LONG: u16 = 4;
 
-/// Tags, spelled by number because this file is where the layout is decided.
-///
-/// The split between the two IFDs is deliberate and is the whole reason there are
-/// two: `ImageDescription` and `Software` are TIFF tags and belong to IFD0, while
-/// `DateTimeOriginal`, `DateTimeDigitized` and `UserComment` are Exif tags and
-/// belong to the Exif SubIFD. Getting it wrong is invisible to our own reader and
-/// loud in everybody else's, which is why the tests assert on a tag's `Context`.
+// Standard TIFF and EXIF tag numbers; IFD placement is tested with external readers.
 const TAG_IMAGE_DESCRIPTION: u16 = 0x010E;
 const TAG_SOFTWARE: u16 = 0x0131;
 const TAG_EXIF_IFD: u16 = 0x8769;
-// `ExifVersion` is `0x9000`. It is not `0x8825`, which is `GPSInfo`: a pointer to
-// the GPS sub-IFD, and an IFD0 tag besides. Writing four ASCII bytes under that
-// number tells a reader to go and read an IFD `0x30323332` — some 800 MB — past
-// the end of the file, and a pointer is the one wrong tag a reader cannot shrug
-// off and keep the rest. Nothing in this tool reads this tag back, which is
-// exactly how a wrong number here goes unnoticed from inside: the standard tags
-// are written for readers that are *not* this one.
+// Keep tag numbers and IFD placement aligned with the format tests.
 const TAG_EXIF_VERSION: u16 = 0x9000;
 const TAG_DATETIME_ORIGINAL: u16 = 0x9003;
 const TAG_DATETIME_DIGITIZED: u16 = 0x9004;
 const TAG_USER_COMMENT: u16 = 0x9286;
 
-/// The eight-byte charset prefix Exif puts in front of a `UserComment`.
-///
-/// `UNICODE\0` means UTF-16LE, which is what the specification says and what every
-/// other tool will assume, so a path with a non-ASCII character costs the payload
-/// a doubling of its own bytes rather than a lie about its charset.
+/// EXIF `UserComment` charset prefixes.
 const ASCII_CHARSET: &[u8; 8] = b"ASCII\0\0\0";
 const UNICODE_CHARSET: &[u8; 8] = b"UNICODE\0";
 
-/// Where the source's identity is written.
-///
-/// Which form a given file is in is told by the keys present in it and never by
-/// config, so a library written in `plain` reads correctly the week the default
-/// becomes `none`, and changing the default moves files forward lazily — the next
-/// time one is rewritten for a reason that already existed. Without that rule a
-/// config key would silently decide how to read files that disagree with it.
+/// Source identity stored in a packet; read from the packet, not current config.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Identity {
   /// `src=<path>`: whole, as `roots()` canonicalized it.
@@ -121,13 +75,7 @@ pub enum Identity {
 }
 
 impl Identity {
-  /// Which spelling of "where it came from" this is, told by the keys present.
-  ///
-  /// The reading half of the rule [`IdentityForm`] exists to be written by: a
-  /// caller asking *what should I write* wants `[output] identity`, and a caller
-  /// asking *what did this file write* wants this. `None` is the answer when the
-  /// identity spells nothing at all — the `none` form — and a caller that has to
-  /// pick something then falls back to config.
+  /// Identity form recorded by the packet, if it names a source.
   pub fn form(&self) -> Option<IdentityForm> {
     match self {
       Identity::Plain(_) => Some(IdentityForm::Plain),
@@ -136,39 +84,14 @@ impl Identity {
   }
 }
 
-/// `[output] identity`, and `--identity`: which of the two forms a *newly
-/// stamped* file is written in.
-///
-/// The one decision in this plan that cannot be revised without rewriting files,
-/// which is why the two are on opposite sides of a privacy line rather than
-/// arranged along a dial. `plain` writes the source path out, and `Plain` → `None`
-/// does not undo itself — the paths are already inside every JPEG, and the ones
-/// mailed out in spring are still mailed. `None` → `Plain` costs a re-encode and
-/// buys nothing back that a `none` library ever had.
-///
-/// There is no middle form, and the reason is the database. A scheme that hashes
-/// part of a path and writes the rest in the clear makes the manifest as durable as
-/// the photos: a hashed folder cannot be turned back into one without the value it
-/// was hashed with, so a recovery needs that value handed to it, and losing it costs
-/// a read pass over every source. `plain` needs nothing and `none` needs nothing
-/// because each spells its claim in full.
-///
-/// It decides what gets *written*, and nothing else: reading a file keys on which
-/// lines are present, so a library stamped under one form reads correctly under
-/// any other. Worth knowing which writes those are: a caption pass merges into the
-/// packet it found rather than replacing it, so the writing model never adopts a
-/// newly configured form. Only a re-encode does, and the queue re-encodes a photo it
-/// has a reason to touch — a changed form reaches a library one new photo at a time.
+/// Identity form for newly stamped files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(try_from = "String")]
 pub enum IdentityForm {
-  /// The whole path, as `roots()` canonicalized it. The most debuggable and the
-  /// least private: everything a JPEG knows about where a photo came from is then
-  /// readable without this tool, which is the point and the price.
+  /// Store the whole source path.
   #[default]
   Plain,
-  /// Nothing. Identity is content only, which is perfect for matching and useless
-  /// for remembering — the form for a library you publish.
+  /// Store no source path; identity is content only.
   None,
 }
 
@@ -186,10 +109,7 @@ impl IdentityForm {
     }
   }
 
-  /// The two words, in order — the whole of what was possible, for the error that
-  /// says a third is not. That error names one more word on its own account:
-  /// `name`, the form this build no longer writes, was the default until step 6,
-  /// so a config left saying it is stale rather than mistyped.
+  /// Display names for invalid-value errors.
   fn names() -> String {
     Self::ALL
       .iter()
@@ -198,13 +118,7 @@ impl IdentityForm {
       .join(", ")
   }
 
-  /// How `source` — a path in the canonical spelling `roots()` produced, which is
-  /// also what the manifest keys its row with — is named inside a file.
-  ///
-  /// Canonicalizing again here would be the bug: macOS rewrites `/var` and `/home`
-  /// to their firmlink spellings, so a second `canonicalize` could disagree with
-  /// the first and every path written would mismatch on every run. One spelling,
-  /// from one place.
+  /// Build identity from an already canonical source path.
   pub fn identity(self, source: &Path) -> Identity {
     match self {
       IdentityForm::Plain => {
@@ -215,9 +129,7 @@ impl IdentityForm {
   }
 }
 
-/// The one parser: `[output] identity` reaches it through serde's `try_from` and
-/// `--identity` through `str::parse`, so a third word is refused the same way
-/// whichever door it came in by.
+// Config and CLI identity values share this parser.
 impl FromStr for IdentityForm {
   type Err = Error;
 
@@ -241,9 +153,7 @@ impl FromStr for IdentityForm {
   }
 }
 
-/// Config spells the form with the same word `as_str` returns, and reaches
-/// `FromStr` through it — so a third word in `config.toml` is refused by the
-/// same sentence as a third word on the command line.
+// Serde uses the same parser as the CLI.
 impl TryFrom<String> for IdentityForm {
   type Error = Error;
 
@@ -252,97 +162,49 @@ impl TryFrom<String> for IdentityForm {
   }
 }
 
-/// What a stamped JPEG says about the photo it came from.
-///
-/// Every field is a string or an integer — there is no second data model here —
-/// and an absent field is an absent line rather than an empty one, because `alt=`
-/// with nothing after it would read as "described it, had nothing to say".
+/// Facts stored in a JPEG's provenance packet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Provenance {
   /// The format the source decoded as: `jpeg`, `heic`, `raw`, ...
   pub fmt: Option<String>,
-  /// The source's size in bytes.
-  ///
-  /// Redundant with the manifest on purpose. Size and mtime *are* the cascade's
-  /// cache key, and a rebuild reads no source tree at all, so these two numbers in
-  /// the file are what let it write rows the next run agrees with instead of rows
-  /// that mismatch on every photo and re-pay a whole hashing pass.
+  /// Source size, used with mtime as the manifest cache key.
   pub size: Option<i64>,
-  /// The source's mtime in nanoseconds: the other half of that cache key, and a
-  /// cache key and nothing else. It is never identity.
+  /// Source mtime in nanoseconds.
   pub mtime_ns: Option<i64>,
-  /// The source's pixel width and height, after orientation and before any
-  /// resize.
-  ///
-  /// The two numbers the size floor was judged on, so the one verdict a JPEG
-  /// cannot otherwise testify to survives being read back: `[output].long_side`
-  /// shrinks a photo, so the file's own dimensions are not the ones that were
-  /// measured, and an exclusion that cannot say *why* it is out is a photo whose
-  /// record depends on a database. See [`crate::rebuild`]'s `floor_note`.
+  /// Original oriented dimensions before resizing.
   pub width: Option<i64>,
   pub height: Option<i64>,
-  /// sha256 of the source. Always written: it is the field that makes the others
-  /// unnecessary for correctness, because it survives a rename, a moved parent,
-  /// and a copy that lost its timestamps, and checking it costs one read with no
-  /// decode.
+  /// Source SHA-256; stable across renames and timestamp changes.
   pub sha256: Option<String>,
-  /// The perceptual hash, all sixteen hex digits rather than the eight a filename
-  /// carries.
+  /// Perceptual hash of the source.
   pub phash: Option<String>,
-  /// Capture time, in the `taken_at` spelling: `20240714-143022`. Also written to
-  /// `DateTimeOriginal`, because today's output carries no capture time at all and
-  /// a keeper emailed out of `final/` should show the date it was taken.
+  /// Capture time in the manifest's timestamp format.
   pub taken: Option<String>,
-  /// The decision model's answers as JSON — `None` on a photo that reached a
-  /// folder without being asked, which only the size floor does, and a
-  /// legitimate file rather than a broken one.
+  /// Decision answers as JSON, if a model was asked.
   pub answers: Option<String>,
   /// The caption.
   pub alt: Option<String>,
-  /// The other sources folded into this photo by dedup, one line each.
-  ///
-  /// The spelling of an entry is [`crate::cluster`]'s business; here they are
-  /// opaque lines whose only jobs are to come back out in the order they went in
-  /// and to be the last thing given up when the payload is too long — an unlisted
-  /// source looks new, gets read, and is caught by the perceptual hash.
-  ///
-  /// Written as a whole list and never appended to, which is the only way the
-  /// cluster pass can take a name back out when the source it named leaves the
-  /// library.
-  ///
-  /// One line of it may not be a name: a list the caps shortened ends with
-  /// `+N more`, and anything matching a source against these lines has to skip
-  /// that one first. Nothing here does, and nothing here can be fooled either way
-  /// — a name leads with sixty-four hex digits of sha, which is the whole reason
-  /// the sha is written first in every identity form.
+  /// Duplicate source names, stored as opaque lines.
   pub dup: Vec<String>,
   pub identity: Identity,
 }
 
-/// What building a payload produced.
+/// Result of building a provenance payload.
 #[derive(Debug)]
 pub struct Block {
   /// The TIFF block, its offsets relative to its own start, ready for
   /// [`splice_app1`].
   pub tiff: Vec<u8>,
-  /// The fields left out, in the order they went, each with the reason it went.
-  /// Empty in the ordinary case, and never a reason to refuse the photo.
+  /// Fields omitted to fit, in drop order.
   pub dropped: Vec<(&'static str, Dropped)>,
 }
 
-/// Why a field did not make it into the packet.
-///
-/// Two causes, kept apart because the operator's next move differs: `TooLong` says
-/// the source has more in it than a JPEG segment holds, `Newline` says one of the
-/// values is not something this payload can spell at all. Folding them into one
-/// word would tell someone chasing a missing caption that their packet was too
-/// big, which is a slow way to find a stray `0x0A`.
+/// Why a field was omitted from the packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dropped {
-  /// The payload was over [`MAX_PAYLOAD`], and this field went in the stated
-  /// order: `ans`, then `alt`, then the `dup` lines one at a time.
+  /// The payload exceeded its ceiling; fields are dropped in a fixed order.
   TooLong,
-  /// The value holds a newline, which a line-oriented payload cannot carry.
+  /// The value contains a newline, which this payload cannot carry.
   Newline,
 }
 
@@ -356,9 +218,7 @@ impl Display for Dropped {
   }
 }
 
-/// The one sentence for a payload that gave fields up, so the two places that
-/// report it — the ingest path and the caption pass — cannot drift into describing
-/// the same event differently. Empty input gives an empty string.
+/// Format omitted fields for a user-facing warning.
 pub fn omitted(fields: &[(&'static str, Dropped)]) -> String {
   fields
     .iter()
@@ -368,13 +228,7 @@ pub fn omitted(fields: &[(&'static str, Dropped)]) -> String {
 }
 
 impl Provenance {
-  /// The EXIF block for this provenance, plus whatever had to be dropped to fit.
-  ///
-  /// The `Err` case is reserved for what cannot be dropped — an identity field
-  /// that alone exceeds the ceiling, and a payload still over it after every drop,
-  /// which cannot happen once the drops exist and is therefore an assertion rather
-  /// than a hope. Everything else is degraded and reported, because a metadata
-  /// problem must not be the reason a photo fails to exist.
+  /// Build the EXIF block, dropping fields that do not fit.
   pub fn to_exif(&self) -> Result<Block> {
     let lines = self.lines_to_write()?;
     let pairs = &lines.pairs;
@@ -411,8 +265,7 @@ impl Provenance {
     })
   }
 
-  /// The payload's lines, shrunk to the ceiling by giving fields up in a stated
-  /// order.
+  /// Build payload lines within the size ceiling.
   fn lines_to_write(&self) -> Result<Lines> {
     let mut lines = self.lines();
     loop {
@@ -432,9 +285,7 @@ impl Provenance {
     }
   }
 
-  /// Every field in the order it is written: `pc` first, because it is what says
-  /// the packet is ours, then the facts about the source, then the identity, then
-  /// the fields that arrive after the photo was encoded.
+  /// Serialize fields in their packet order.
   fn lines(&self) -> Lines {
     let mut lines = Lines::default();
     lines.add("pc", &PAYLOAD_VERSION.to_string());
@@ -459,8 +310,7 @@ impl Provenance {
   }
 }
 
-/// Who wrote these bytes, and which version of this binary: the `Software` tag in a
-/// JPEG and the first words of every generated record.
+/// Identify this tool and version in the JPEG Software tag.
 pub(crate) fn software() -> String {
   format!("photo-collect {}", env!("CARGO_PKG_VERSION"))
 }
@@ -468,8 +318,7 @@ pub(crate) fn software() -> String {
 /// One payload line: the key, and the value written after the first `=`.
 type Pair = (&'static str, String);
 
-/// A payload being assembled: its lines in the order they are written, and the
-/// fields that could not be, with the reason for each.
+/// Payload lines and fields omitted while assembling them.
 #[derive(Default)]
 struct Lines {
   pairs: Vec<Pair>,
@@ -477,10 +326,7 @@ struct Lines {
 }
 
 impl Lines {
-  /// A value holding a newline cannot be encoded: the payload is line-oriented,
-  /// and the alternative is quietly corrupting the packet of a file already
-  /// written. So it is left out and reported, the same rule
-  /// `walk::WalkResult::non_utf8` applies to a path the manifest cannot key on.
+  /// Add a value, rejecting newlines that the line format cannot carry.
   fn add(&mut self, key: &'static str, value: &str) {
     if value.contains('\n') {
       self.give_up(key, Dropped::Newline);
@@ -489,9 +335,7 @@ impl Lines {
     self.pairs.push((key, value.to_string()));
   }
 
-  /// Record a field that did not make it, once per key however many times it was
-  /// given up — which matters for `dup`, where a long burst is shed one line at a
-  /// time and the operator needs one mention, not thirty.
+  /// Record an omitted field once per key.
   fn give_up(&mut self, key: &'static str, why: Dropped) {
     if !self.dropped.iter().any(|(k, _)| *k == key) {
       self.dropped.push((key, why));
@@ -511,13 +355,7 @@ impl Lines {
     }
   }
 
-  /// Give up one field, and say which. This is the order the payload degrades in:
-  /// `ans`, then `alt`, then the `dup` lines one at a time.
-  ///
-  /// `ans` goes first because it is the cheapest of the three to have again — one
-  /// request per photo, against the vision-language generation a caption costs —
-  /// and the `dup` lines go last and singly because an unlisted source is not lost
-  /// at all: it looks new, is read, and is caught by the perceptual hash.
+  /// Drop answers, then captions, then duplicate names one at a time.
   fn drop_one(&mut self) -> Option<&'static str> {
     for key in ["ans", "alt"] {
       if let Some(i) = self.pairs.iter().position(|(k, _)| *k == key)
@@ -533,8 +371,7 @@ impl Lines {
   }
 }
 
-/// The lines as the payload's text: one pair per line, the value being everything
-/// after the first `=`, because paths contain spaces and `=`.
+/// Render one key-value pair per line.
 fn render(fields: &[Pair]) -> String {
   let mut out = String::new();
   for (key, value) in fields {
@@ -546,7 +383,7 @@ fn render(fields: &[Pair]) -> String {
   out
 }
 
-/// What is left in a payload, for the error message that names the culprit.
+/// List the fields left in a payload.
 fn keys(fields: &[Pair]) -> String {
   fields
     .iter()
@@ -578,21 +415,9 @@ fn charset_wrap(text: &str) -> Vec<u8> {
   out
 }
 
-// The read half of the format: `charset_unwrap`, `parse`, and the `integer`
-// helper they share. [`restamp`] is what pulls them into the live path — it has
-// to read a packet before it can change one field of it — and [`read_provenance`]
-// is the other consumer. What that one adds, and what nothing here can know, is
-// *what a failure means about a file*: `from_exif` answers whether these bytes
-// hold a packet we can parse and nothing more, because telling "no provenance"
-// from "I did not read far enough" takes knowing how much was read. Only whole
-// buffers come through here, so that question is never asked twice — and never
-// asked of bytes that cannot answer it.
+// Read-side helpers for parsing provenance packets.
 
-/// The inverse: the payload text.
-///
-/// `Ok(None)` means the charset says the blob is not ours — somebody's comment, in
-/// some other encoding. A blob that claims one of *our* charsets and does not hold
-/// it is ours and *is* broken, which is the difference between `None` and `Err`.
+/// Decode the payload text, distinguishing foreign and malformed packets.
 fn charset_unwrap(bytes: &[u8]) -> Result<Option<String>> {
   if bytes.len() < ASCII_CHARSET.len() {
     return Ok(None);
@@ -604,10 +429,7 @@ fn charset_unwrap(bytes: &[u8]) -> Result<Option<String>> {
     return Ok(Some(text.to_string()));
   }
   if charset == UNICODE_CHARSET {
-    // Checked rather than left to `chunks_exact`, which would drop a trailing odd
-    // byte and hand back a string that looks decoded: half a UTF-16 unit is not a
-    // character somebody meant to write, and a silently shortened source path is
-    // worse than a packet admitted to be broken.
+    // Reject partial UTF-16 units instead of silently shortening the value.
     if rest.len() % 2 != 0 {
       bail!(
         "a UNICODE\\0 UserComment holds {} bytes, which is not a whole \
@@ -626,19 +448,12 @@ fn charset_unwrap(bytes: &[u8]) -> Result<Option<String>> {
   Ok(None)
 }
 
-/// The payload's lines back into a struct.
-///
-/// A packet with no `pc=` line is not ours, whatever else it holds, and a packet
-/// with a version this build does not know is refused rather than guessed at:
-/// reading a library under rules that no longer apply is the one way to be wrong
-/// quietly.
+/// Parse payload lines into provenance, rejecting unknown packet versions.
 fn parse(text: &str) -> Result<Option<Provenance>> {
   let mut out = Provenance::default();
   let mut ours = false;
   for line in text.lines() {
-    // The value is everything after the first `=`. A line with no `=` is not a
-    // field and is ignored, which is what keeps a trailing newline from being an
-    // error.
+    // Split on the first `=`; ignore lines without one.
     let Some((key, value)) = line.split_once('=') else {
       continue;
     };
@@ -653,8 +468,7 @@ fn parse(text: &str) -> Result<Option<Provenance>> {
         }
         ours = true;
       }
-      // A repeated key keeps the first line: a file we wrote has no duplicates,
-      // and a hand-edited one should not get to overwrite what came before.
+      // Keep the first value for repeated keys.
       "fmt" => {
         out.fmt.get_or_insert_with(|| value.to_string());
       }
@@ -691,12 +505,7 @@ fn parse(text: &str) -> Result<Option<Provenance>> {
         out.alt.get_or_insert_with(|| value.to_string());
       }
       "dup" => out.dup.push(value.to_string()),
-      // A key this build does not know is a field added by a later one. `pc` says
-      // whether the rules apply; ignoring the rest is what keeps a newer library
-      // readable rather than unreadable. That covers `dir=` and `name=`, the
-      // digested-folder form this build no longer writes: a file holding them says
-      // nothing it can be asked about rather than something wrong, and a re-encode
-      // writes it in whichever form is configured now.
+      // Ignore fields added by newer packet versions.
       _ => {}
     }
   }
@@ -713,16 +522,7 @@ fn integer(key: &str, value: &str) -> Result<i64> {
     .with_context(|| format!("`{key}={value}` is not an integer"))
 }
 
-/// Read a provenance packet out of JPEG bytes — a whole file, or the first 64 KiB
-/// of one, since the APP1 sits inside the first sixty-odd bytes.
-///
-/// `Ok(None)` and `Err` are different answers and only one of them is evidence
-/// about the file. `NotFound` is the sole error `kamadak-exif` reports after
-/// reaching the end of a JPEG, so on a prefix read it means the header structure
-/// really did end inside the buffer; every other failure is either our read
-/// running out of bytes or a block that cannot be parsed, and deciding between
-/// *those* two is the reader's job, by trying again with more bytes. Nothing here
-/// matches on error text.
+/// Read a provenance packet from a complete JPEG or its first 64 KiB.
 pub fn from_exif(jpeg: &[u8]) -> Result<Option<Provenance>> {
   use exif::{Error as ExifError, In, Reader, Tag, Value};
   let mut cursor = Cursor::new(jpeg);
@@ -735,15 +535,12 @@ pub fn from_exif(jpeg: &[u8]) -> Result<Option<Provenance>> {
       );
     }
   };
-  // `Tag::UserComment` carries the Exif context, so it only matches when the entry
-  // really is in the Exif SubIFD — the one place our reader cannot be fooled by a
-  // tag parked in the wrong IFD.
+  // Require UserComment in the EXIF SubIFD.
   let Some(field) = parsed.get_field(Tag::UserComment, In::PRIMARY)
   else {
     return Ok(None);
   };
-  // Typed UNDEFINED is what makes this our blob rather than somebody's sentence:
-  // an ASCII `UserComment` is prose, and prose is not a packet.
+  // Require the typed UNDEFINED payload used by this tool.
   let Value::Undefined(bytes, _) = &field.value else {
     return Ok(None);
   };
@@ -753,7 +550,7 @@ pub fn from_exif(jpeg: &[u8]) -> Result<Option<Provenance>> {
   parse(&text)
 }
 
-/// A TIFF field: its tag, its type, the number of values, and their exact bytes.
+/// One TIFF field and its raw value bytes.
 #[derive(Clone)]
 struct Field<'a> {
   tag: u16,
@@ -763,7 +560,7 @@ struct Field<'a> {
 }
 
 impl Field<'_> {
-  /// ASCII, with the terminating NUL already in `text` — the count includes it.
+  /// Build an ASCII field, including its terminating NUL.
   fn ascii(tag: u16, text: &str) -> Field<'_> {
     let bytes = text.as_bytes();
     Field {
@@ -804,18 +601,11 @@ fn ifd_len(entries: usize) -> usize {
   2 + 12 * entries + 4
 }
 
-/// A big-endian TIFF block: the header, IFD0 with its Exif SubIFD pointer, the
-/// SubIFD, and the value data.
+/// Build a big-endian TIFF block with IFD0, an Exif SubIFD, and value data.
 ///
-/// Every offset is relative to the start of this block, which is what makes the
-/// block independent of where the APP1 ends up in a JPEG. Two details a reader
-/// would not forgive, both owned by this function rather than by a caller: the
-/// `0x8769` pointer is IFD0's own entry, and the SubIFD's next-IFD offset must be
-/// zero — `kamadak-exif` fails the *whole* read with
-/// `InvalidFormat("Unexpected next IFD")` if it is not, taking our packet with it.
+/// Offsets are relative to the block start, tags are sorted, and the SubIFD's
+/// next-IFD offset is zero for compatibility with EXIF readers.
 fn tiff(ifd0: &[Field<'_>], exif: &[Field<'_>]) -> Vec<u8> {
-  // Sorted here rather than trusted from a caller, because "ascending" is a
-  // requirement some readers enforce and none of them explain politely.
   let mut ifd0 = ifd0.to_vec();
   ifd0.push(Field {
     tag: TAG_EXIF_IFD,
@@ -843,10 +633,7 @@ fn tiff(ifd0: &[Field<'_>], exif: &[Field<'_>]) -> Vec<u8> {
     ifd0.iter().zip(&at0).chain(exif.iter().zip(&at1))
   {
     if !is_inline(field) {
-      // A wrong offset here is not a wrong value: it is a corrupt block, and
-      // every reader will blame the photo. Asserted rather than debug-only for
-      // the same reason the ceiling is checked — this function writes bytes no
-      // later code looks at again.
+      // A bad layout must not produce a corrupt packet.
       assert_eq!(
         out.len(),
         *at as usize,
@@ -918,9 +705,7 @@ fn offsets(entries: &[Field<'_>], start: u32) -> (Vec<u32>, u32) {
 /// A stretch of JPEG header the walk recognised.
 struct Segment {
   marker: u8,
-  /// The bytes it covers: for a real segment, marker, length field and payload;
-  /// for `FF` padding, just the pad byte; for a standalone marker, the two bytes
-  /// of the marker itself.
+  /// Exact source bytes covered by this segment or padding.
   range: Range<usize>,
   /// An APP1 carrying a TIFF block — the segment this module owns.
   is_exif: bool,
@@ -934,20 +719,10 @@ fn is_standalone(marker: u8) -> bool {
     || marker == EOI
 }
 
-/// The marker segments before the first scan, and where the header stopped.
+/// Walk marker segments up to the first scan, returning exact source ranges.
 ///
-/// Only the header is walked. Past `SOS` the bytes are entropy-coded data, where
-/// an `FF` is byte stuffing rather than a marker, and nothing here needs to look
-/// there. A header that stops making sense stops the *walk* rather than failing
-/// it: everything from that point on is copied through untouched, so a file this
-/// function cannot read is still a file.
-///
-/// Every byte the walk consumes lands inside a returned `Segment`, fill bytes and
-/// zero-length markers included — they come back as segments of their own rather
-/// than being stepped over. That is what makes the writers lossless: they rebuild
-/// a file as prefix + segments + tail, so a gap here would be a byte silently
-/// deleted from somebody's photo, and "splicing touches nothing but the packet"
-/// would be true only of the files our own encoder writes.
+/// Stop at malformed headers without failing; callers preserve the unparsed tail,
+/// making splicing and stripping lossless outside the EXIF packet.
 fn header(jpeg: &[u8]) -> Result<(Vec<Segment>, usize)> {
   if jpeg.len() < 2 || jpeg[0..2] != [0xFF, SOI] {
     bail!("not a JPEG: no SOI marker at the start");
@@ -959,10 +734,7 @@ fn header(jpeg: &[u8]) -> Result<(Vec<Segment>, usize)> {
       break;
     }
     let marker = jpeg[at + 1];
-    // A run of `FF` fill bytes ahead of a marker is legal padding: keep the one
-    // byte as a segment and carry on. `FF 00` is not a marker and not padding —
-    // it is byte stuffing, which belongs to scan data — so the walk stops short
-    // of the `FF` rather than past it, leaving both to the tail.
+    // Preserve legal `FF` padding; stop at stuffed `FF 00` scan data.
     if marker == 0xFF {
       segments.push(Segment {
         marker,
@@ -1016,15 +788,9 @@ fn put_segment(out: &mut Vec<u8>, marker: u8, payload: &[u8]) {
   out.extend_from_slice(payload);
 }
 
-/// Put `block` into `jpeg` as an `Exif\0\0` APP1, after the JFIF APP0, dropping
-/// any EXIF APP1 already in the file.
+/// Replace any EXIF APP1 with `block`, after JFIF APP0 when present.
 ///
-/// Splicing rather than encoding is the point. Three things touch a stamped file
-/// after the run that made it, and each of them holds a finished JPEG: getting new
-/// metadata into it through the encoder would mean decoding and re-encoding, so
-/// every metadata touch would be one more lossy recompression — which is exactly
-/// how provenance would end up perturbing the pixels a duplicate is matched on.
-/// This reads, cuts, inserts, writes: same JPEG, no entropy-coded data touched.
+/// Splice bytes directly so metadata updates never re-encode image data.
 pub fn splice_app1(jpeg: &[u8], block: &[u8]) -> Result<Vec<u8>> {
   let (segments, body) = header(jpeg)?;
   let payload = EXIF_ID.len() + block.len();
@@ -1048,9 +814,7 @@ pub fn splice_app1(jpeg: &[u8], block: &[u8]) -> Result<Vec<u8>> {
   exif.extend_from_slice(block);
   put_segment(&mut out, APP1, &exif);
   for segment in &segments {
-    // Everything the file had, in the order it had it: the segments before the
-    // insertion point went out with the prefix, and our packet replaces whatever
-    // EXIF was there rather than joining it.
+    // Copy every other segment in its original order.
     if segment.range.start < after || segment.is_exif {
       continue;
     }
@@ -1060,18 +824,9 @@ pub fn splice_app1(jpeg: &[u8], block: &[u8]) -> Result<Vec<u8>> {
   Ok(out)
 }
 
-/// The exact inverse of [`splice_app1`]: the same JPEG with no EXIF APP1 in it.
+/// Remove EXIF APP1 before model requests; return borrowed bytes when none exists.
 ///
-/// This is what keeps "the model never sees provenance" true without a flag
-/// threaded through three call sites. It matters most for the captioner, whose
-/// bytes come off `out_path`: without it a recaptioning request would be built
-/// out of a source path, and would hand the model its own previous answer to copy.
-///
-/// Bytes that were never stamped come back as they went in, without a copy. One
-/// limitation, stated rather than papered over: the walk stops where a header stops
-/// making sense, so a hand-mangled file could keep a packet beyond that point. The
-/// files this tool writes are always clean, and a strip that failed on a photo
-/// would break the other rule — metadata is never a reason a photo misbehaves.
+/// As with splicing, malformed headers leave the unparsed tail untouched.
 pub fn strip_app1(jpeg: &[u8]) -> Result<Cow<'_, [u8]>> {
   let (segments, body) = header(jpeg)?;
   if !segments.iter().any(|s| s.is_exif) {
@@ -1092,39 +847,16 @@ pub fn strip_app1(jpeg: &[u8]) -> Result<Cow<'_, [u8]>> {
 /// What revisiting an already stamped file produced.
 #[derive(Debug)]
 pub struct Restamped {
-  /// Whether the bytes carried a packet that could be read. `false` means the
-  /// packet is new and holds only what the caller set — no `sha=`, because a pass
-  /// that starts from a finished JPEG has nothing to compute one from. That is a
-  /// degraded packet rather than a false one, and the caller says so.
+  /// Whether an existing readable packet was merged; new packets may lack a source hash.
   pub merged: bool,
   /// Fields the caller asked for that did not make it in, and why.
   pub dropped: Vec<(&'static str, Dropped)>,
 }
 
-/// Change what `edit` changes about the provenance in `jpeg`, and put it back.
+/// Merge an edit into an existing packet and splice it back without re-encoding.
 ///
-/// This is the merge every revisit needs, and the merge is the whole point: a
-/// caption pass that built a packet from scratch would blank the `sha=` and
-/// `phash=` of every keeper it touched, replacing a record with a caption. So the
-/// file is read, handed over, and rewritten through the same [`splice_app1`] that
-/// wrote it the first time — which is also why revisits are byte-comparable.
-///
-/// Nothing is invented on the way through. A packet this build cannot read at all
-/// is an `Err`, deliberately: the caller has not written its column either, so the
-/// next pass does the work again rather than leaving a file that claims to have
-/// been stamped when it was not.
-///
-/// One packet per file, always: [`splice_app1`] replaces whatever EXIF APP1 was
-/// there rather than joining it. For the files this tool writes that is never in
-/// play, and it is the behaviour the README promises — no camera metadata survives
-/// an output. But it means a caption written onto a JPEG this tool did not write
-/// swaps that file's EXIF for ours, GPS and makernote included, which is worth
-/// knowing before the run rather than after.
-///
-/// Worth knowing before fields are added: `parse` ignores keys it does not know, so
-/// a rewrite by an older build drops them. That is why a new field means a new
-/// [`PAYLOAD_VERSION`] — an older build then refuses the packet loudly instead of
-/// quietly re-writing it shorter.
+/// Unreadable packets return an error. Replacing EXIF also removes other camera
+/// metadata; packet schema changes require a new [`PAYLOAD_VERSION`].
 pub fn restamp(
   jpeg: &[u8],
   edit: impl FnOnce(&mut Provenance),
@@ -1145,26 +877,9 @@ pub fn restamp(
   ))
 }
 
-/// Put stamped bytes back into the file they came from.
+/// Atomically replace a stamped JPEG through a `.part` file.
 ///
-/// By way of a `.part` file, so a run killed mid-write leaves the old JPEG
-/// standing rather than a truncated one that looks stamped — the same pattern as
-/// `pipeline::stage_output` and `pipeline::place_output`, for the case where the
-/// name is already chosen and only the bytes change. Both passes that revisit a
-/// keeper write through here: "one function owns every stamped byte" is a claim
-/// about files as well as about the packet inside them, and a half-written JPEG is
-/// the way that claim breaks.
-///
-/// **Which is also why a keeper's mtime means nothing about the photograph.** This
-/// runs for a caption, for a folded-in duplicate list and for a backfilled category,
-/// none of which had anything to do with when the picture was taken, so `mtime` after
-/// one of those is "the last time this tool rewrote a packet" — and a run asked only
-/// to refresh packets leaves every modification time in the library reading *today*.
-/// Nothing here sorts on it and nothing should: the capture time is the first fifteen
-/// characters of the file's name, and that is exact. If it is ever wanted, the place
-/// is here rather than at a call site — after the bytes land, from the packet's own
-/// `taken` — because there are three call sites today, the fourth forgets, and a stamp
-/// applied before the write is not applied at all.
+/// Packet rewrites update file mtime; capture time comes from the packet or filename.
 pub fn write_stamped(path: &Path, jpeg: &[u8]) -> Result<()> {
   let tmp = path.with_extension("jpg.part");
   std::fs::write(&tmp, jpeg)
@@ -1173,44 +888,11 @@ pub fn write_stamped(path: &Path, jpeg: &[u8]) -> Result<()> {
     .with_context(|| format!("replacing {}", path.display()))
 }
 
-/// Change the source a stamped file names, and nothing else.
+/// Update only a stamped file's source path, preserving its identity form.
 ///
-/// Asked when the *row* a keeper belongs to has moved: the JPEG stays in `final/`
-/// under the same name while the photo it came from lives somewhere else now, and
-/// the packet would go on naming a path that no longer exists. `source` is the new
-/// spelling of the same file, so this is a correction, not a rewrite of history.
-///
-/// Three things it deliberately does not do.
-///
-/// **It keeps the file's own form.** A packet that says `src=` gets a new whole
-/// path, and one that says nothing stays saying nothing; `[output] identity` is not
-/// consulted, because a file's form is told by the file. Tightening a library is
-/// still a re-encode, and nothing here takes that decision away from the operator —
-/// least of all as a side effect of a directory rename.
-///
-/// **It writes nothing when it has nothing to say.** A packet in the `none` form
-/// claims nothing about where the photo came from, so there is nothing to correct;
-/// a file with no packet at all is left exactly as it is, because a pass that
-/// starts from a finished JPEG cannot compute a `sha=` and seeding one here would
-/// duplicate what the cluster pass already does with the row in hand.
-///
-/// **It compares before it writes.** The rename of a parent directory can touch
-/// thirty thousand sources at once, and after the first run every one of their
-/// packets already says the new path. `wrote == false` means these bytes already
-/// told the truth, which is what makes a run that learned nothing leave the
-/// library's timestamps alone.
-///
-/// `size=` and `mtime=` are left alone even when they have gone stale. They are a
-/// hint for a rebuild with no source tree mounted, and the row holds the live cache
-/// key; rewriting every keeper in the library to keep a *hint* current on a night
-/// an rsync moved mtimes about is exactly the write-for-nothing this function's
-/// whole design argues against. A rebuild that reads stale ones back costs one read
-/// pass on the next run, which is the bounded tax a rename is worth.
-///
-/// A rename is the one packet edit that can make a payload *longer*, so it is the one
-/// that can cause a drop on its own account — a `plain` path twice the length of the
-/// old one pushes `ans` or `alt` over the ceiling. Those come back in [`Retitled`] for
-/// the caller to say out loud: degrading is the designed outcome, silence is not.
+/// Missing packets, content-only identities, and already-correct paths are left
+/// untouched. Source cache keys are not rewritten; returned fields report new size
+/// and any packet fields dropped because the new path is longer.
 pub fn retitle(path: &Path, source: &str) -> Result<Retitled> {
   let jpeg = std::fs::read(path)
     .with_context(|| format!("reading {}", path.display()))?;
@@ -1246,66 +928,25 @@ pub fn retitle(path: &Path, source: &str) -> Result<Retitled> {
 pub struct Retitled {
   /// Whether the file was rewritten at all.
   pub wrote: bool,
-  /// The keeper's size, when it changed: the row's `out_bytes` is a claim about this
-  /// exact file, and a longer path makes a longer packet. The writer knows the number,
-  /// so this goes out with the bytes rather than being read back off the disk — the
-  /// same shape `cluster::write` and `describe_one` hand back, which is what keeps
-  /// "how big is the file I just wrote" one expression across the four passes that
-  /// rewrite a finished JPEG.
+  /// New output size when retitling changed the file.
   pub bytes: Option<i64>,
-  /// Fields that no longer fit once the new identity went in. Written rather than
-  /// hidden: the photo still exists and still routes the same, but the packet is
-  /// shorter than the manifest, and a rebuild is the only other thing that could
-  /// say so.
+  /// Packet fields dropped because the new source path is longer.
   pub dropped: Vec<(&'static str, Dropped)>,
 }
 
-/// The one character a `src_path` starts with when it is not a path at all.
-///
-/// A real path starts with `/` (or a drive letter), so this prefix cannot collide
-/// with one, cannot match the root prefixes `mark_gone` compares against, and is
-/// obvious in a `rebuild` listing or a `sqlite3` prompt as the thing it is:
-/// a photo whose source this tool has not been able to name *yet*.
+/// Prefix for manifest source keys that do not name a real path.
 pub const PENDING: char = '#';
 
-/// The prefix [`crate::manifest::Manifest::exchange`] parks two rows behind for
-/// the length of one transaction.
-///
-/// A unique key cannot be traded in a single statement — whichever row moves
-/// first lands on the other's — so an exchange needs a third name neither path
-/// has. It is written and unwritten inside one transaction, so nobody else can
-/// read it; it starts with [`PENDING`] so that even the impossible leak is a row
-/// admitting it names nowhere rather than a claim laid on somebody's file.
+/// Temporary key for rows exchanged within one manifest transaction.
 pub const SWAP: &str = "#swap:";
 
-/// Whether this `src_path` is a placeholder rather than a place.
-///
-/// The cascade treats the two differently on purpose: a real path that has gone
-/// missing has to be inside a folder the run read to prove a move, while a
-/// placeholder is an admission that nothing is known, so any real path is an
-/// improvement on it. See [`crate::pipeline`]'s rename rule.
+/// Whether a source key is a placeholder rather than a real path.
 pub fn is_pending(src: &str) -> bool {
   src.starts_with(PENDING)
 }
 
 impl Identity {
-  /// The key a manifest row is written under for a photo this identity describes:
-  /// the source path, or — for a file that names none — a placeholder admitting as
-  /// much.
-  ///
-  /// `plain` always answers, and that is what step 6 bought: a rebuilt row's key
-  /// stopped depending on whether a source tree was mounted to resolve anything
-  /// against, because the path in the packet *is* the claim. `none` can never
-  /// answer, so its rows are keyed by the content hash — and the cascade, which
-  /// resolves sources by `sha=` and is allowed to rename a row keyed by a
-  /// placeholder precisely because a placeholder claims nothing, hands each one its
-  /// path the first time it meets the file again. That is the whole of "`none`
-  /// re-keys by content hash and the next ingest re-meets them by hash": one read
-  /// per photo, no model call, and no invented path in the meantime.
-  ///
-  /// `None` is the one photo with neither: a packet naming no path and carrying no
-  /// content hash. What that costs is spelled by the caller's last handle on it —
-  /// [`pending_out`] for a JPEG whose own file name is all that is left.
+  /// Return the source path, or a content-hash placeholder when identity is content-only.
   pub fn row_key(&self, sha: Option<&str>) -> Option<String> {
     match self {
       Identity::Plain(path) => Some(path.clone()),
@@ -1315,16 +956,7 @@ impl Identity {
     }
   }
 
-  /// Where the source came from, spelled as text: `src=<path>`, or nothing at all
-  /// for the `none` form.
-  ///
-  /// [`parse_identity`], immediately below, is its inverse, and together they are the
-  /// whole codec of the tail of a `dup=` line: [`crate::cluster`] writes it for a
-  /// keeper's duplicates and [`crate::rebuild`] reads it back. A drift between the
-  /// writer and the reader is the worst kind of bug this tool has: it is invisible
-  /// until the manifest is gone, it costs the duplicates in a cluster rather than
-  /// erroring, and it reports success the whole way. So the spelling lives beside the
-  /// keys, where both forms are one `match` rather than two.
+  /// Encode identity as `src=<path>` or an empty string for content-only identity.
   pub fn record(&self) -> String {
     match self {
       Identity::Plain(path) => format!("src={path}"),
@@ -1335,38 +967,14 @@ impl Identity {
   }
 }
 
-/// The placeholder for a JPEG that names nothing at all: `#out=<its own file name>`.
-///
-/// A packet with no path and no content hash cannot say where it came from *or* what
-/// it is, so the last thing that can make its row unique is the file it was read out
-/// of — which at least keeps two such photos apart.
-///
-/// Plainly stated: nothing in this build writes one. Both stamping paths carry a
-/// `sha=`, and `sha=` is not in the order the payload degrades in, so a packet of
-/// ours always has a content hash to be keyed by. The only way to meet a photo with
-/// neither is a file whose `src=` and `sha=` were stripped by something *else* — a
-/// scrub that left `pc=` standing, which is still the claim that the block is ours.
-/// It is kept for that, and for what the alternative costs: with no key left,
-/// `rebuild` would omit the photo from the very manifest it was written to complete,
-/// silently — the one failure this command exists to make impossible.
+/// Fallback row key for a packet with neither source path nor content hash.
 pub fn pending_out(jpeg: &str) -> String {
   format!("{PENDING}out={jpeg}")
 }
 
-/// An identity read back out of its spelled-out form: `src=<path>`, and nothing
-/// else.
+/// Parse `src=<path>`; any other text means content-only identity.
 ///
-/// [`Identity::record`] is the writer, and one text serves both places an identity is
-/// spelled out rather than stored in a column: a `dup=` line's tail and a JPEG's own
-/// `src=` field. A reader that drifts from the writer would quietly stop matching its
-/// own files. The `d=<hamming>` field a cluster line carries is ignored here — it is
-/// the distance, not the identity — and so is any key this build does not know.
-///
-/// Text that names nothing at all comes back as [`Identity::Content`], which is the
-/// `none` form and not a parse failure: nothing here may turn a value it does not
-/// recognise into a claim. A path containing `;` survives because this takes the rest
-/// of the text rather than splitting it, which is the half of the codec
-/// [`crate::cluster::parse_name`] exists to get right.
+/// This is the inverse of [`Identity::record`] and ignores unrelated duplicate-list fields.
 pub fn parse_identity(text: &str) -> Identity {
   match text.strip_prefix("src=") {
     Some(path) => Identity::Plain(path.to_string()),
@@ -1374,92 +982,46 @@ pub fn parse_identity(text: &str) -> Identity {
   }
 }
 
-/// How much of a file a provenance read looks at before it decides anything.
-///
-/// The APP1 sits inside the first sixty-odd bytes — SOI, a twenty-byte JFIF APP0,
-/// then ours — so one read of this much finds a packet this tool wrote, and that
-/// is what makes reading a library back cheap: thirty thousand keepers is roughly
-/// 120 MB of sequential reads, seconds on an SSD or a NAS, and no pixel decode
-/// anywhere in it. Three orders of magnitude more than the packet needs, because
-/// the alternative to a prefix that cannot miss one is a reader that opens every
-/// file twice.
+/// Prefix read before escalating to a full-file provenance read.
 const PREFIX: usize = 64 * 1024;
 
-/// What one read of a file's provenance concluded.
-///
-/// Three answers, because there are three things a file can be to this tool and
-/// only one of them is evidence about the file: ours, not ours, or unreadable.
-/// The distinction is the whole reason [`read_provenance`] exists rather than
-/// handing callers `from_exif` and a `Vec<u8>` — a share that timed out would
-/// otherwise read as "no provenance", and a sweep that believes that is one
-/// `rebuild` away from calling a photo library a folder of orphans and starting it
-/// over.
+/// Result of reading provenance without confusing I/O failures with absent packets.
 #[derive(Debug)]
 pub enum Reading {
-  /// These bytes carry a packet, and it parsed. Boxed because a provenance is
-  /// eleven fields' worth of strings and this enum is returned one per file read:
-  /// the difference is 248 bytes a variant or 8, and a sweep over thirty thousand
-  /// files is exactly where that shows up.
+  /// A readable packet was found.
   Provenanced(Box<Provenance>),
-  /// A JPEG whose structure ended inside what we read, holding no packet: an
-  /// orphan, a file stamped by a build that wrote none, or somebody else's photo
-  /// under one of our names. Evidence about the file.
+  /// The file ended without a provenance packet.
   Absent,
-  /// We could not tell. Never counted as [`Reading::Absent`], and never the
-  /// reason a photo is treated as any particular thing.
+  /// The file or packet could not be read.
   Unreadable(Error),
 }
 
-/// What the first [`PREFIX`] bytes said, including the one thing a prefix on its
-/// own cannot say.
+/// Outcome of a prefix-only provenance probe.
 #[derive(Debug)]
 enum Probe {
   Found(Box<Provenance>),
   /// The file ended, inside the prefix, with no packet in it.
   Absent,
-  /// Our buffer ran out. A fact about the read, so it is never an answer a caller
-  /// is given — it is the reason there is a second read after it.
+  /// The prefix ended before the file did.
   Short,
-  /// The file ended inside the prefix and the packet in it would not parse.
+  /// A complete short file had an unreadable packet.
   Broken(Error),
 }
 
-/// Read the provenance out of a file on disk: one 64 KiB read for every file this
-/// tool stamped, and one more only for the files it did not.
+/// Read provenance from a file, starting with a 64 KiB prefix and no pixel decode.
 ///
-/// `kamadak-exif`'s walk starts at `SOI`, steps segment by segment, and hands back
-/// the first APP1 whose payload begins `Exif\0\0`, so a stamped file answers
-/// within three segments and the buffer is nowhere near exhausted: no pixel
-/// decode, no `image` call, no second TIFF parser of our own.
-///
-/// The escalation is what makes this honest rather than merely fast. That walk
-/// does *not* stop at `SOS` — skipping scan data is left to a main loop that this
-/// function never enters — so a JPEG with no `Exif` APP1 in it keeps hunting
-/// markers through entropy-coded data, where an `FF 00` pair is byte stuffing and
-/// falls through the same `continue`. It reports `NotFound`, the one error
-/// [`from_exif`] reads as "no packet", only once it has seen `EOI`. A file with
-/// more than a prefix of scan data in front of its `EOI` therefore runs off the
-/// end of the buffer and answers `InvalidFormat("Broken JPEG file")`, which is
-/// precisely what a genuinely truncated file answers. A prefix cannot tell those
-/// apart; a whole file can.
-///
-/// So the cost stays where this plan wanted it. In a stamped library nothing is
-/// ever escalated, because nothing is inconclusive: escalation runs on the files
-/// that are not ours, which are the minority every later caller is reading
-/// anyway.
+/// An inconclusive prefix triggers one full-file read to distinguish an absent packet
+/// from a truncated or malformed JPEG.
 pub fn read_provenance(path: &Path) -> Reading {
   match probe(path) {
     Ok(Probe::Found(prov)) => Reading::Provenanced(prov),
     Ok(Probe::Absent) => Reading::Absent,
     Ok(Probe::Broken(error)) => Reading::Unreadable(error),
-    // The one second read here: at most one full read of each JPEG that is not
-    // ours, and none of ours.
+    // Escalate only inconclusive prefix reads.
     Ok(Probe::Short) => match std::fs::read(path) {
       Err(error) => unreadable(path, error),
       Ok(all) => match from_exif(&all) {
         Ok(Some(prov)) => Reading::Provenanced(Box::new(prov)),
-        // The walk saw the whole file end and found nothing: an absent packet,
-        // which is what this step exists to be able to say.
         Ok(None) => Reading::Absent,
         Err(error) => Reading::Unreadable(error),
       },
@@ -1468,12 +1030,7 @@ pub fn read_provenance(path: &Path) -> Reading {
   }
 }
 
-/// The first [`PREFIX`] bytes of `path`, and what they said about it.
-///
-/// A read of *fewer* bytes than asked for is the whole file, and that is what
-/// separates the two failures: an error after a short read is a photo that cannot
-/// be parsed, while an error after a full one only means we stopped reading before
-/// the file did.
+/// Probe the prefix, distinguishing a complete short file from an inconclusive read.
 fn probe(path: &Path) -> Result<Probe> {
   let mut file = File::open(path)
     .with_context(|| format!("opening {}", path.display()))?;

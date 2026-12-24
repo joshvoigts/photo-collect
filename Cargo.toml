@@ -2,35 +2,21 @@
 name = "photo-collect"
 version = "0.1.0"
 edition = "2021"
-description = "Convert, deduplicate, and triage a photo library with a local decision model"
+description = "Convert, deduplicate, and triage a photo library with optional decision-model assistance"
 
 [features]
-# HEIC/HEIF decoding (iPhone photos) is on by default because the library
-# needs it. The decoder crate itself is MIT/Apache/Zlib, but HEVC *patents*
-# are unsettled — build with --no-default-features if you distribute the
-# binary.
+# Default HEIC/HEIF decoding. Disable for distributions concerned about HEVC patents.
 default = ["heic"]
 heic = ["dep:zune-heic"]
-# RAW decoding is off by default: it is a heavy dependency (rawler pulls a full
-# RAW pipeline) and LGPL-2.1 (copyleft), so it is opt-in. Enable with
-# `--features raw` when you actually ingest RAW files. Every RAW extension is
-# still recognised without the feature (decode::format_for_ext), so such files
-# are walked and recorded `unsupported` rather than going unnoticed, and a
-# rebuild with this feature on is the whole migration.
-#
-# Stripping a feature only ever subtracts decoding, never a photo: whatever a
-# build with the decoder placed is left exactly as it stands, down to the JPEG
-# and the decision (pipeline::process_one). That is what makes
-# `--no-default-features` safe to run over a library someone else ingested with
-# everything on.
+# Optional RAW decoding; rawler is heavy and LGPL-2.1. Without it, RAW files are
+# recorded as unsupported and existing outputs are preserved.
 raw = ["dep:rawler"]
 
 [dependencies]
 anyhow = "1"
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
-# Published as "kamadak-exif" on crates.io (the canonical `exif` name is taken
-# by an unrelated placeholder); the import stays `exif`.
+# crates.io package name; the Rust import remains `exif`.
 kamadak-exif = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
