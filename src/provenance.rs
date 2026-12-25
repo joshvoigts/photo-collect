@@ -1256,8 +1256,7 @@ mod tests {
   /// One source, two forms, and the whole argument about what each of them costs.
   #[test]
   fn the_two_forms_of_one_source() {
-    let zoo =
-      "/photos/event-b";
+    let zoo = "/photos/event-b";
     let one = Path::new(zoo).join("DSC_0412.CR3");
 
     assert_eq!(
@@ -1619,8 +1618,7 @@ mod tests {
   #[test]
   fn retitling_corrects_the_source_and_nothing_else() {
     let old = "/photos/event-a/DSC_0412.CR3";
-    let new =
-      "/photos/event-d/DSC_0412.CR3";
+    let new = "/photos/event-d/DSC_0412.CR3";
 
     let p = Provenance {
       dup: vec![format!("{};src=/mnt/share/b.jpg", "c".repeat(64))],

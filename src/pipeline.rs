@@ -6240,9 +6240,7 @@ mod tests {
     );
     assert_eq!(
       copy.near_of.as_deref(),
-      Some(
-        key(&fx, "example-event-b/a.jpg").as_str()
-      ),
+      Some(key(&fx, "example-event-b/a.jpg").as_str()),
       "and it names the keeper by the keeper's new path"
     );
 
@@ -6255,10 +6253,7 @@ mod tests {
         .expect("the keeper carries a packet");
     assert_eq!(
       in_file.identity,
-      Identity::Plain(key(
-        &fx,
-        "example-event-b/a.jpg"
-      )),
+      Identity::Plain(key(&fx, "example-event-b/a.jpg")),
       "the whole path, in the file, with nothing to resolve"
     );
     // And the cluster still stands: the duplicate's `near_of` followed the rename, so
@@ -6339,8 +6334,7 @@ mod tests {
 
     // The folder is renamed. The failed row owns no JPEG, and that is no longer a
     // reason to leave it where its source is not.
-    std::fs::rename(&before, fx.s.join("example-event-d"))
-      .unwrap();
+    std::fs::rename(&before, fx.s.join("example-event-d")).unwrap();
     let fixed = fx.config();
     let again = kept(&fixed, &fx.db).unwrap();
 
@@ -6402,10 +6396,7 @@ mod tests {
     let cfg = fx.config();
 
     kept(&cfg, &fx.db).unwrap();
-    move_to(
-      &out_path_of(&fx, "example-event-a/a.jpg"),
-      &fx.x,
-    );
+    move_to(&out_path_of(&fx, "example-event-a/a.jpg"), &fx.x);
     kept(&cfg, &fx.db).unwrap();
     let a = key(&fx, "example-event-a/a.jpg");
     let veto = Manifest::open(&fx.db)
@@ -6424,8 +6415,7 @@ mod tests {
     // owes this photo a JPEG *and* has to work out which row owes it.
     std::fs::remove_file(veto.out_path.expect("the veto's JPEG"))
       .unwrap();
-    std::fs::rename(&before, fx.s.join("example-event-d"))
-      .unwrap();
+    std::fs::rename(&before, fx.s.join("example-event-d")).unwrap();
     let again = kept(&fx.config(), &fx.db).unwrap();
 
     assert_eq!(again.renamed, 1, "the row followed its source");

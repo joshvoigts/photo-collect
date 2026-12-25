@@ -119,9 +119,3 @@ Point both programs at the same library root: set `photo-collect`’s `[paths].l
 ```sh
 cargo test
 ```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for formatting, linting, and feature-build checks.
-
-## License
-
-The project code is available under the [MIT license](LICENSE). Third-party dependencies retain their own licenses; in particular, optional RAW support uses LGPL-2.1 `rawler`, and HEIC/HEIF support may raise patent considerations for some distributions.

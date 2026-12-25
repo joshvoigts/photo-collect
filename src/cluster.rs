@@ -1055,8 +1055,7 @@ mod tests {
   /// that has quietly lost its duplicates.
   #[test]
   fn every_name_the_writer_makes_the_reader_reads_back() {
-    let source =
-      "/photos/event-a/DSC 04=12.CR3";
+    let source = "/photos/event-a/DSC 04=12.CR3";
     for form in [IdentityForm::Plain, IdentityForm::None] {
       let row = ClusterRow {
         src_path: source.into(),
