@@ -1,6 +1,6 @@
 # Internals: why the code is shaped the way it is
 
-[README.md](../README.md) explains what the tool does and what the folders mean; [design.md](design.md) explains the product decisions. This file holds the *implementation* rationale — the reasoning that lives at the module level and that nobody needs while reading output, but everybody needs before changing a module.
+[README.md](../README.md) is the user guide and [design.md](design.md) records product decisions. This file holds the *implementation* rationale — the reasoning that lives at the module level and that nobody needs while reading output, but everybody needs before changing a module. The code is authoritative; historical plans in [archive/](archive/) are not current specifications.
 
 The rule for this directory: **a module header says what the module is in two or three lines and links here. The paragraph version lives in one place.** When you change a rule below, change it here first, then the code.
 
@@ -22,7 +22,7 @@ Two rules the whole module is built around.
 
 Three questions live elsewhere now. Where the folders are is `dirs`; what the folders say is `rebuild`; what a model is allowed to see is `model`. What is left here is the only thing with a side effect: read the sources, decode, dedupe, ask, place — and then the passes that follow, which stay in this file because their whole content is the *order* (see the end of `ingest`) and splitting them across a module boundary would hide exactly the thing that matters about them.
 
-`run` is what a CLI calls: it turns config and flags into the two models a run may speak to. `ingest` is the seam those models come in through, and therefore where a photo *lands* is testable.
+`run` is what a CLI calls: it turns config and flags into the models a run may speak to. The decision model is optional; without it, ingest keeps new photos without model-based exclusions and reuses stored decisions where it can. `ingest` is the seam those models come in through, and therefore where a photo *lands* is testable.
 
 **One number says whether the decision model is answering.** `ModelHealth` is an `AtomicUsize` shared by every worker: photos in a row that got no answer, reset by an answer, latched once the threshold is reached so a worker mid-file cannot un-stop a run that stopped. The worker loop reads it *before* taking a photo rather than after finishing one — the requests worth saving are the ones never sent — and `ingest` reads it again afterwards to say how much of the queue was left.
 
@@ -38,7 +38,7 @@ A caption pass that gives up ends the run instead: `describe::run` returns `Err`
 
 - Retirement requires complete scans of populated roots. Unreadable, missing, or empty roots preserve their rows.
 - Content-hash relocation runs before decoding or model requests. A single-row move requires a vacated path in a scanned root; matching filenames break ties between duplicate rows. Exchanged files require reciprocal content hashes and recheck both hashes in the update transaction.
-- Reclassification uses stored answers without calling a model. It moves a row only when its current folder still matches the folder predicted by the recorded criteria; disagreement is treated as a hand move. Stored decisions are reused for output refills only when the source hash still matches.
+- Reclassification uses stored answers without calling a model. It moves a row only when its current folder still matches the folder predicted by the recorded criteria; disagreement is treated as a hand move. For failed rows, stored decisions are reused for output refills only when the source hash still matches and the folder is known; a missing hash or unknown folder leaves a stored decision for a model-enabled run. Changed bytes are treated as a new photo.
 - An exact-duplicate result is refused when it contradicts the row's recorded source hash and the row still has an output. Near duplicates remain allowed because edits can legitimately change a photo's hash.
 - Only nonempty outputs count as present. Previous outputs are preserved until replacement succeeds, publication writes the manifest row before renaming the staged `.part` file, and deletion fails closed when another row still claims the file or the manifest cannot be read.
 - Metadata and thumbnail failures never block photo placement. Thumbnails are generated with the keeper encode and can be refilled independently.
@@ -51,7 +51,7 @@ So what is left there is a prompt and a parser. The request, the retries, and th
 
 The purpose is **accessibility first**: alt text for a screen reader, and a sentence that survives a photo being emailed somewhere its filename cannot follow. Search over the captions is a bonus that falls out of having them, and `photo-collect grep` is the keyword stopgap, named for what it is.
 
-Captions are opt-in (`[describe].enabled`) and run over keepers only because they generate text, unlike the fixed-question decision request. `photos.alt` tracks keepers that still need captions. `meta.caption_prompt` records the prompt used by the last successful pass: a changed prompt selects all keepers, while missing or unchanged metadata selects only rows with a NULL `alt`. The metadata is written only after a successful pass, so interrupted work is retried rather than treated as current.
+Captions are opt-in (`[describe].enabled`) and run over keepers only because they generate text, unlike the fixed-question decision request. `photos.alt` tracks keepers that still need captions. `meta.caption_prompt` records the prompt used by the last successful pass: a changed prompt selects all keepers, while missing or unchanged metadata selects only rows with a NULL `alt`. The metadata is written only after a pass with no failed captions, so failed work is retried rather than treated as current.
 
 ## backfill
 
@@ -102,7 +102,7 @@ Two questions get answered here, at two costs, by one reader:
 
 **What a cheap pass does not claim.** It says nothing about a file it did not open, so the packet-side findings — a file that disagrees with its row, a file with no packet, a file that would not open — are the ones only the whole read is *complete* on. A cheap pass can and does make one about the gestures it opened; what it never makes is one about the thirty thousand files it walked past. Those three are also the only ones a `rebuild` leaves for a hand, which is what makes `--dry-run` worth scripting on.
 
-**Two findings a run does not settle.** Both folders are records, so a row naming one with no file in either is owed a target and reported as `missing` — an exclusion exactly as much as a keeper. And a row whose status names no folder while its own JPEG is standing in one is reported as `unfiled`: `mark_error` records a failure and moves nothing else, so a run that could not reach the model leaves the keeper's file where the keeper was, under a row calling the photo unfinished. Merging either is not the read's to do — a run that failed to ask must not re-decide the photo, and asking again needs no flag, because an `error` row is on every run's list until it answers — but a report that printed nothing would be claiming a read it never made. `gone` is kept out of `unfiled` on purpose: a retired row's JPEG is a keeper whose source walked off a share, which is a pair that adds up, and reporting it would print one line per photo the next time a drive is asleep.
+**Two findings a run does not settle.** Both folders are records, so a row naming one with no file in either is owed a target and reported as `missing` — an exclusion exactly as much as a keeper. And a row whose status names no folder while its own JPEG is standing in one is reported as `unfiled`: `mark_error` records a failure and moves nothing else, so a run that could not reach the model leaves the keeper's file where the keeper was, under a row calling the photo unfinished. A later ingest may reuse that earlier folder-backed decision only when the source hash still matches and the JPEG names `final/` or `exclude/`; otherwise the row remains a to-do for a model-enabled run. Merging findings is not the read's to do, but a report that printed nothing would be claiming a read it never made. `gone` is kept out of `unfiled` on purpose: a retired row's JPEG is a keeper whose source walked off a share, which is a pair that adds up, and reporting it would print one line per photo the next time a drive is asleep.
 
 **The folders' meaning lives in one place.** What a photo's folder says its `decision` is — the part that drifted — is one method, `Folder::decision`, called by every reader: the reconcile, which also has the row, and `rebuild`, which has nothing but the file. It used to be spelled twice, in two matches three modules apart, and the gap between them was a bug: re-deriving a decision from a folder re-opens a photo that never moved. What a folder plainly *is* — the row state behind it — has no second reading at all, and sits beside it on `Folder`, with `of_status` as its exact inverse. With the queue gone the readers have nothing left to disagree about, so the parameter that used to say which one was asking has gone too: a folder says one thing.
 
@@ -130,7 +130,7 @@ Clusters are assembled from the manifest and written as a post-pass, not by work
 
 ## decide
 
-`QUESTIONS` is data; `classify` is arithmetic over the stored probabilities. Network requests belong to `model`, and only `[model].exclude_categories` turns an answer into an exclusion. The product rationale for the question set is in [design.md](design.md#the-decision-model).
+`QUESTIONS` is data; `classify` is arithmetic over the stored probabilities. Network requests belong to `model`. `[model].exclude_categories` selects the questions whose probabilities can exclude a photo; a stored non-numeric value also excludes. The product rationale for the question set is in [design.md](design.md#the-decision-model).
 
 ## dirs
 
@@ -158,6 +158,6 @@ Capture timestamps come from EXIF when available and file mtime otherwise. Occas
 
 ## manifest
 
-The schema is this build's. There are no migrations: `SCHEMA` is the whole of it, and a database this build cannot read is a finding for `rebuild --dry-run` and a job for `rebuild`, not something to repair column by column. The `status` column is TEXT and `Status::ALL` is its vocabulary, so a `sqlite3` query a reader has bookmarked keeps working across a build.
+The current schema is defined by `SCHEMA`. This version does not perform column-by-column migrations: a database this build cannot read is a finding for `rebuild --dry-run` and a job for `rebuild`, not something to repair column by column. The `status` column is TEXT and `Status::ALL` is its vocabulary, so a `sqlite3` query a reader has bookmarked keeps working across a build. Back up `db.sqlite3` before upgrading; `rebuild` preserves the previous database aside when it installs a fresh manifest, but JPEGs without readable provenance cannot be recovered by that process.
 
 Three tables, and only two kinds of thing in them. `photos` and `occasion_names` are caches in the strict sense: everything they hold is either inside a JPEG or recomputable in milliseconds, which is what lets `rebuild` write a library out of the folders alone. `meta` is the third kind — two rows, the criteria the stored answers were last read under and the caption prompt the stored sentences were last written under. Neither is a fact about a photo; each records what the library was *told*, which is exactly what the next run needs in order to notice that it has been told something else. A lost database costs a read pass, the labels, and these two rows, and losing them costs re-running arithmetic that had already been done — reclassifying rows from the answers in the JPEGs, re-reading captions the files carry. It costs no judgement, because every judgement still travels inside the photo it is about. The value that used to sit here was the opposite kind: a salt nothing could re-derive, and the reason a recovery once refused to run until the operator handed it over. That one is gone for good, and these two are on the right side of the line it drew.

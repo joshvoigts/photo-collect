@@ -1,3 +1,5 @@
+> **Historical document:** this is an archived proposal, not a description of the current code. See the [archive index](README.md) and [current implementation notes](../internals.md).
+
 # photo-collect — plan: the encoder leaves the binary
 
 > **A side plan, not a seventh round.** This is not v6's roadmap and does not reorder it. It is one thing: the JPEG encoder, and the bytes it costs. It is written because the encoder is the only part of this tool that decides how big a library gets — every other decision is about which photos are in it.

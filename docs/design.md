@@ -1,8 +1,6 @@
 # Why photo-collect works this way
 
-The reasoning behind the choices [README.md](../README.md) makes. Each section there carries a one-line version and links here.
-
-This is not a spec. Where the two disagree, the code is right and this document needs fixing. The plan in progress is [plan.md](plan.md) — always at that path; a retired plan moves to [archive/](archive/) and the next one is written here; [internals.md](internals.md) holds module-level implementation rationale. [The archive](archive/) is where a decision's *history* lives rather than its current justification, and its table is what resolves the `v3 step 6` citations in code comments.
+The user-facing guide is [README.md](../README.md). This document records product decisions; [internals.md](internals.md) covers implementation rationale. The code is authoritative if documents disagree. Historical plans are in [archive/](archive/) and are not current specifications.
 
 ## The decision model
 
@@ -12,7 +10,7 @@ A `choice`'s options are softmaxed against each other, so a child's birthday par
 
 A `noul` answer is read off one token, so a decision costs zero generated tokens per photo. That is the whole reason a 30,000-photo library is affordable on one machine, and it is also why captions need a different model: this one cannot say anything that is not one of those sixteen answers.
 
-Adding a question is therefore cheap in the way that matters and expensive in one that is easy to miss. d1-2B answers any number of questions in a single pass, so the count is not a limit; the batch is, because a picture and every question's words are read together. Which means the cost of a question is its *prose*, and the discipline the question set inherits is short criteria — a question that needs a paragraph to be answered correctly is either asking two questions or is not answerable. A test holds the rendered set under the batch [README](../README.md#model-api) tells people to start the server with, so the set runs out of room here rather than on someone's first run.
+Adding a question is therefore cheap in the way that matters and expensive in one that is easy to miss. d1-2B answers any number of questions in a single pass, so the count is not a limit; the batch is, because a picture and every question's words are read together. Which means the cost of a question is its *prose*, and the discipline the question set inherits is short criteria — a question that needs a paragraph to be answered correctly is either asking two questions or is not answerable. A test holds the rendered set under an 8192-token batch budget, so the set runs out of room here rather than on someone's first run.
 
 ### Every question is answerable from the frame alone
 
@@ -52,7 +50,7 @@ A queue is a decision deferred, and a deferred decision is one nobody is obliged
 
 What makes this safe rather than merely tidier is that an exclusion keeps its JPEG and carries those probabilities inside it: the appeal is a drag into `final/`, no conversation with a model, and the row goes on showing what the model said next to what you did with it. A wrong threshold is therefore a config edit and a re-run — see [why re-running is cheap](#why-re-running-is-cheap-the-cache-key-and-the-cascade).
 
-What is *not* an answer about a photo is a run that could not ask one. A refused connection or a reply that will not parse is recorded as `error` and never routed to `exclude/`: without that line, one bad afternoon with `llama-server` would file a few thousand photos into the folder the operator is told is out of the library. And it gets no folder of its own either, because there is nothing in it to file — the source is untouched, the reason is on the row, and the next run asks again.
+What is *not* an answer about a photo is a run that could not ask one. A refused connection or a reply that will not parse is recorded as `error` and is not, by itself, a reason to route a photo to `exclude/`: without that line, one bad afternoon with `llama-server` would file a few thousand photos into the folder the operator is told is out of the library. For a failed row, if an earlier decision is tied to the same source hash and its JPEG is in `final/` or `exclude/`, a later run may reuse that folder-backed decision; otherwise the row remains a to-do and waits for a model-enabled run.
 
 ### Why the categories are descriptive only
 
@@ -69,7 +67,7 @@ The split between `status` and `decision` is what makes the gesture expressive e
 - A model exclusion goes to `exclude/` with `decision=exclude`.
 - A photo you drag there also goes to `exclude/`, and keeps whatever `decision` it had: a row whose `status` says excluded while its `decision` says `keep` *is* the hand, next to the model's opinion rather than over it.
 
-A failure is deliberately *not* one of the two things a file can answer with, and it therefore has no folder: a photo the model was not asked about is not a decision about the photo. Putting one in `exclude/` would let a stalled server clear a library out; giving it a folder of its own made a file that said more than its row did, a folder a hand must not answer with, and a page of prose in three documents explaining why it was not an answer. It is a to-do item, and a to-do item is a row.
+A failure is deliberately *not* one of the two things a file can answer with by itself, and it therefore has no folder of its own: a photo the model was not asked about is not a decision about the photo. Reusing an earlier folder-backed decision is different because it requires matching source bytes and a known output folder. Putting a failed attempt in `exclude/` without that evidence would let a stalled server clear a library out; giving it a folder of its own made a file that said more than its row did, a folder a hand must not answer with, and a page of prose in three documents explaining why it was not an answer. Without that evidence it is a to-do item, and a to-do item is a row.
 
 So `status=placed` means exactly one folder now: a photo still in the library is in `final/`, and there is no second place one can be standing.
 
@@ -375,7 +373,7 @@ Whichever one a worker reached first, not the sharpest or the earliest shot. Mak
 
 - Sixteen reads cost more than three did, and llama.cpp sizes the KV prefix cache at 0 for decision models by default (`--cache-ram`), which means each question can re-prefill the image's tokens rather than riding the first question's prefill. Each question is its own prompt — the image plus that question — so what grows is the time, not the context you need from `-c`. If a run is slower than you expected, look at the server's cache before dropping questions.
 - Connection trouble, 429 and 5xx are retried up to three times per photo; a 4xx is our payload's fault and is not retried. Read and connect timeouts are set, so a stalled server costs a recorded error instead of parking a worker forever.
-- `/v1/systemone` reads label probabilities, so llama-server may need `--logprobs-mode raw_logprobs`, and we send `"state": null` with the image as the whole state — some checkpoints reject a null state. Either one wrong fails *every* photo rather than a few, which is why the README asks you to confirm both with one `curl` before a long run.
+- `/v1/systemone` reads label probabilities, so llama-server may need `--logprobs-mode raw_logprobs`, and we send `"state": null` with the image as the whole state — some checkpoints reject a null state. Either one wrong fails *every* photo rather than a few, so test a small request before a long run.
 
 ### Why the run stops asking after eight photos in a row
 
@@ -402,14 +400,6 @@ A row whose stored numbers name a question this build no longer asks simply clai
 
 What *is* a one-way door is a change to the columns themselves: a binary from before one expects the columns it wrote and will not open the file afterwards. Copy `db.sqlite3` before the first run of a new build if you want the option of going back. It is cheap — the manifest is one file, and it holds provenance, not photos.
 
-## Where the plans live
+## Historical plans
 
-**The live plan is [plan.md](plan.md), always at that path, and its own header says where it has got to** — read that, not this page, which goes stale one step at a time. It carries both of the things `plan-v5.md` left open — a file that will not decode being retried forever, and the folders being read only at the front of a run — under the premise those two were written without: there is a library on disk now, so every step has to say what the first run after it does to it. [The archive](archive/) holds the retired record of each finished phase, and its table is what resolves the `vN step M` citations. Those records are summarized below for whoever is reading this page instead.
-
-`archive/plan-v5.md` is the most recent: "two folders". All seven of its steps are shipped, and what it shipped is the shape this tool has now. `review/` and `errors/` are gone, so there are two output folders and no queue — unsure is an answer, and a photo whose answers clear no bar is excluded rather than parked. Every exclusion keeps a JPEG, which makes `exclude/` the record of what is out instead of a to-do list, and the two generated TSVs beside the photos went with that rule. `who acted` is derived rather than stored: the probabilities in the packet plus the folder the file stands in say whose move it was, which is why there is no `by=` column and why a rebuild can tell a hand's exclusion from the model's. `check` became `rebuild --dry-run`, `audit.rs` went, the salt went, and a source is written in the clear. `ingest` has one behaviour flag, `--dry-run`, and what used to be flags that reopened old work became state the row already carries — plus the criteria of record spelled out in `meta`, which is what lets a threshold move re-read a library instead of re-asking it. Two of the things it carries rather than schedules — the mid-run hide, and the one door the failure-streak rule deliberately does not watch — are carried by [../plan.md](../plan.md) (its steps 2 and 7); the rest (the perceptual index's single lock, faces, embeddings over `alt`) is carried on unchanged.
-
-`archive/plan-v4.md` is the retired record of the fourth phase: "the seams". It changed no shape the tool had — it put a seam between the pipeline and the two models (`model.rs`'s `Judge` and `Writer`) so the decision path can be tested without a live server, made `status` a type so the terminal and excluded rules are enforced by the compiler rather than by prose, wrapped a whole library in one scenario test, split the audit and the folder resolution out of `pipeline.rs` — the folder half into `dirs.rs`, the read into `rebuild.rs` beside the write it shares — and said the rules that had been written twice once. Its own rule, "a rule that lives only in prose is not enforced", is the one `plan-v5.md` inherited unchanged.
-
-`archive/plan-v3.md` is the retired record of the third phase: "the files are the record". All six of its steps are shipped — the EXIF writer and the splicer that puts provenance into a finished JPEG without re-compressing it, the identity form a JPEG names its source in, `read_provenance` and the three answers it gives, the cluster pass that names a keeper's duplicates, the two generated records beside the photos (deleted again by `plan-v5.md` step 3, once every decision they held had a JPEG of its own), and the cascade that decides when a source can be skipped without being read. With them is `photo-collect rebuild`, which is the *test* of that claim rather than a way to recover from it: a library read back out of its own files is the same library, and the counts it prints are where a step above that has a bug. Faces, deferred from v2, obeys the same rule when it lands and nothing else waits for it.
-
-`archive/plan-v1.md` and `archive/plan-v2.md` are the retired records of the first two phases — why the state machine is shaped the way it is, what the dedup rules are for, the resolved decisions and the things still worth verifying against a real library. `plan-v2.md` is also where the deferred faces step still lives. When they disagree, the code is right and the document needs fixing.
+The [archive](archive/) contains retired plans and side plans. They are not current specifications; the code and [internals.md](internals.md) are authoritative. The archive index explains the citation numbers and identifies proposals that were not implemented.

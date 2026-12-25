@@ -375,6 +375,19 @@ impl Ctx<'_> {
       Folder::Exclude => self.exclude_dir,
     }
   }
+
+  /// Recover the folder from an existing output when a failed row has no
+  /// folder status.
+  fn folder_of_output(&self, r: &Record) -> Option<Folder> {
+    let parent = Path::new(r.out_path.as_deref()?).parent()?;
+    if parent == self.final_dir {
+      Some(Folder::Final)
+    } else if parent == self.exclude_dir {
+      Some(Folder::Exclude)
+    } else {
+      None
+    }
+  }
 }
 
 /// Canonical source roots, excluding nested roots and missing paths.
@@ -440,7 +453,7 @@ pub fn run(
   state_path: &Path,
 ) -> Result<Summary> {
   cfg.validate()?;
-  // A missing decision model keeps photos without asking.
+  // A missing decision model keeps new photos without asking.
   let judge = cfg
     .model
     .url
@@ -459,8 +472,8 @@ pub fn run(
   let writer = Http::wanted(&cfg.describe, &words)?;
   if judge.is_none() && !opts.dry_run {
     println!(
-      "no decision model configured; keeping all photos \
-       (existing size and dedup rules still apply)"
+      "no decision model configured; keeping new photos without model-based \
+       exclusions (existing size and dedup rules still apply)"
     );
   }
   // Report configuration only after validation succeeds.
@@ -889,8 +902,11 @@ fn describe_keepers(
     &cfg.describe,
     want == Captions::All,
   )?;
-  // Record the prompt only after a successful pass so interrupted work is retried.
-  manifest.set_meta(CAPTION_PROMPT, describe::PROMPT)?;
+  // A failed recaption can still have an old `alt`; leave the old prompt so the
+  // next pass selects that keeper again.
+  if pass.failed == 0 {
+    manifest.set_meta(CAPTION_PROMPT, describe::PROMPT)?;
+  }
   println!("{}", pass.line());
   Ok(())
 }
@@ -1878,11 +1894,25 @@ fn process_one(
 
   // Re-render only matching content; `Reask` discards stale answers. Reusing the
   // stored folder and decision preserves hand-made exclusions.
+  let stored =
+    answering.filter(|r| r.sha256.as_deref() == Some(sha.as_str()));
+  let hash_changed = answering.is_some_and(|r| {
+    r.sha256
+      .as_deref()
+      .is_some_and(|old| !old.is_empty() && old != sha.as_str())
+  });
   let re_render: Option<(&Record, Folder)> = match cause {
     Cause::Reask => None,
-    _ => answering
-      .filter(|r| r.sha256.as_deref() == Some(sha.as_str()))
-      .and_then(|r| Folder::of_status(r.status).map(|f| (r, f))),
+    _ => stored.and_then(|r| {
+      let folder = Folder::of_status(r.status).or_else(|| {
+        if r.status == Status::Error {
+          ctx.folder_of_output(r)
+        } else {
+          None
+        }
+      })?;
+      Some((r, folder))
+    }),
   };
   let (folder, decision, answers, note) = if too_small {
     // Size-floor exclusions have no model decision or probabilities.
@@ -1894,6 +1924,17 @@ fn process_one(
       r.answers.as_deref().and_then(Answers::from_json),
       None,
     )
+  } else if ctx.judge.is_none()
+    && answering.is_some_and(|r| {
+      (r.decision.is_some() || r.answers.is_some()) && !hash_changed
+    })
+  {
+    // A changed hash is a new photo. Otherwise, without a safe folder, a
+    // stored decision cannot be distinguished from a hand veto; leave it alone.
+    bail!(
+      "cannot safely reprocess {key} without a decision model; \
+       its existing decision will be left for a model-enabled run"
+    );
   } else if let Some(judge) = ctx.judge {
     // Build the model prompt without embedded source provenance.
     let prompt = Prompt::photo(&jpeg)
@@ -1914,7 +1955,7 @@ fn process_one(
     let d = decide::classify(&a, ctx.criteria);
     (place_for(d), Some(d.as_str().to_string()), Some(a), None)
   } else {
-    // Keep without a model and use empty answers for a later model-configured run.
+    // Keep without a model and mark the row for a later model-configured run.
     (
       Folder::Final,
       Some(Decision::Keep.as_str().to_string()),
@@ -3177,6 +3218,169 @@ mod tests {
 
     let again = run(&cfg, OFF, &fx.db).unwrap();
     assert_eq!(again.queued, 0, "no model means no re-ask loop");
+  }
+
+  #[test]
+  fn no_model_preserves_a_failed_exclusion() {
+    let fx = Fixture::new("no-model-preserve");
+    let src = fx.s.join("a.jpg");
+    make_jpeg(&src, 0);
+    let bytes = std::fs::read(&src).unwrap();
+    let sha = {
+      use sha2::{Digest, Sha256};
+      provenance::hex(&Sha256::digest(&bytes))
+    };
+    let md = std::fs::metadata(&src).unwrap();
+    let mtime_ns = md
+      .modified()
+      .unwrap()
+      .duration_since(UNIX_EPOCH)
+      .unwrap()
+      .as_nanos() as i64;
+    let key = src.to_string_lossy().into_owned();
+    let old_out = fx.x.join("old-exclusion.jpg");
+    std::fs::write(&old_out, b"old exclusion").unwrap();
+    let answers = r#"{"blur":0.95}"#;
+    Manifest::open(&fx.db)
+      .unwrap()
+      .upsert(&Record {
+        src_path: key.clone(),
+        size: md.len() as i64,
+        mtime_ns,
+        sha256: Some(sha),
+        format: Some("jpeg".into()),
+        status: Status::Error,
+        decision: Some(Decision::Exclude.as_str().into()),
+        answers: Some(answers.into()),
+        out_path: Some(old_out.to_string_lossy().into_owned()),
+        ..Default::default()
+      })
+      .unwrap();
+
+    let mut cfg = fx.config();
+    cfg.model.url = None;
+    let summary = run(&cfg, OFF, &fx.db).unwrap();
+    assert_eq!(summary.errors, 0);
+
+    let row =
+      Manifest::open(&fx.db).unwrap().get(&key).unwrap().unwrap();
+    assert_eq!(row.status, Status::Excluded);
+    assert_eq!(
+      row.decision.as_deref(),
+      Some(Decision::Exclude.as_str())
+    );
+    assert_eq!(row.answers.as_deref(), Some(answers));
+    let out = PathBuf::from(row.out_path.unwrap());
+    assert_eq!(out.parent(), Some(fx.x.as_path()));
+    assert!(out.exists());
+  }
+
+  #[test]
+  fn no_model_does_not_erase_an_untraceable_decision() {
+    let fx = Fixture::new("no-model-untraceable");
+    let src = fx.s.join("a.jpg");
+    make_jpeg(&src, 0);
+    let md = std::fs::metadata(&src).unwrap();
+    let mtime_ns = md
+      .modified()
+      .unwrap()
+      .duration_since(UNIX_EPOCH)
+      .unwrap()
+      .as_nanos() as i64;
+    let key = src.to_string_lossy().into_owned();
+    let old_out = fx.f.with_file_name("outside.jpg");
+    std::fs::write(&old_out, b"old exclusion").unwrap();
+    let answers = r#"{"blur":0.95}"#;
+    Manifest::open(&fx.db)
+      .unwrap()
+      .upsert(&Record {
+        src_path: key.clone(),
+        size: md.len() as i64,
+        mtime_ns,
+        sha256: None,
+        format: Some("jpeg".into()),
+        status: Status::Error,
+        decision: Some(Decision::Exclude.as_str().into()),
+        answers: Some(answers.into()),
+        out_path: Some(old_out.to_string_lossy().into_owned()),
+        ..Default::default()
+      })
+      .unwrap();
+
+    let mut cfg = fx.config();
+    cfg.model.url = None;
+    let summary = run(&cfg, OFF, &fx.db).unwrap();
+    assert_eq!(summary.errors, 1);
+
+    let row =
+      Manifest::open(&fx.db).unwrap().get(&key).unwrap().unwrap();
+    assert_eq!(row.status, Status::Error);
+    assert_eq!(
+      row.decision.as_deref(),
+      Some(Decision::Exclude.as_str())
+    );
+    assert_eq!(row.answers.as_deref(), Some(answers));
+    assert_eq!(
+      row.out_path.as_deref(),
+      Some(old_out.to_string_lossy().as_ref())
+    );
+    assert!(old_out.exists());
+  }
+
+  #[test]
+  fn no_model_does_not_erase_a_vetoed_fallback() {
+    let fx = Fixture::new("no-model-vetoed-fallback");
+    let src = fx.s.join("a.jpg");
+    make_jpeg(&src, 0);
+    let bytes = std::fs::read(&src).unwrap();
+    let sha = {
+      use sha2::{Digest, Sha256};
+      provenance::hex(&Sha256::digest(&bytes))
+    };
+    let md = std::fs::metadata(&src).unwrap();
+    let mtime_ns = md
+      .modified()
+      .unwrap()
+      .duration_since(UNIX_EPOCH)
+      .unwrap()
+      .as_nanos() as i64;
+    let key = src.to_string_lossy().into_owned();
+    let old_out = fx.f.with_file_name("outside.jpg");
+    std::fs::write(&old_out, b"old exclusion").unwrap();
+    Manifest::open(&fx.db)
+      .unwrap()
+      .upsert(&Record {
+        src_path: key.clone(),
+        size: md.len() as i64,
+        mtime_ns,
+        sha256: Some(sha),
+        format: Some("jpeg".into()),
+        status: Status::Error,
+        decision: Some(Decision::Keep.as_str().into()),
+        answers: Some("{}".into()),
+        out_path: Some(old_out.to_string_lossy().into_owned()),
+        ..Default::default()
+      })
+      .unwrap();
+
+    let mut cfg = fx.config();
+    cfg.model.url = None;
+    let summary = run(&cfg, OFF, &fx.db).unwrap();
+    assert_eq!(summary.errors, 1);
+
+    let row =
+      Manifest::open(&fx.db).unwrap().get(&key).unwrap().unwrap();
+    assert_eq!(row.status, Status::Error);
+    assert_eq!(
+      row.decision.as_deref(),
+      Some(Decision::Keep.as_str())
+    );
+    assert_eq!(row.answers.as_deref(), Some("{}"));
+    assert_eq!(
+      row.out_path.as_deref(),
+      Some(old_out.to_string_lossy().as_ref())
+    );
+    assert!(old_out.exists());
   }
 
   #[test]
@@ -5268,6 +5472,51 @@ mod tests {
     assert!(
       m.caption_targets(false).unwrap().is_empty(),
       "the keeper is finished, so an overnight pass has nothing left to ask"
+    );
+  }
+
+  #[test]
+  fn a_failed_recaption_is_retried() {
+    let mut sc = Scenario::tagged("caption-retry");
+    sc.photo("a.jpg", Verdict::Say(KEEP));
+    let mut cfg = sc.config();
+    cfg.describe.enabled = true;
+
+    let initial = FakeWriter::new(|_, _| {
+      Ok("ALT: initial caption\nLANDMARK: none".to_string())
+    });
+    sc.judged(&cfg, OFF, Some(&initial)).unwrap();
+
+    let manifest = Manifest::open(&sc.fx.db).unwrap();
+    manifest.set_meta(CAPTION_PROMPT, "old prompt").unwrap();
+    drop(manifest);
+
+    let failing =
+      FakeWriter::new(|_, _| Err(anyhow!("caption failed")));
+    sc.judged(&cfg, OFF, Some(&failing)).unwrap();
+    assert_eq!(
+      Manifest::open(&sc.fx.db)
+        .unwrap()
+        .meta(CAPTION_PROMPT)
+        .unwrap()
+        .as_deref(),
+      Some("old prompt"),
+      "a partial pass must not make the old caption look current"
+    );
+
+    let retry = FakeWriter::new(|_, _| {
+      Ok("ALT: replacement caption\nLANDMARK: none".to_string())
+    });
+    sc.judged(&cfg, OFF, Some(&retry)).unwrap();
+    assert_eq!(retry.asked(), 1, "the failed keeper was asked again");
+    let key = sc.fx.s.join("a.jpg").to_string_lossy().into_owned();
+    assert_eq!(
+      Manifest::open(&sc.fx.db)
+        .unwrap()
+        .caption_of(&key)
+        .unwrap()
+        .as_deref(),
+      Some("replacement caption")
     );
   }
 

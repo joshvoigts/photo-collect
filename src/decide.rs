@@ -505,16 +505,16 @@ mod tests {
   /// d1-2B answers *any number* of questions in one forward pass, so the count is
   /// not the constraint — the batch is. llama-server reads one request in one
   /// batch, so `-b` and `-ub` have to hold the picture *and* every question's
-  /// words, and a picture takes at most half of `-ub`. README launches the decision
-  /// server at `-b 8192 -ub 8192`, which is 4096 tokens of photo and about 4096 of
-  /// words, and this text runs at roughly four characters to a token.
+  /// words, and a picture takes at most half of `-ub`. The batch budget used by
+  /// this test is `-b 8192 -ub 8192`, which leaves 4096 tokens of photo and about
+  /// 4096 of words, and this text runs at roughly four characters to a token.
   ///
   /// So the ceiling worth asserting is on bytes, and it is the *criteria* that can
   /// walk past it rather than the count: a question written as a paragraph is
   /// affordable and one written as an essay fails every photo in someone's run,
   /// whatever the set's size. Better it fails here.
   #[test]
-  fn the_question_set_fits_the_batch_the_readme_launches() {
+  fn the_question_set_fits_the_batch_budget() {
     // ~2000 tokens at four characters to a token, out of the ~4096 left once a
     // 4096-token picture is in an 8192-token batch. Today's set is a little over
     // half this; the room is for the next few questions, not for prose.
@@ -523,7 +523,7 @@ mod tests {
     assert!(
       json.len() <= MAX_JSON_CHARS,
       "the questions render to {} chars (~{} tokens) of the ~4096 left beside \
-       a 4096-token picture in the 8192-token batch README launches with. Trim \
+       a 4096-token picture in the 8192-token batch used by this test. Trim \
        a criteria's prose before dropping a question — the count is not what \
        the server runs out of.",
       json.len(),

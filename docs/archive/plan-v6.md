@@ -1,3 +1,5 @@
+> **Historical document:** this is an archived proposal, not a description of the current code. See the [archive index](README.md) and [current implementation notes](../internals.md).
+
 # photo-collect — plan v6: the library exists
 
 > **Premise, corrected.** The plan before this one — *the two doors v5 left open*, retired when this document was written and kept in git history — opens with "Nothing has to be migrated: the tool has never been run." That is false. There is a `db.sqlite3`, there are `final/` and `exclude/`, and there are JPEGs stamped by this build and by earlier ones. Everything below is written against that.

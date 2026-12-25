@@ -3,6 +3,8 @@ name = "photo-collect"
 version = "0.1.0"
 edition = "2021"
 description = "Convert, deduplicate, and triage a photo library with optional decision-model assistance"
+license = "MIT"
+readme = "README.md"
 
 [features]
 # Default HEIC/HEIF decoding. Disable for distributions concerned about HEVC patents.

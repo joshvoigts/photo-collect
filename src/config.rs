@@ -23,7 +23,7 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 # sources = ["/mnt/share/path/to/photos"]  # Originals; scanned recursively, never modified.
 
 [model]
-# url = "http://192.0.2.50:8080"  # Decision API; without it, photos are kept unclassified.
+# url = "http://192.0.2.50:8080"  # Decision API; without it, new photos are kept without model-based exclusions.
 # name = "d1-2B"
 # exclude_categories = ["blur", "sensitive", "document", "screenshot"]
 # review_lo = 0.35  # Minimum excluded probability; stored answers allow later reclassification.
@@ -60,7 +60,7 @@ pub const DEFAULT_CONFIG: &str = r#"# photo-collect configuration
 # name = "lfm-vl"
 # workers = 4  # Concurrent generation requests; also bounded by the server.
 # max_tokens = 2048  # Generation limit, including reasoning; truncated replies are rejected.
-# A changed prompt recaptions all keepers; the new prompt is recorded after success.
+# A changed prompt recaptions all keepers; the new prompt is recorded only when no caption fails.
 "#;
 
 #[derive(Debug, Clone, Default, Deserialize)]
