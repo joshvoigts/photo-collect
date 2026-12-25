@@ -303,11 +303,12 @@ impl ModelHealth {
 
   /// Reset the failure streak unless already stopped.
   fn answered(&self) {
-    let _ = self.0.fetch_update(
-      Ordering::Relaxed,
-      Ordering::Relaxed,
-      |n| (n < describe::ABORT_AFTER).then_some(0),
-    );
+    let _ =
+      self
+        .0
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+          (n < describe::ABORT_AFTER).then_some(0)
+        });
   }
 
   /// Whether the model failure threshold was reached.
@@ -331,11 +332,12 @@ impl SourceHealth {
 
   /// Reset the read failure streak unless already stopped.
   fn read_ok(&self) {
-    let _ = self.0.fetch_update(
-      Ordering::Relaxed,
-      Ordering::Relaxed,
-      |n| (n < SOURCE_ABORT_AFTER).then_some(0),
-    );
+    let _ =
+      self
+        .0
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+          (n < SOURCE_ABORT_AFTER).then_some(0)
+        });
   }
 
   /// Whether the source failure threshold was reached.
